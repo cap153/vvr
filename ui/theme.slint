@@ -1,0 +1,102 @@
+export global Theme {
+    out property <color> bg: #14161b;
+    out property <color> header-bg: #1b1e25;
+    out property <color> sidebar-bg: #181b21;
+    out property <color> card-bg: #1e212a;
+    out property <color> card-bg-hover: #242833;
+    out property <color> card-border: #272b35;
+    out property <color> divider: #262a33;
+    out property <color> text: #e7e8ee;
+    out property <color> text-dim: #8b8f9b;
+    out property <color> accent: #6c5ce7;
+    out property <color> accent-soft: #4a3f7a;
+    out property <color> creator: #a08cf0;
+    out property <color> warn: #f26a1b;
+    out property <color> danger: #e2574c;
+    out property <length> radius: 8px;
+}
+
+export struct VarCard {
+    key: string,
+    creator: string,
+    name: string,
+    version: string,
+    badge: string,
+    badge-color: color,
+    selected: bool,
+    has-preview: bool,
+    image: image,
+    detail: string,
+}
+
+export struct TreeRow {
+    label: string,
+    path: string,
+    depth: int,
+    has-children: bool,
+    expanded: bool,
+    selected: bool,
+    count: int,
+}
+
+export struct LibraryRow {
+    name: string,
+    path: string,
+    vars: int,
+    missing: bool,
+    has-cover: bool,
+    cover: image,
+}
+
+export component ToolButton inherits Rectangle {
+    in property <string> text: "";
+    in property <bool> primary: false;
+    callback clicked();
+
+    height: 30px;
+    width: txt.preferred-width + 26px;
+    border-radius: 6px;
+    background: ta.has-hover
+        ? (primary ? #7d6cf0 : #323744)
+        : (primary ? Theme.accent : #262b35);
+
+    txt := Text {
+        width: 100%;
+        height: 100%;
+        text: root.text;
+        color: #ffffff;
+        font-size: 12px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    ta := TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
+export component TabButton inherits Rectangle {
+    in property <string> text: "";
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 32px;
+    width: txt.preferred-width + 34px;
+    border-radius: 7px;
+    background: active ? Theme.accent-soft : (ta.has-hover ? #23272f : transparent);
+
+    txt := Text {
+        width: 100%;
+        height: 100%;
+        text: root.text;
+        color: active ? #ffffff : Theme.text-dim;
+        font-size: 14px;
+        font-weight: active ? 700 : 400;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    ta := TouchArea {
+        clicked => { root.clicked(); }
+    }
+}

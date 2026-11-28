@@ -1,0 +1,337 @@
+import { Theme } from "theme.slint";
+
+component DialogButton inherits Rectangle {
+    in property <string> text: "";
+    in property <bool> primary: false;
+    in property <bool> warn: false;
+    callback clicked();
+
+    height: 32px;
+    width: txt.preferred-width + 32px;
+    border-radius: 6px;
+    border-width: primary || warn ? 0px : 1px;
+    border-color: Theme.accent;
+    background: warn
+        ? (ta.has-hover ? #ffc45c : #f5b84a)
+        : (primary
+            ? (ta.has-hover ? #7d6cf0 : Theme.accent)
+            : (ta.has-hover ? #2c3140 : transparent));
+
+    txt := Text {
+        width: 100%;
+        height: 100%;
+        text: root.text;
+        color: warn ? #1a1c22 : (primary ? #ffffff : Theme.accent);
+        font-size: 13px;
+        font-weight: warn || primary ? 700 : 400;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    ta := TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
+component Field inherits Rectangle {
+    in property <string> label: "";
+    in-out property <string> value: "";
+
+    VerticalLayout {
+        spacing: 4px;
+
+        Text {
+            text: root.label;
+            color: Theme.text-dim;
+            font-size: 11px;
+        }
+
+        Rectangle {
+            height: 32px;
+            border-radius: 6px;
+            background: #12141a;
+            border-width: 1px;
+            border-color: input.has-focus ? Theme.accent : Theme.card-border;
+
+            input := TextInput {
+                x: 10px;
+                y: 5px;
+                width: parent.width - 20px;
+                height: 22px;
+                text <=> root.value;
+                single-line: true;
+                color: Theme.text;
+                font-size: 13px;
+            }
+        }
+    }
+}
+
+export component LibDialog inherits Rectangle {
+    in property <bool> edit-mode: false;
+    in-out property <string> lib-name: "";
+    in-out property <string> lib-path: "";
+    in property <string> error: "";
+
+    callback confirm();
+    callback cancel();
+    callback browse();
+
+    x: 0px;
+    y: 0px;
+    width: 100%;
+    height: 100%;
+    background: rgba(0, 0, 0, 0.55);
+
+    card := Rectangle {
+        width: 520px;
+        height: 300px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        background: #22262f;
+        border-radius: 10px;
+        border-width: 1px;
+        border-color: #343a47;
+
+        VerticalLayout {
+            padding: 20px;
+            spacing: 12px;
+
+            HorizontalLayout {
+                
+                Text {
+                    text: edit-mode ? "编辑库" : "添加库目录";
+                    color: Theme.text;
+                    font-size: 16px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+
+                Rectangle { horizontal-stretch: 1; background: transparent; }
+
+                Rectangle {
+                    width: 24px;
+                    height: 24px;
+                    border-radius: 4px;
+                    background: close-ta.has-hover ? #333947 : transparent;
+
+                    Text {
+                        width: 100%;
+                        height: 100%;
+                        text: "×";
+                        color: Theme.text-dim;
+                        font-size: 16px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    close-ta := TouchArea {
+                        clicked => { root.cancel(); }
+                    }
+                }
+            }
+
+            Field {
+                label: "库名称（预览页左侧根节点显示的名字）";
+                value <=> root.lib-name;
+            }
+
+            VerticalLayout {
+                spacing: 4px;
+
+                Text {
+                    text: "目录路径";
+                    color: Theme.text-dim;
+                    font-size: 11px;
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        height: 32px;
+                        border-radius: 6px;
+                        background: #12141a;
+                        border-width: 1px;
+                        border-color: path-input.has-focus ? Theme.accent : Theme.card-border;
+
+                        path-input := TextInput {
+                            x: 10px;
+                            y: 5px;
+                            width: parent.width - 20px;
+                            height: 22px;
+                            text <=> root.lib-path;
+                            single-line: true;
+                            color: Theme.text;
+                            font-size: 13px;
+                        }
+                    }
+
+                    Rectangle {
+                        height: 32px;
+                        width: 66px;
+                        border-radius: 6px;
+                        background: browse-ta.has-hover ? #323845 : #262b35;
+
+                        Text {
+                            width: 100%;
+                            height: 100%;
+                            text: "浏览…";
+                            color: Theme.text;
+                            font-size: 12px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        browse-ta := TouchArea {
+                            clicked => { root.browse(); }
+                        }
+                    }
+                }
+            }
+
+            Text {
+                text: root.error;
+                color: Theme.danger;
+                font-size: 12px;
+                visible: root.error != "";
+            }
+
+            Rectangle { horizontal-stretch: 1; background: transparent; }
+
+            HorizontalLayout {
+                spacing: 10px;
+
+                Rectangle { horizontal-stretch: 1; background: transparent; }
+
+                DialogButton {
+                    text: "取消";
+                    clicked => { root.cancel(); }
+                }
+
+                DialogButton {
+                    text: edit-mode ? "保存" : "添加";
+                    primary: true;
+                    clicked => { root.confirm(); }
+                }
+            }
+        }
+    }
+}
+
+export component DeleteDialog inherits Rectangle {
+    in property <string> target: "";
+
+    callback confirm();
+    callback cancel();
+
+    x: 0px;
+    y: 0px;
+    width: 100%;
+    height: 100%;
+    background: rgba(0, 0, 0, 0.55);
+
+    card := Rectangle {
+        width: 480px;
+        height: 212px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        background: #26262a;
+        border-radius: 10px;
+        border-width: 1px;
+        border-color: #343a47;
+
+        VerticalLayout {
+            padding: 18px;
+            spacing: 10px;
+
+            HorizontalLayout {
+                                spacing: 10px;
+
+                Rectangle {
+                    width: 30px;
+                    height: 30px;
+                    border-radius: 15px;
+                    background: #f5b84a;
+
+                    Text {
+                        width: 100%;
+                        height: 100%;
+                        text: "!";
+                        color: #2b2b2b;
+                        font-size: 17px;
+                        font-weight: 800;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                Text {
+                    text: "删除确认";
+                    color: #ffffff;
+                    font-size: 16px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+
+                Rectangle { horizontal-stretch: 1; background: transparent; }
+
+                Rectangle {
+                    width: 24px;
+                    height: 24px;
+                    border-radius: 4px;
+                    background: close-ta.has-hover ? #34343c : transparent;
+
+                    Text {
+                        width: 100%;
+                        height: 100%;
+                        text: "×";
+                        color: Theme.text-dim;
+                        font-size: 16px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    close-ta := TouchArea {
+                        clicked => { root.cancel(); }
+                    }
+                }
+            }
+
+            Text {
+                text: "确定要删除「" + root.target + "」吗？";
+                color: #ffffff;
+                font-size: 14px;
+                font-weight: 700;
+                wrap: word-wrap;
+            }
+
+            Text {
+                text: "只会从库列表中移除，不会删除本地文件。";
+                color: Theme.text-dim;
+                font-size: 11px;
+                wrap: word-wrap;
+            }
+
+            Rectangle { horizontal-stretch: 1; background: transparent; }
+
+            HorizontalLayout {
+                spacing: 10px;
+
+                Rectangle { horizontal-stretch: 1; background: transparent; }
+
+                DialogButton {
+                    text: "取消";
+                    clicked => { root.cancel(); }
+                }
+
+                DialogButton {
+                    text: "删除";
+                    warn: true;
+                    clicked => { root.confirm(); }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,51 @@
+[package]
+name = "vvr"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+slint = { version = "1.19", default-features = false, features = [
+    "std",
+    "backend-winit",
+    "renderer-femtovg",
+    "renderer-software",
+    "compat-1-18",
+    # 通过 winit 拿到原生 HWND，用于 DPI 感知的窗口定位。
+    "unstable-winit-030",
+    "raw-window-handle-06",
+] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+image = { version = "0.25", default-features = false, features = [
+    "jpeg",
+    "png",
+    "gif",
+    "webp",
+    "bmp",
+] }
+rfd = "0.15"
+raw-window-handle = "0.6"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+slint-build = "1.19"
+winresource = "0.1"
+
+[profile.dev]
+debug = 0
+strip = "symbols"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

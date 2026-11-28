@@ -1,0 +1,60 @@
+import { Theme, TreeRow } from "theme.slint";
+
+export component TreeRowView inherits Rectangle {
+    in property <TreeRow> item;
+    private property <bool> hover: false;
+
+    callback selected();
+    callback toggled();
+
+    height: 30px;
+    background: item.selected ? Theme.accent-soft : (hover ? #22262f : transparent);
+    border-radius: 5px;
+
+    row-touch := TouchArea {
+        changed has-hover => { root.hover = row-touch.has-hover; }
+        clicked => { root.selected(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 4px + item.depth * 14px;
+        padding-right: 8px;
+        spacing: 4px;
+
+        chevron := Rectangle {
+            width: 16px;
+            height: 100%;
+            background: transparent;
+
+            if (item.has-children) : Path {
+                x: 4px;
+                y: parent.height / 2 - 3px;
+                width: 10px;
+                height: 6px;
+                viewbox-width: 10;
+                viewbox-height: 6;
+                commands: item.expanded ? "M 0 0 L 10 0 L 5 6 Z" : "M 0 0 L 6 3 L 0 6 Z";
+                fill: item.selected ? #ffffff : Theme.text-dim;
+            }
+
+            TouchArea {
+                clicked => { root.toggled(); }
+            }
+        }
+
+        Text {
+            text: item.label;
+            color: item.selected ? #ffffff : Theme.text;
+            font-size: 13px;
+            overflow: elide;
+            vertical-alignment: center;
+        }
+
+        Text {
+            text: item.count > 0 ? item.count : "";
+            color: item.selected ? #cfc6ff : Theme.text-dim;
+            font-size: 11px;
+            vertical-alignment: center;
+        }
+    }
+}

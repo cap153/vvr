@@ -1,0 +1,156 @@
+import { Theme, VarCard } from "theme.slint";
+
+export component VarCardView inherits Rectangle {
+    in property <VarCard> card;
+    private property <bool> hover: false;
+
+    callback clicked();
+    callback toggled();
+
+    background: hover ? Theme.card-bg-hover : Theme.card-bg;
+    border-radius: Theme.radius;
+    border-width: card.selected ? 1.5px : 1px;
+    border-color: card.selected ? Theme.accent : Theme.card-border;
+    clip: true;
+
+    VerticalLayout {
+        spacing: 0px;
+
+        thumb := Rectangle {
+            height: self.width;
+            background: #101218;
+            clip: true;
+
+            Image {
+                width: 100%;
+                height: 100%;
+                source: card.image;
+                image-fit: cover;
+            }
+
+            if (!card.has-preview) : Text {
+                y: parent.height / 2 - 26px;
+                width: 100%;
+                height: 26px;
+                text: "无预览";
+                color: #4a4f5b;
+                font-size: 13px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            touch := TouchArea {
+                changed has-hover => { root.hover = touch.has-hover; }
+                clicked => { root.clicked(); }
+            }
+
+            Rectangle {
+                x: 8px;
+                y: 8px;
+                width: 22px;
+                height: 22px;
+                border-radius: 5px;
+                background: card.selected ? Theme.accent : rgba(0, 0, 0, 0.45);
+                border-width: 1.5px;
+                border-color: card.selected ? #ffffff : rgba(255, 255, 255, 0.6);
+
+                if (card.selected) : Path {
+                    width: 100%;
+                    height: 100%;
+                    viewbox-width: 22;
+                    viewbox-height: 22;
+                    commands: "M 5.5 11.5 L 9.5 15.5 L 16.5 7.5";
+                    stroke: #ffffff;
+                    stroke-width: 2.4px;
+                    fill: transparent;
+                }
+
+                TouchArea {
+                    clicked => { root.toggled(); }
+                }
+            }
+
+            Rectangle {
+                x: parent.width - self.width - 8px;
+                y: 8px;
+                height: 21px;
+                width: badge-text.preferred-width + 14px;
+                border-radius: 4px;
+                background: card.badge-color;
+
+                badge-text := Text {
+                    x: 7px;
+                    width: parent.width - 14px;
+                    height: parent.height;
+                    text: card.badge;
+                    color: #ffffff;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        title-wrap := Rectangle {
+            background: transparent;
+
+            VerticalLayout {
+                padding-top: 9px;
+                padding-bottom: 9px;
+                padding-left: 11px;
+                padding-right: 11px;
+                spacing: 3px;
+
+                HorizontalLayout {
+                    min-width: 0px;
+                    spacing: 5px;
+
+                    Text {
+                        min-width: 0px;
+                        text: card.creator + ".";
+                        color: Theme.creator;
+                        font-size: 13px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+
+                    Text {
+                        min-width: 0px;
+                        horizontal-stretch: 1;
+                        text: card.name;
+                        color: Theme.text;
+                        font-size: 13px;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
+                }
+
+                HorizontalLayout {
+                    min-width: 0px;
+                    spacing: 6px;
+
+                    Text {
+                        text: card.version;
+                        color: Theme.text-dim;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                    }
+
+                    Text {
+                        min-width: 0px;
+                        horizontal-stretch: 1;
+                        text: card.detail;
+                        color: Theme.text-dim;
+                        font-size: 11px;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            TouchArea {
+                changed has-hover => { root.hover = self.has-hover; }
+                clicked => { root.clicked(); }
+            }
+        }
+    }
+}

@@ -1,0 +1,437 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme, VarCard, TreeRow, LibraryRow, ToolButton, TabButton } from "theme.slint";
+import { VarCardView } from "var_card.slint";
+import { TreeRowView } from "tree_row.slint";
+import { LibDialog, DeleteDialog } from "dialog.slint";
+
+export component MainWindow inherits Window {
+    title: "vvr — VaM 包管理器";
+    width: 1440px;
+    height: 900px;
+    background: Theme.bg;
+
+    in-out property <int> page: 0;
+    in property <string> status: "";
+    in property <int> total-count: 0;
+    in property <int> shown-count: 0;
+    in property <int> selected-count: 0;
+    in property <[VarCard]> cards: [];
+    in property <[TreeRow]> tree: [];
+    in property <[LibraryRow]> libraries: [];
+
+    in-out property <bool> dialog-open: false;
+    in-out property <int> dialog-mode: 1;
+    in-out property <string> dialog-name: "";
+    in-out property <string> dialog-path: "";
+    in property <string> dialog-error: "";
+
+    in-out property <bool> delete-open: false;
+    in property <string> delete-target: "";
+
+    callback nav(page: int);
+    callback add-library();
+    callback edit-library(index: int);
+    callback delete-library(index: int);
+    callback open-library(index: int);
+    callback confirm-dialog();
+    callback cancel-dialog();
+    callback browse-path();
+    callback confirm-delete();
+    callback cancel-delete();
+
+    callback refresh();
+    callback tree-select(path: string);
+    callback tree-toggle(path: string);
+    callback card-click(index: int);
+    callback card-toggle(index: int);
+    callback clear-selection();
+
+    VerticalLayout {
+        spacing: 0px;
+
+        // ── 顶部：库 / 预览 切换 ───────────────────────────────
+        Rectangle {
+            height: 52px;
+            background: Theme.header-bg;
+
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 16px;
+                spacing: 6px;
+
+                TabButton {
+                    text: "库";
+                    active: root.page == 0;
+                    clicked => { root.nav(0); }
+                }
+
+                TabButton {
+                    text: "预览";
+                    active: root.page == 1;
+                    clicked => { root.nav(1); }
+                }
+
+                Rectangle { horizontal-stretch: 1; background: transparent; }
+
+                Text {
+                    text: root.status;
+                    color: #c9a227;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        // ── 库页面 ─────────────────────────────────────────────
+        if (root.page == 0) : Rectangle {
+            vertical-stretch: 1;
+            min-height: 0px;
+            background: Theme.bg;
+
+            VerticalLayout {
+                padding: 22px;
+                spacing: 14px;
+
+                HorizontalLayout {
+                                        spacing: 10px;
+
+                    Text {
+                        text: "库目录";
+                        color: Theme.text;
+                        font-size: 18px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+
+                    Text {
+                        text: root.libraries.length + " 个库";
+                        color: Theme.text-dim;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                    }
+
+                    Rectangle { horizontal-stretch: 1; background: transparent; }
+
+                    ToolButton {
+                        text: "添加库目录";
+                        primary: true;
+                        clicked => { root.add-library(); }
+                    }
+                }
+
+                if (root.libraries.length == 0) : VerticalLayout {
+                    vertical-stretch: 1;
+                    alignment: center;
+                    spacing: 8px;
+
+                    Text {
+                        text: "还没有添加库目录";
+                        color: Theme.text-dim;
+                        font-size: 15px;
+                        horizontal-alignment: center;
+                    }
+
+                    Text {
+                        text: "把包含 .var 包的文件夹添加为库，预览页会扫描其中的包";
+                        color: #5b606c;
+                        font-size: 12px;
+                        horizontal-alignment: center;
+                    }
+                }
+
+                if (root.libraries.length > 0) : lib-view := ScrollView {
+                    horizontal-stretch: 1;
+                    vertical-stretch: 1;
+                    min-height: 0px;
+                    content-width: self.visible-width;
+
+                    // 正方形卡片，目标边长约 260px。
+                    property <int> lib-cols: Math.max(1, Math.floor((self.width - 4px) / 260px));
+                    property <length> lib-card-w: Math.max(240px, (self.visible-width - (self.lib-cols - 1) * 14px) / self.lib-cols);
+
+                    GridLayout {
+                        spacing: 14px;
+
+                        for lib[i] in root.libraries : Rectangle {
+                            row: i / lib-view.lib-cols;
+                            col: Math.mod(i, lib-view.lib-cols);
+                            min-width: lib-view.lib-card-w;
+                            max-width: lib-view.lib-card-w;
+                            height: lib-view.lib-card-w;
+                            border-radius: 10px;
+                            clip: true;
+                            background: Theme.card-bg;
+
+                            // 封面：该库第一个有效包的预览图
+                            Image {
+                                width: 100%;
+                                height: 100%;
+                                source: root.libraries[i].cover;
+                                image-fit: cover;
+                            }
+
+                            Rectangle {
+                                width: 100%;
+                                height: 100%;
+                                background: @linear-gradient(180deg, rgba(0, 0, 0, 0.7) 0%, rgba(0, 0, 0, 0.25) 38%, rgba(0, 0, 0, 0.95) 100%);
+                            }
+
+                            if (!root.libraries[i].has-cover) : Path {
+                                x: (parent.width - 56px) / 2;
+                                y: 64px;
+                                width: 56px;
+                                height: 44px;
+                                viewbox-width: 56;
+                                viewbox-height: 44;
+                                commands: "M 0 3 L 19 3 L 25 11 L 56 11 L 56 44 L 0 44 Z";
+                                fill: rgba(255, 255, 255, 0.09);
+                            }
+
+                            VerticalLayout {
+                                padding: 12px;
+                                spacing: 4px;
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+
+                                    Rectangle { horizontal-stretch: 1; background: transparent; }
+
+                                    ToolButton {
+                                        text: "打开";
+                                        clicked => { root.open-library(i); }
+                                    }
+
+                                    ToolButton {
+                                        text: "编辑";
+                                        clicked => { root.edit-library(i); }
+                                    }
+
+                                    ToolButton {
+                                        text: "删除";
+                                        clicked => { root.delete-library(i); }
+                                    }
+                                }
+
+                                Rectangle { vertical-stretch: 1; background: transparent; }
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+
+                                    Text {
+                                        text: root.libraries[i].name;
+                                        color: #ffffff;
+                                        font-size: 16px;
+                                        font-weight: 700;
+                                        overflow: elide;
+                                    }
+
+                                    Text {
+                                        text: root.libraries[i].missing
+                                            ? "目录不存在"
+                                            : (root.libraries[i].vars + " 个包");
+                                        color: root.libraries[i].missing ? #ff9d94 : #eef0f6;
+                                        font-size: 11px;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                Text {
+                                    text: root.libraries[i].path;
+                                    color: #e9ebf2;
+                                    font-size: 11px;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ── 预览页面 ───────────────────────────────────────────
+        if (root.page == 1) : preview := Rectangle {
+            vertical-stretch: 1;
+            min-height: 0px;
+            background: Theme.bg;
+
+            // 每格目标宽度约 250px，随窗口宽度自适应列数。
+            property <int> cols: Math.max(1, Math.floor((self.width - 236px - 32px - 16px) / 250px));
+            property <length> card-w: Math.max(140px, (self.width - 236px - 32px - (self.cols - 1) * 14px) / self.cols);
+
+            VerticalLayout {
+                spacing: 0px;
+
+                HorizontalLayout {
+                    vertical-stretch: 1;
+                    min-height: 0px;
+                    spacing: 0px;
+
+                    // 左侧目录树
+                    Rectangle {
+                        width: 236px;
+                        background: Theme.sidebar-bg;
+
+                        if (root.libraries.length == 0) : Text {
+                            x: 16px;
+                            y: 16px;
+                            width: parent.width - 32px;
+                            text: "还没有库\n请到「库」页添加";
+                            color: Theme.text-dim;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+
+                        ScrollView {
+                            width: 100%;
+                            height: 100%;
+                            content-width: self.visible-width;
+
+                            VerticalLayout {
+                                padding-top: 10px;
+                                padding-bottom: 10px;
+                                padding-left: 6px;
+                                padding-right: 6px;
+                                spacing: 2px;
+
+                                for row[i] in root.tree : TreeRowView {
+                                    item: root.tree[i];
+                                    selected => { root.tree-select(root.tree[i].path); }
+                                    toggled => { root.tree-toggle(root.tree[i].path); }
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            x: parent.width - 1px;
+                            width: 1px;
+                            height: 100%;
+                            background: Theme.divider;
+                        }
+                    }
+
+                    // 右侧卡片区
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        background: Theme.bg;
+
+                        if (root.cards.length == 0) : VerticalLayout {
+                            alignment: center;
+                            spacing: 8px;
+
+                            Text {
+                                text: root.libraries.length == 0
+                                    ? "还没有库"
+                                    : (root.status == "" ? "在左侧选择一个库" : root.status);
+                                color: Theme.text-dim;
+                                font-size: 14px;
+                                horizontal-alignment: center;
+                            }
+
+                            Text {
+                                text: root.libraries.length == 0
+                                    ? "到「库」页面添加包含 .var 包的目录"
+                                    : "点击左侧根节点查看该库里的包";
+                                color: #5b606c;
+                                font-size: 12px;
+                                horizontal-alignment: center;
+                            }
+                        }
+
+                        ScrollView {
+                            width: 100%;
+                            height: 100%;
+                            content-width: self.visible-width;
+
+                            GridLayout {
+                                padding: 16px;
+                                spacing: 14px;
+
+                                for card[i] in root.cards : VarCardView {
+                                    row: i / preview.cols;
+                                    col: Math.mod(i, preview.cols);
+                                    min-width: preview.card-w;
+                                    max-width: preview.card-w;
+                                    height: preview.card-w + 60px;
+                                    card: root.cards[i];
+                                    clicked => { root.card-click(i); }
+                                    toggled => { root.card-toggle(i); }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 底栏：刷新在最左
+                Rectangle {
+                    height: 34px;
+                    background: Theme.header-bg;
+
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 16px;
+                        spacing: 12px;
+
+                        ToolButton {
+                            text: "刷新";
+                            clicked => { root.refresh(); }
+                        }
+
+                        Text {
+                            text: "共 " + root.total-count + " 个包 · 当前显示 " + root.shown-count;
+                            color: Theme.text-dim;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                        }
+
+                        Text {
+                            text: root.selected-count > 0 ? "已选 " + root.selected-count : "";
+                            color: Theme.creator;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                        }
+
+                        Rectangle { horizontal-stretch: 1; background: transparent; }
+
+                        if (root.selected-count > 0) : Rectangle {
+                            height: 20px;
+                            width: clear-txt.preferred-width + 16px;
+                            border-radius: 4px;
+                            background: clear-touch.has-hover ? #323744 : #262b35;
+
+                            clear-txt := Text {
+                                width: 100%;
+                                height: 100%;
+                                text: "清除选择";
+                                color: Theme.text;
+                                font-size: 11px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+
+                            clear-touch := TouchArea {
+                                clicked => { root.clear-selection(); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ── 弹窗 ───────────────────────────────────────────────────
+    if (root.dialog-open) : LibDialog {
+        edit-mode: root.dialog-mode == 2;
+        lib-name <=> root.dialog-name;
+        lib-path <=> root.dialog-path;
+        error: root.dialog-error;
+        confirm => { root.confirm-dialog(); }
+        cancel => { root.cancel-dialog(); }
+        browse => { root.browse-path(); }
+    }
+
+    if (root.delete-open) : DeleteDialog {
+        target: root.delete-target;
+        confirm => { root.confirm-delete(); }
+        cancel => { root.cancel-delete(); }
+    }
+}

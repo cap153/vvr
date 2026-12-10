@@ -3,30 +3,52 @@ import { Theme, VarCard, TreeRow, LibraryRow, ToolButton, TabButton } from "them
 import { VarCardView } from "var_card.slint";
 import { TreeRowView } from "tree_row.slint";
 import { LibDialog, DeleteDialog } from "dialog.slint";
+import { I18n } from "i18n.slint";
+export { I18n } from "i18n.slint";
+import { SettingsPage } from "settings_page.slint";
 
 export component MainWindow inherits Window {
-    title: "vvr — VaM 包管理器";
-    width: 1440px;
-    height: 900px;
+    title: I18n.app_title;
     background: Theme.bg;
 
     in-out property <int> page: 0;
-    in property <string> status: "";
+    in property <int> status-code: 0;
+    in-out property <int> language-index: 0;
     in property <int> total-count: 0;
     in property <int> shown-count: 0;
     in property <int> selected-count: 0;
     in property <[VarCard]> cards: [];
     in property <[TreeRow]> tree: [];
     in property <[LibraryRow]> libraries: [];
+    in-out property <length> sidebar-width: 236px;
+    in property <int> sync-code: 0;
+    in property <int> sync-added: 0;
+    in property <int> sync-removed: 0;
+    in property <bool> sync-dir-removed: false;
+    private property <bool> sync-show: false;
+    changed sync-code => { root.sync-show = root.sync-code != 0; }
+    Timer {
+        interval: 4s;
+        // 同步中（5）可能是首次装服务 + UAC，不能在 4 秒后把状态藏掉。
+        running: root.sync-show && root.sync-code != 5;
+        triggered => { root.sync-show = false; }
+    }
 
     in-out property <bool> dialog-open: false;
     in-out property <int> dialog-mode: 1;
+    /// 0 库目录 / 1 游戏本体
+    in property <int> dialog-kind: 0;
     in-out property <string> dialog-name: "";
     in-out property <string> dialog-path: "";
-    in property <string> dialog-error: "";
+    in property <int> dialog-error-code: 0;
 
     in-out property <bool> delete-open: false;
     in property <string> delete-target: "";
+    in property <int> delete-kind: 0;
+
+    in property <[string]> game-names: [];
+    in property <bool> has-games: false;
+    in-out property <int> game-index: 0;
 
     callback nav(page: int);
     callback add-library();
@@ -38,8 +60,14 @@ export component MainWindow inherits Window {
     callback browse-path();
     callback confirm-delete();
     callback cancel-delete();
+    callback language-changed(index: int);
+    callback add-game();
+    callback edit-game(index: int);
+    callback delete-game(index: int);
+    callback game-changed(index: int);
+    callback sidebar-width-changed(width: float);
+    callback sync-links();
 
-    callback refresh();
     callback tree-select(path: string);
     callback tree-toggle(path: string);
     callback card-click(index: int);
@@ -60,21 +88,28 @@ export component MainWindow inherits Window {
                 spacing: 6px;
 
                 TabButton {
-                    text: "库";
+                    text: I18n.nav_library;
                     active: root.page == 0;
                     clicked => { root.nav(0); }
                 }
 
                 TabButton {
-                    text: "预览";
+                    text: I18n.nav_preview;
                     active: root.page == 1;
                     clicked => { root.nav(1); }
+                }
+
+                TabButton {
+                    text: I18n.nav_settings;
+                    active: root.page == 2;
+                    clicked => { root.nav(2); }
                 }
 
                 Rectangle { horizontal-stretch: 1; background: transparent; }
 
                 Text {
-                    text: root.status;
+                    text: root.status-code == 1 ? I18n.scanning
+                        : (root.status-code == 2 ? I18n.folder_missing : "");
                     color: #c9a227;
                     font-size: 12px;
                     vertical-alignment: center;
@@ -96,7 +131,7 @@ export component MainWindow inherits Window {
                                         spacing: 10px;
 
                     Text {
-                        text: "库目录";
+                        text: I18n.library_folders;
                         color: Theme.text;
                         font-size: 18px;
                         font-weight: 700;
@@ -104,7 +139,7 @@ export component MainWindow inherits Window {
                     }
 
                     Text {
-                        text: root.libraries.length + " 个库";
+                        text: I18n.library_count(root.libraries.length);
                         color: Theme.text-dim;
                         font-size: 12px;
                         vertical-alignment: center;
@@ -113,7 +148,7 @@ export component MainWindow inherits Window {
                     Rectangle { horizontal-stretch: 1; background: transparent; }
 
                     ToolButton {
-                        text: "添加库目录";
+                        text: I18n.add_library;
                         primary: true;
                         clicked => { root.add-library(); }
                     }
@@ -125,14 +160,14 @@ export component MainWindow inherits Window {
                     spacing: 8px;
 
                     Text {
-                        text: "还没有添加库目录";
+                        text: I18n.no_libraries;
                         color: Theme.text-dim;
                         font-size: 15px;
                         horizontal-alignment: center;
                     }
 
                     Text {
-                        text: "把包含 .var 包的文件夹添加为库，预览页会扫描其中的包";
+                        text: I18n.no_libraries_hint;
                         color: #5b606c;
                         font-size: 12px;
                         horizontal-alignment: center;
@@ -197,17 +232,17 @@ export component MainWindow inherits Window {
                                     Rectangle { horizontal-stretch: 1; background: transparent; }
 
                                     ToolButton {
-                                        text: "打开";
+                                        text: I18n.open;
                                         clicked => { root.open-library(i); }
                                     }
 
                                     ToolButton {
-                                        text: "编辑";
+                                        text: I18n.edit;
                                         clicked => { root.edit-library(i); }
                                     }
 
                                     ToolButton {
-                                        text: "删除";
+                                        text: I18n.delete;
                                         clicked => { root.delete-library(i); }
                                     }
                                 }
@@ -227,8 +262,8 @@ export component MainWindow inherits Window {
 
                                     Text {
                                         text: root.libraries[i].missing
-                                            ? "目录不存在"
-                                            : (root.libraries[i].vars + " 个包");
+                                            ? I18n.folder_missing
+                                            : I18n.packages(root.libraries[i].vars);
                                         color: root.libraries[i].missing ? #ff9d94 : #eef0f6;
                                         font-size: 11px;
                                         vertical-alignment: center;
@@ -255,27 +290,31 @@ export component MainWindow inherits Window {
             background: Theme.bg;
 
             // 每格目标宽度约 250px，随窗口宽度自适应列数。
-            property <int> cols: Math.max(1, Math.floor((self.width - 236px - 32px - 16px) / 250px));
-            property <length> card-w: Math.max(140px, (self.width - 236px - 32px - (self.cols - 1) * 14px) / self.cols);
+            property <int> cols: Math.max(1, Math.floor((self.width - root.sidebar-width - 32px - 16px) / 250px));
+            property <length> card-w: Math.max(140px, (self.width - root.sidebar-width - 32px - (self.cols - 1) * 14px) / self.cols);
 
             VerticalLayout {
                 spacing: 0px;
 
-                HorizontalLayout {
+                body := Rectangle {
                     vertical-stretch: 1;
                     min-height: 0px;
-                    spacing: 0px;
+
+                    HorizontalLayout {
+                        width: 100%;
+                        height: 100%;
+                        spacing: 0px;
 
                     // 左侧目录树
                     Rectangle {
-                        width: 236px;
+                        width: root.sidebar-width;
                         background: Theme.sidebar-bg;
 
                         if (root.libraries.length == 0) : Text {
                             x: 16px;
                             y: 16px;
                             width: parent.width - 32px;
-                            text: "还没有库\n请到「库」页添加";
+                            text: I18n.no_libraries;
                             color: Theme.text-dim;
                             font-size: 12px;
                             wrap: word-wrap;
@@ -320,8 +359,10 @@ export component MainWindow inherits Window {
 
                             Text {
                                 text: root.libraries.length == 0
-                                    ? "还没有库"
-                                    : (root.status == "" ? "在左侧选择一个库" : root.status);
+                                    ? I18n.no_libraries
+                                    : (root.status-code == 1 ? I18n.scanning
+                                    : (root.status-code == 2 ? I18n.folder_missing
+                                    : I18n.pick_library));
                                 color: Theme.text-dim;
                                 font-size: 14px;
                                 horizontal-alignment: center;
@@ -329,8 +370,8 @@ export component MainWindow inherits Window {
 
                             Text {
                                 text: root.libraries.length == 0
-                                    ? "到「库」页面添加包含 .var 包的目录"
-                                    : "点击左侧根节点查看该库里的包";
+                                    ? I18n.to_library_hint
+                                    : I18n.pick_root_hint;
                                 color: #5b606c;
                                 font-size: 12px;
                                 horizontal-alignment: center;
@@ -359,9 +400,50 @@ export component MainWindow inherits Window {
                             }
                         }
                     }
+                    }
+
+                    // 侧栏分界线：8px 热区跨骑在边界上，悬停/拖动时显示 2px 主题色。
+                    Rectangle {
+                        x: root.sidebar-width - 4px;
+                        y: 0px;
+                        width: 8px;
+                        height: 100%;
+                        z: 30;
+                        background: transparent;
+
+                        Rectangle {
+                            x: (parent.width - self.width) / 2;
+                            width: 2px;
+                            height: 100%;
+                            border-radius: 1px;
+                            background: Theme.accent;
+                            opacity: (rz-ta.has-hover || rz-ta.pressed) ? 1.0 : 0.0;
+                            animate opacity { duration: 150ms; easing: ease-out; }
+                        }
+
+                        rz-ta := TouchArea {
+                            width: 100%;
+                            height: 100%;
+                            mouse-cursor: col-resize;
+                            moved => {
+                                if (self.pressed) {
+                                    let raw = self.absolute-position.x + self.mouse-x - body.absolute-position.x;
+                                    let maxw = Math.min(520px, body.width - 420px);
+                                    if (maxw > 180px) {
+                                        root.sidebar-width = Math.max(180px, Math.min(maxw, raw));
+                                    }
+                                }
+                            }
+                            pointer-event(e) => {
+                                if (e.kind == PointerEventKind.up) {
+                                    root.sidebar-width-changed(root.sidebar-width / 1px);
+                                }
+                            }
+                        }
+                    }
                 }
 
-                // 底栏：刷新在最左
+                // 底栏：统计 / 已选 / 同步
                 Rectangle {
                     height: 34px;
                     background: Theme.header-bg;
@@ -371,20 +453,15 @@ export component MainWindow inherits Window {
                         padding-right: 16px;
                         spacing: 12px;
 
-                        ToolButton {
-                            text: "刷新";
-                            clicked => { root.refresh(); }
-                        }
-
                         Text {
-                            text: "共 " + root.total-count + " 个包 · 当前显示 " + root.shown-count;
+                            text: I18n.total_shown(root.total-count, root.shown-count);
                             color: Theme.text-dim;
                             font-size: 11px;
                             vertical-alignment: center;
                         }
 
                         Text {
-                            text: root.selected-count > 0 ? "已选 " + root.selected-count : "";
+                            text: root.selected-count > 0 ? I18n.selected(root.selected-count) : "";
                             color: Theme.creator;
                             font-size: 11px;
                             vertical-alignment: center;
@@ -401,7 +478,7 @@ export component MainWindow inherits Window {
                             clear-txt := Text {
                                 width: 100%;
                                 height: 100%;
-                                text: "清除选择";
+                                text: I18n.clear_selection;
                                 color: Theme.text;
                                 font-size: 11px;
                                 horizontal-alignment: center;
@@ -412,24 +489,61 @@ export component MainWindow inherits Window {
                                 clicked => { root.clear-selection(); }
                             }
                         }
+
+                        if (root.sync-show) : Text {
+                            text: root.sync-code == 1
+                                ? I18n.sync_done(root.sync-added, root.sync-removed)
+                                : (root.sync-code == 2
+                                    ? I18n.sync_cleared(root.sync-removed, root.sync-dir-removed)
+                                    : (root.sync-code == 4
+                                        ? I18n.sync_no_root
+                                        : (root.sync-code == 5 ? I18n.sync_running : I18n.sync_failed)));
+                            color: root.sync-code == 1 || root.sync-code == 2
+                                ? Theme.creator
+                                : (root.sync-code == 5 ? Theme.text-dim : Theme.danger);
+                            font-size: 11px;
+                            vertical-alignment: center;
+                        }
+
+                        ToolButton {
+                            text: I18n.sync;
+                            primary: true;
+                            clicked => { root.sync-links(); }
+                        }
                     }
                 }
             }
+        }
+
+        if (root.page == 2) : SettingsPage {
+            vertical-stretch: 1;
+            min-height: 0px;
+            language-index <=> root.language-index;
+            language_changed(i) => { root.language-changed(i); }
+            game-names: root.game-names;
+            has-games: root.has-games;
+            game-index: root.game-index;
+            game_changed(i) => { root.game-changed(i); }
+            add_game => { root.add-game(); }
+            edit_game(i) => { root.edit-game(i); }
+            delete_game(i) => { root.delete-game(i); }
         }
     }
 
     // ── 弹窗 ───────────────────────────────────────────────────
     if (root.dialog-open) : LibDialog {
         edit-mode: root.dialog-mode == 2;
+        kind: root.dialog-kind;
         lib-name <=> root.dialog-name;
         lib-path <=> root.dialog-path;
-        error: root.dialog-error;
+        error-code: root.dialog-error-code;
         confirm => { root.confirm-dialog(); }
         cancel => { root.cancel-dialog(); }
         browse => { root.browse-path(); }
     }
 
     if (root.delete-open) : DeleteDialog {
+        kind: root.delete-kind;
         target: root.delete-target;
         confirm => { root.confirm-delete(); }
         cancel => { root.cancel-delete(); }

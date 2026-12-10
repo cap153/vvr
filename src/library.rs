@@ -19,11 +19,7 @@ struct Store {
 }
 
 pub fn store_path() -> PathBuf {
-    let base = std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("vvr").join("libraries.json")
+    crate::paths::data_dir().join("libraries.json")
 }
 
 pub fn load() -> Vec<Library> {
@@ -42,18 +38,11 @@ pub fn load() -> Vec<Library> {
 
 pub fn save(libs: &[Library]) {
     let path = store_path();
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
     let store = Store {
         libraries: libs.to_vec(),
     };
     match serde_json::to_string_pretty(&store) {
-        Ok(text) => {
-            if let Err(e) = std::fs::write(&path, text) {
-                eprintln!("写入库清单失败 {}: {e}", path.display());
-            }
-        }
+        Ok(text) => crate::paths::write_atomic(&path, &text),
         Err(e) => eprintln!("序列化库清单失败: {e}"),
     }
 }

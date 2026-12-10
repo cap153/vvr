@@ -1,0 +1,151 @@
+// 界面文案（中文 / English）。lang 由 Rust 按设置注入。
+// 带数字的句子用这里的函数拼，避免在 Rust 侧重复维护两份文案。
+
+export global I18n {
+    in-out property <string> lang: "zh";
+    out property <bool> zh: lang == "zh";
+
+    out property <string> app_title: zh ? "vvr — VaM 包管理器" : "vvr — VaM package manager";
+
+    out property <string> nav_library: zh ? "库" : "Library";
+    out property <string> nav_preview: zh ? "预览" : "Preview";
+    out property <string> nav_settings: zh ? "设置" : "Settings";
+
+    out property <string> library_folders: zh ? "库目录" : "Library folders";
+    out property <string> add_library: zh ? "添加库目录" : "Add library";
+    out property <string> no_libraries: zh ? "还没有添加库目录" : "No library folders yet";
+    out property <string> no_libraries_hint: zh
+        ? "把包含 .var 包的文件夹添加为库，预览页会扫描其中的包"
+        : "Add a folder that contains .var packages; the preview page scans it";
+    out property <string> open: zh ? "打开" : "Open";
+    out property <string> edit: zh ? "编辑" : "Edit";
+    out property <string> delete: zh ? "删除" : "Delete";
+    out property <string> cancel: zh ? "取消" : "Cancel";
+    out property <string> save: zh ? "保存" : "Save";
+    out property <string> add: zh ? "添加" : "Add";
+    out property <string> browse: zh ? "浏览…" : "Browse…";
+    out property <string> folder_missing: zh ? "目录不存在" : "Folder not found";
+    out property <string> scanning: zh ? "扫描中…" : "Scanning…";
+
+    out property <string> dialog_add_title: zh ? "添加库目录" : "Add library folder";
+    out property <string> choose_library_dir: zh ? "选择库目录" : "Choose library folder";
+    out property <string> choose_game_dir: zh
+        ? "选择游戏目录（AddonPackages 的上一级）"
+        : "Choose game folder (parent of AddonPackages)";
+    out property <string> dialog_edit_title: zh ? "编辑库" : "Edit library";
+    out property <string> field_name: zh
+        ? "库名称（预览页左侧根节点显示的名字）"
+        : "Library name (shown as the root node in preview)";
+    out property <string> field_path: zh ? "目录路径" : "Folder path";
+
+    out property <string> delete_title: zh ? "删除确认" : "Delete library";
+    out property <string> delete_note: zh
+        ? "只会从库列表中移除，不会删除本地文件。"
+        : "Only removes it from the library list. Local files are never deleted.";
+
+    out property <string> err_name: zh ? "请输入库名称" : "Enter a library name";
+    out property <string> err_path: zh ? "请选择库目录" : "Choose a library folder";
+    out property <string> err_invalid: zh
+        ? "目录不存在，请选择有效目录"
+        : "The folder does not exist — choose a valid one";
+    out property <string> err_dup: zh
+        ? "该目录已经在库中"
+        : "This folder is already in your libraries";
+
+    out property <string> sync: zh ? "同步" : "Sync";
+    out property <string> sync_running: zh ? "正在同步…" : "Syncing…";
+    out property <string> sync_failed: zh
+        ? "同步失败：无法创建符号链接，请检查权限或 AddonPackages 路径"
+        : "Sync failed: cannot create symlinks — check permissions or the AddonPackages path";
+    out property <string> sync_no_root: zh
+        ? "所选游戏路径下没有 AddonPackages，请检查游戏路径"
+        : "No AddonPackages under the selected game path — check the game path";
+
+    out property <string> clear_selection: zh ? "清除选择" : "Clear selection";
+    out property <string> no_preview: zh ? "无预览" : "No preview";
+    out property <string> pick_library: zh ? "在左侧选择一个库" : "Select a library on the left";
+    out property <string> pick_root_hint: zh
+        ? "点击左侧根节点查看该库里的包"
+        : "Click a root node to browse that library";
+    out property <string> to_library_hint: zh
+        ? "到「库」页面添加包含 .var 包的目录"
+        : "Add a folder with .var packages on the Library page";
+
+    out property <string> settings_title: zh ? "设置" : "Settings";
+    out property <string> general: zh ? "通用" : "General";
+    out property <string> game_body: zh ? "游戏路径" : "Game path";
+    out property <string> game_none: zh ? "尚未添加游戏路径" : "No game path yet";
+    out property <string> game_hint: zh
+        ? "同步时会写入所选游戏的 AddonPackages/vvr-link"
+        : "Sync writes links into the selected game's AddonPackages/vvr-link";
+    out property <string> dialog_add_game: zh ? "添加游戏路径" : "Add game path";
+    out property <string> dialog_edit_game: zh ? "编辑游戏路径" : "Edit game path";
+    out property <string> field_alias: zh ? "游戏别名" : "Game alias";
+    out property <string> field_game_path: zh
+        ? "游戏根目录（AddonPackages 的上一级）"
+        : "Game folder (parent of AddonPackages)";
+    out property <string> err_game_alias: zh ? "请输入游戏别名" : "Enter a game alias";
+    out property <string> err_game_path: zh
+        ? "请选择游戏目录"
+        : "Choose the game folder";
+    out property <string> err_game_dup: zh
+        ? "该路径已经添加过了"
+        : "This folder has already been added";
+    out property <string> delete_game_title: zh ? "删除游戏路径" : "Delete game path";
+    out property <string> delete_game_note: zh
+        ? "只会从列表中移除，不会删除磁盘上的任何文件。"
+        : "Only removes it from the list. Nothing on disk is deleted.";
+    out property <string> modify: zh ? "修改" : "Edit";
+    out property <string> display_language: zh ? "显示语言" : "Display language";
+    out property <string> language_hint: zh
+        ? "切换后界面文案立即生效"
+        : "Changes apply immediately";
+
+    out property <string> lang_system: zh ? "跟随系统" : "System default";
+    out property <string> lang_zh: "简体中文";
+    out property <string> lang_en: "English";
+
+    out property <[string]> package_kinds: zh
+        ? ["场景", "人物", "服装", "插件", "资源", "其它"]
+        : ["Scene", "Look", "Clothing", "Plugin", "Asset", "Other"];
+
+    public pure function packages(n: int) -> string {
+        return zh ? n + " 个包" : (n == 1 ? "1 VAR" : n + " VARs");
+    }
+
+    public pure function library_count(n: int) -> string {
+        return zh ? n + " 个库" : (n == 1 ? "1 library" : n + " libraries");
+    }
+
+    public pure function deps(n: int) -> string {
+        return zh ? "依赖 " + n : "deps " + n;
+    }
+
+    public pure function total_shown(total: int, shown: int) -> string {
+        return zh
+            ? "共 " + total + " 个包 · 当前显示 " + shown
+            : (total == 1 ? "1 VAR total" : total + " VARs total") + " · showing " + shown;
+    }
+
+    public pure function selected(n: int) -> string {
+        return zh ? "已选 " + n : "Selected " + n;
+    }
+
+    public pure function sync_done(added: int, removed: int) -> string {
+        return zh
+            ? "已同步：新增 " + added + " 个，移除 " + removed + " 个"
+            : "Synced: " + added + " added, " + removed + " removed";
+    }
+
+    public pure function sync_cleared(n: int, removed_dir: bool) -> string {
+        return removed_dir
+            ? (zh ? "已清空并删除 vvr-link" : "vvr-link cleared and removed")
+            : (n == 0
+                ? (zh ? "没有需要清理的链接" : "Nothing to clean up")
+                : (zh ? "已清理 " + n + " 个链接" : "Cleared " + n + " links"));
+    }
+
+    public pure function delete_question(name: string) -> string {
+        return zh ? "确定要删除「" + name + "」吗？" : "Delete \"" + name + "\"?";
+    }
+}

@@ -1,4 +1,5 @@
 import { Theme, VarCard } from "theme.slint";
+import { I18n } from "i18n.slint";
 
 export component VarCardView inherits Rectangle {
     in property <VarCard> card;
@@ -32,7 +33,7 @@ export component VarCardView inherits Rectangle {
                 y: parent.height / 2 - 26px;
                 width: 100%;
                 height: 26px;
-                text: "无预览";
+                text: I18n.no_preview;
                 color: #4a4f5b;
                 font-size: 13px;
                 horizontal-alignment: center;
@@ -82,7 +83,7 @@ export component VarCardView inherits Rectangle {
                     x: 7px;
                     width: parent.width - 14px;
                     height: parent.height;
-                    text: card.badge;
+                    text: I18n.package_kinds[card.kind];
                     color: #ffffff;
                     font-size: 11px;
                     vertical-alignment: center;
@@ -138,7 +139,7 @@ export component VarCardView inherits Rectangle {
                     Text {
                         min-width: 0px;
                         horizontal-stretch: 1;
-                        text: card.detail;
+                        text: card.size-text + " · " + I18n.deps(card.deps);
                         color: Theme.text-dim;
                         font-size: 11px;
                         overflow: elide;

@@ -8,7 +8,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum VarKind {
     Scene,
     Look,
@@ -19,14 +19,15 @@ pub enum VarKind {
 }
 
 impl VarKind {
-    pub fn label(self) -> &'static str {
+    /// 与 `ui/i18n.slint` 的 package-kinds 下标一致。
+    pub fn index(self) -> i32 {
         match self {
-            VarKind::Scene => "场景",
-            VarKind::Look => "人物",
-            VarKind::Clothing => "服装",
-            VarKind::Plugin => "插件",
-            VarKind::Asset => "资源",
-            VarKind::Other => "其它",
+            VarKind::Scene => 0,
+            VarKind::Look => 1,
+            VarKind::Clothing => 2,
+            VarKind::Plugin => 3,
+            VarKind::Asset => 4,
+            VarKind::Other => 5,
         }
     }
 
@@ -43,13 +44,13 @@ impl VarKind {
 }
 
 /// 预览图来源：zip 内条目，或包旁边同名的 jpg/png。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Preview {
     Entry(String),
     File(PathBuf),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct VarPackage {
     pub path: PathBuf,
     pub creator: String,
@@ -66,13 +67,43 @@ pub struct VarPackage {
 /// 递归扫描 root 下所有 `.var` 文件。
 pub fn scan(root: &Path) -> Vec<VarPackage> {
     let mut files = Vec::new();
-    collect_vars(root, 0, &mut files);
+    let mut seen = std::collections::HashSet::new();
+    collect_vars(root, 0, &mut files, &mut seen);
     files.sort();
-    files.into_iter().map(|p| inspect(&p)).collect()
+    files.into_iter().map(|p| inspect_file(&p)).collect()
 }
 
-fn collect_vars(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+/// 带元数据缓存的全量扫描：没变过的包直接复用上次读到的结果，
+/// 只有新增/改动过的 `.var` 才去打开 zip。
+pub fn scan_cached(root: &Path, cache: &std::collections::HashMap<u64, VarPackage>) -> Vec<VarPackage> {
+    let mut files = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    collect_vars(root, 0, &mut files, &mut seen);
+    files.sort();
+    files
+        .into_iter()
+        .map(|path| {
+            let key = cache_key(&path);
+            cache
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| inspect_file(&path))
+        })
+        .collect()
+}
+
+fn collect_vars(
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<PathBuf>,
+    seen: &mut std::collections::HashSet<PathBuf>,
+) {
     if depth > 16 {
+        return;
+    }
+    // 库目录里可能有指向别处的目录链接；用 canonicalize 去重防循环。
+    let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if !seen.insert(canon) {
         return;
     }
     let Ok(rd) = std::fs::read_dir(dir) else {
@@ -86,15 +117,25 @@ fn collect_vars(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
             continue;
         }
         let Ok(ft) = entry.file_type() else { continue };
-        if ft.is_dir() {
-            collect_vars(&path, depth + 1, out);
-        } else if ft.is_file() && name.to_ascii_lowercase().ends_with(".var") {
-            out.push(path);
+        let is_dir = ft.is_dir()
+            || (ft.is_symlink()
+                && entry.metadata().map(|m| m.is_dir()).unwrap_or(false));
+        if is_dir {
+            collect_vars(&path, depth + 1, out, seen);
+        } else if name.to_ascii_lowercase().ends_with(".var") {
+            // VaM 用户经常把 .var 链接到别的盘；符号链接文件也算。
+            let is_file = ft.is_file()
+                || (ft.is_symlink()
+                    && entry.metadata().map(|m| m.is_file()).unwrap_or(false));
+            if is_file {
+                out.push(path);
+            }
         }
     }
 }
 
-fn inspect(path: &Path) -> VarPackage {
+/// 只读取单个 `.var`（增量刷新用）。
+pub fn inspect_file(path: &Path) -> VarPackage {
     let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let key = cache_key(path);
     let stem = path
@@ -107,35 +148,33 @@ fn inspect(path: &Path) -> VarPackage {
     let mut preview = None;
     let mut deps = 0usize;
 
-    if let Ok(file) = File::open(path) {
-        if let Ok(mut zip) = zip::ZipArchive::new(file) {
+    if let Ok(file) = File::open(path)
+        && let Ok(mut zip) = zip::ZipArchive::new(file) {
             let names: Vec<String> = zip.file_names().map(|s| s.to_string()).collect();
 
             kind = classify(&names);
             preview = pick_preview(&names).map(Preview::Entry);
 
             if let Ok(mut meta) = zip.by_name("meta.json") {
+                // meta.json 正常只有几 KB；限制一下，避免恶意/损坏的包把内存吃光。
                 let mut buf = Vec::new();
-                if meta.read_to_end(&mut buf).is_ok() {
-                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&buf) {
-                        if let Some(s) = v.get("creatorName").and_then(|x| x.as_str()) {
-                            if !s.is_empty() {
+                if meta.size() <= 1024 * 1024
+                    && meta.by_ref().take(1024 * 1024).read_to_end(&mut buf).is_ok()
+                    && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&buf) {
+                        if let Some(s) = v.get("creatorName").and_then(|x| x.as_str())
+                            && !s.is_empty() {
                                 creator = s.to_string();
                             }
-                        }
-                        if let Some(s) = v.get("packageName").and_then(|x| x.as_str()) {
-                            if !s.is_empty() {
+                        if let Some(s) = v.get("packageName").and_then(|x| x.as_str())
+                            && !s.is_empty() {
                                 package = s.to_string();
                             }
-                        }
                         if let Some(d) = v.get("dependencies").and_then(|x| x.as_object()) {
                             deps = d.len();
                         }
                     }
-                }
             }
         }
-    }
 
     if preview.is_none() {
         for ext in ["jpg", "jpeg", "png", "webp"] {
@@ -223,7 +262,7 @@ fn pick_preview(names: &[String]) -> Option<String> {
         })
 }
 
-fn cache_key(path: &Path) -> u64 {
+pub fn cache_key(path: &Path) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     path.hash(&mut h);
@@ -236,6 +275,20 @@ fn cache_key(path: &Path) -> u64 {
                 .hash(&mut h);
         }
     }
+    // 外挂封面图也是这个包的一部分：换了图不能继续用旧缩略图。
+    for ext in ["jpg", "jpeg", "png", "webp", "bmp"] {
+        let side = path.with_extension(ext);
+        if let Ok(m) = std::fs::metadata(&side) {
+            ext.hash(&mut h);
+            m.len().hash(&mut h);
+            if let Ok(t) = m.modified() {
+                t.duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0)
+                    .hash(&mut h);
+            }
+        }
+    }
     h.finish()
 }
 
@@ -243,16 +296,26 @@ fn cache_key(path: &Path) -> u64 {
 pub fn load(var: &Path, p: &Preview, max_w: u32, max_h: u32) -> Result<(u32, u32, Vec<u8>), String> {
     let bytes = match p {
         Preview::File(path) => {
+            const MAX_PREVIEW: u64 = 64 * 1024 * 1024;
+            let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            if size > MAX_PREVIEW {
+                return Err(format!("预览图过大（{size} 字节）"));
+            }
             std::fs::read(path).map_err(|e| format!("读取 {} 失败: {e}", path.display()))?
         }
         Preview::Entry(entry) => {
             let file = File::open(var).map_err(|e| format!("打开 {} 失败: {e}", var.display()))?;
             let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("解析 zip 失败: {e}"))?;
-            let mut zf = zip
+            let zf = zip
                 .by_name(entry)
                 .map_err(|e| format!("读取条目 {entry} 失败: {e}"))?;
+            const MAX_PREVIEW: u64 = 64 * 1024 * 1024;
+            if zf.size() > MAX_PREVIEW {
+                return Err(format!("预览图过大（{} 字节）", zf.size()));
+            }
             let mut buf = Vec::with_capacity(zf.size() as usize);
-            zf.read_to_end(&mut buf)
+            zf.take(MAX_PREVIEW)
+                .read_to_end(&mut buf)
                 .map_err(|e| format!("解压 {entry} 失败: {e}"))?;
             buf
         }

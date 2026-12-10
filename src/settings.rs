@@ -1,0 +1,186 @@
+//! 应用设置的持久化：显示语言、侧栏宽度、游戏本体（AddonPackages）列表。
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Game {
+    /// 游戏别名（下拉列表里显示的名字）。
+    pub name: String,
+    /// 游戏根目录（AddonPackages 的上一级）。
+    pub path: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Settings {
+    /// "system" / "zh-CN" / "en"
+    #[serde(default)]
+    pub language: String,
+    /// 预览页左侧目录树宽度（逻辑像素）。
+    #[serde(default = "default_sidebar_width")]
+    pub sidebar_width: f32,
+    /// 多个游戏本体（各自的 AddonPackages）。
+    #[serde(default)]
+    pub games: Vec<Game>,
+    /// 当前选中的游戏下标。
+    #[serde(default)]
+    pub game_index: usize,
+    /// 每个游戏各自记住的预览页勾选：游戏路径 -> .var 路径列表。
+    #[serde(default)]
+    pub selections: HashMap<String, Vec<String>>,
+    /// 旧版单一路径；仅用于从旧配置迁移，保存时跟选中游戏保持一致。
+    #[serde(default)]
+    pub sync_root: String,
+}
+
+fn default_sidebar_width() -> f32 {
+    236.0
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            language: "system".to_string(),
+            sidebar_width: default_sidebar_width(),
+            games: Vec::new(),
+            game_index: 0,
+            selections: HashMap::new(),
+            sync_root: String::new(),
+        }
+    }
+}
+
+impl Settings {
+    /// 当前选中的游戏。
+    pub fn selected_game(&self) -> Option<&Game> {
+        self.games.get(self.game_index).or_else(|| self.games.first())
+    }
+
+    /// 同步目录：选中游戏的根目录 + `AddonPackages`。
+    ///
+    /// 用户添加的是游戏根目录（AddonPackages 的上一级）。如果用户习惯性地
+    /// 把 AddonPackages 这一级也带上了，这里不会再拼一次。
+    pub fn sync_root(&self) -> String {
+        match self.selected_game() {
+            Some(g) => addon_packages_of(&g.path).to_string_lossy().to_string(),
+            None => self.sync_root.clone(),
+        }
+    }
+
+    /// 保存前把旧字段同步成选中游戏的路径，并修正越界的下标。
+    pub fn normalize(&mut self) {
+        if self.game_index >= self.games.len() {
+            self.game_index = 0;
+        }
+        if self.selected_game().is_some() {
+            self.sync_root = self.sync_root();
+        } else {
+            // 一个游戏都没有时不要退回旧路径，否则同步会写到用户以为已经删掉的位置。
+            self.sync_root.clear();
+        }
+    }
+}
+
+/// 游戏根目录 -> 它的 AddonPackages 目录。
+pub fn addon_packages_of(root: &str) -> PathBuf {
+    let p = std::path::Path::new(root);
+    if is_addon_packages(p) {
+        p.to_path_buf()
+    } else {
+        p.join("AddonPackages")
+    }
+}
+
+/// 旧配置里存的是 AddonPackages 本身；游戏路径存的是它的上一级。
+fn game_root_of(path: &str) -> PathBuf {
+    let p = std::path::Path::new(path);
+    if is_addon_packages(p) {
+        p.parent().map(|x| x.to_path_buf()).unwrap_or_else(|| p.to_path_buf())
+    } else {
+        p.to_path_buf()
+    }
+}
+
+fn is_addon_packages(p: &std::path::Path) -> bool {
+    p.file_name()
+        .map(|n| n.to_string_lossy().eq_ignore_ascii_case("AddonPackages"))
+        .unwrap_or(false)
+}
+
+fn path() -> PathBuf {
+    crate::paths::data_dir().join("settings.json")
+}
+
+pub fn load() -> Settings {
+    let p = path();
+    let Ok(text) = std::fs::read_to_string(&p) else {
+        return Settings::default();
+    };
+    let mut cfg: Settings = serde_json::from_str(&text).unwrap_or_default();
+    // 注意：配置文件已经存在时不能再「补」一条 Default —— 用户可能刚刚
+    // 主动删掉了所有游戏路径，补回来会让删除看起来没生效。
+    // 旧配置只有 sync_root：迁移成一条游戏记录，名称用 Default。
+    if cfg.games.is_empty() && !cfg.sync_root.trim().is_empty() {
+        cfg.games.push(Game {
+            name: "Default".to_string(),
+            path: game_root_of(&cfg.sync_root).to_string_lossy().to_string(),
+        });
+        cfg.game_index = 0;
+    }
+    cfg.normalize();
+    cfg
+}
+
+pub fn save(cfg: &Settings) {
+    let p = path();
+    match serde_json::to_string_pretty(cfg) {
+        Ok(text) => crate::paths::write_atomic(&p, &text),
+        Err(e) => eprintln!("序列化设置失败: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addon_packages_is_appended_to_game_root() {
+        let p = addon_packages_of("D:/Games/VaM");
+        assert_eq!(p, PathBuf::from("D:/Games/VaM/AddonPackages"));
+    }
+
+    #[test]
+    fn addon_packages_is_not_doubled() {
+        let p = addon_packages_of("D:/Games/VaM/AddonPackages");
+        assert_eq!(p, PathBuf::from("D:/Games/VaM/AddonPackages"));
+        let p = addon_packages_of("D:/Games/VaM/addonpackages/");
+        assert_eq!(p, PathBuf::from("D:/Games/VaM/addonpackages/"));
+    }
+
+    #[test]
+    fn old_sync_root_migrates_to_game_root() {
+        assert_eq!(
+            game_root_of("D:/Games/VaM/AddonPackages"),
+            PathBuf::from("D:/Games/VaM")
+        );
+        assert_eq!(game_root_of("D:/Games/VaM"), PathBuf::from("D:/Games/VaM"));
+    }
+
+    #[test]
+    fn selected_game_drives_sync_root() {
+        let mut s = Settings::default();
+        s.games.push(Game {
+            name: "A".into(),
+            path: "D:/Games/A".into(),
+        });
+        s.games.push(Game {
+            name: "B".into(),
+            path: "E:/VaM".into(),
+        });
+        s.game_index = 1;
+        assert_eq!(PathBuf::from(s.sync_root()), PathBuf::from("E:/VaM").join("AddonPackages"));
+        s.normalize();
+        assert_eq!(PathBuf::from(&s.sync_root), PathBuf::from("E:/VaM").join("AddonPackages"));
+    }
+}

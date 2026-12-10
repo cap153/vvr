@@ -1,0 +1,272 @@
+import { Theme } from "theme.slint";
+import { I18n } from "i18n.slint";
+
+// 下拉选项行。外观沿用 rove 设置页的 ComboRow：
+// 左侧标签，右侧值框，点开后向下弹出列表。
+component ComboRow inherits Rectangle {
+    in property <string> label: "";
+    /// 标题下的小字说明（Rove 设置项同款副标题）。
+    in property <string> hint: "";
+    in property <[string]> options: [];
+    in-out property <int> selected: 0;
+    callback selection_changed(int);
+    in-out property <bool> open: false;
+    /// 在值框左边显示一个「添加」按钮。
+    in property <bool> show-add: false;
+    /// 下拉项右侧显示「修改 / 删除」。
+    in property <bool> item-actions: false;
+    callback add_clicked();
+    callback edit_item(int);
+    callback delete_item(int);
+
+    height: 58px;
+    background: Theme.card-bg;
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: Theme.card-border;
+
+    VerticalLayout {
+        x: 16px;
+        width: parent.width - 260px;
+        height: 100%;
+        alignment: center;
+        spacing: 2px;
+
+        Text {
+            text: root.label;
+            color: Theme.text;
+            font-size: 13px;
+            overflow: elide;
+        }
+
+        Text {
+            text: root.hint;
+            color: #5b606c;
+            font-size: 11px;
+            visible: root.hint != "";
+            overflow: elide;
+        }
+    }
+
+    if (root.show-add) : Rectangle {
+        x: parent.width - 226px - self.width - 8px;
+        y: 14px;
+        width: add-txt.preferred-width + 24px;
+        height: 30px;
+        border-radius: 6px;
+        background: add-ta.has-hover ? #7d6cf0 : Theme.accent;
+
+        add-txt := Text {
+            width: 100%;
+            height: 100%;
+            text: I18n.add;
+            color: #ffffff;
+            font-size: 12px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        add-ta := TouchArea {
+            clicked => { root.add_clicked(); }
+        }
+    }
+
+    Rectangle {
+        x: parent.width - 226px;
+        y: 12px;
+        width: 210px;
+        height: 34px;
+        border-radius: 6px;
+        background: #12141a;
+        border-width: 1px;
+        border-color: root.open ? Theme.accent : Theme.card-border;
+
+        Text {
+            x: 10px;
+            width: parent.width - 34px;
+            height: 100%;
+            text: root.options.length == 0
+                ? ""
+                : root.options[Math.min(Math.max(root.selected, 0), root.options.length - 1)];
+            color: Theme.text;
+            font-size: 12px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        Text {
+            x: parent.width - 24px;
+            width: 16px;
+            height: 100%;
+            text: root.open ? "▲" : "▼";
+            color: Theme.text-dim;
+            font-size: 8px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        TouchArea {
+            width: 100%;
+            height: 100%;
+            clicked => { root.open = !root.open; }
+        }
+    }
+
+    if (root.open) : Rectangle {
+        x: parent.width - 226px;
+        y: 52px;
+        width: 210px;
+        height: root.options.length * (root.item-actions ? 36px : 32px) + 8px;
+        background: #22262f;
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: #343a47;
+        drop-shadow-blur: 14px;
+        drop-shadow-color: #00000070;
+        drop-shadow-offset-y: 4px;
+        z: 100;
+
+        for opt[i] in root.options : Rectangle {
+            x: 4px;
+            y: 4px + i * (root.item-actions ? 36px : 32px);
+            width: parent.width - 8px;
+            height: root.item-actions ? 36px : 32px;
+            border-radius: 4px;
+            background: i == root.selected ? Theme.accent-soft : (opt-ta.has-hover ? #2c3140 : transparent);
+
+            Text {
+                x: 10px;
+                width: parent.width - (root.item-actions ? 78px : 20px);
+                height: 100%;
+                text: opt;
+                color: Theme.text;
+                font-size: 12px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            opt-ta := TouchArea {
+                width: 100%;
+                height: 100%;
+                clicked => {
+                    // 选中状态由父级（Rust 持久化后的 game/language-index）驱动，
+                    // 这里不直接改，避免删除条目后下拉框显示错位。
+                    root.open = false;
+                    root.selection_changed(i);
+                }
+            }
+
+            if (root.item-actions) : HorizontalLayout {
+                x: parent.width - 78px;
+                y: 6px;
+                width: 72px;
+                height: 24px;
+                spacing: 2px;
+
+                Rectangle {
+                    width: 34px;
+                    height: 24px;
+                    border-radius: 4px;
+                    background: edit-ta.has-hover ? #3a4050 : transparent;
+
+                    Text {
+                        width: 100%;
+                        height: 100%;
+                        text: I18n.modify;
+                        color: Theme.creator;
+                        font-size: 11px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    edit-ta := TouchArea {
+                        clicked => { root.edit_item(i); }
+                    }
+                }
+
+                Rectangle {
+                    width: 34px;
+                    height: 24px;
+                    border-radius: 4px;
+                    background: del-ta.has-hover ? #4a2b2b : transparent;
+
+                    Text {
+                        width: 100%;
+                        height: 100%;
+                        text: I18n.delete;
+                        color: Theme.danger;
+                        font-size: 11px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    del-ta := TouchArea {
+                        clicked => { root.delete_item(i); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component SettingsPage inherits Rectangle {
+    in-out property <int> language-index: 0;
+    callback language_changed(int);
+
+    /// 游戏本体（下拉里显示别名）。
+    in property <[string]> game-names: [];
+    in property <bool> has-games: false;
+    in-out property <int> game-index: 0;
+    callback game_changed(int);
+    callback add_game();
+    callback edit_game(int);
+    callback delete_game(int);
+
+    background: Theme.bg;
+
+    VerticalLayout {
+        padding: 22px;
+        spacing: 14px;
+
+        Text {
+            text: I18n.settings_title;
+            color: Theme.text;
+            font-size: 20px;
+            font-weight: 700;
+        }
+
+        Text {
+            text: I18n.general;
+            color: Theme.text-dim;
+            font-size: 13px;
+        }
+
+        combo := ComboRow {
+            z: self.open ? 10 : 0;
+            label: I18n.display_language;
+            hint: I18n.language_hint;
+            options: [I18n.lang_system, I18n.lang_zh, I18n.lang_en];
+            selected: root.language-index;
+            selection_changed(i) => {
+                root.language-index = i;
+                root.language_changed(i);
+            }
+        }
+
+        game-combo := ComboRow {
+            z: self.open ? 10 : 0;
+            label: I18n.game_body;
+            hint: I18n.game_hint;
+            options: root.game-names;
+            selected: root.game-index;
+            show-add: true;
+            item-actions: root.has-games;
+            selection_changed(i) => { root.game_changed(i); }
+            add_clicked => { root.add_game(); }
+            edit_item(i) => { root.edit_game(i); }
+            delete_item(i) => { root.delete_game(i); }
+        }
+
+        Rectangle { vertical-stretch: 1; background: transparent; }
+    }
+}

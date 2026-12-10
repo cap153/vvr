@@ -11,9 +11,10 @@ export global Theme {
     out property <color> accent: #6c5ce7;
     out property <color> accent-soft: #4a3f7a;
     out property <color> creator: #a08cf0;
-    out property <color> warn: #f26a1b;
     out property <color> danger: #e2574c;
     out property <length> radius: 8px;
+    // 三角形符号（▼/▶）显式用符号字体，避免 Windows 把 ▶ 回退成彩色 emoji。
+    out property <string> symbol-font-family: "Segoe UI Symbol";
 }
 
 export struct VarCard {
@@ -21,12 +22,13 @@ export struct VarCard {
     creator: string,
     name: string,
     version: string,
-    badge: string,
+    kind: int,
     badge-color: color,
     selected: bool,
     has-preview: bool,
     image: image,
-    detail: string,
+    size-text: string,
+    deps: int,
 }
 
 export struct TreeRow {

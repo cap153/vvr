@@ -4,14 +4,20 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::mpsc::{channel, Receiver, TryRecvError};
-use std::time::Duration;
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use std::time::{Duration, Instant};
 
 use slint::{Model, ModelRc, VecModel};
 
+use crate::cache::{self, UsnCheckpoint};
+use crate::usn;
+use crate::i18n;
 use crate::library::{self, Library};
+use crate::link_sync;
+use crate::settings::{self, Settings};
 use crate::thumbs::{Job, Pool};
 use crate::var_pkg::{self, VarPackage};
+use crate::watch::{self, WatchMsg};
 
 slint::include_modules!();
 
@@ -21,6 +27,28 @@ enum DialogKind {
     Add,
     Edit(usize),
     Delete(usize),
+    AddGame,
+    EditGame(usize),
+    DeleteGame(usize),
+}
+
+/// 一次增量刷新的结果：只包含变动过的包，不为一个文件重扫整个库。
+struct DeltaPatch {
+    removed_files: Vec<PathBuf>,
+    removed_prefixes: Vec<PathBuf>,
+    scanned: Vec<(PathBuf, Vec<VarPackage>)>,
+    changed: Vec<VarPackage>,
+}
+
+enum DeltaResult {
+    Patch(DeltaPatch),
+    RescanAll,
+}
+
+/// 一次完整扫描的产物：每个库的结果 + 这次之后各卷的 USN 位置。
+struct ScanOutput {
+    parts: Vec<(usize, Vec<VarPackage>)>,
+    usn: Option<HashMap<String, UsnCheckpoint>>,
 }
 
 struct State {
@@ -35,14 +63,27 @@ struct State {
     cards: Rc<VecModel<VarCard>>,
     tree: Rc<VecModel<TreeRow>>,
     libs_model: Rc<VecModel<LibraryRow>>,
+    games_model: Rc<VecModel<slint::SharedString>>,
     cache: HashMap<u64, slint::Image>,
     failed: HashSet<u64>,
     pending: HashSet<u64>,
     key_index: HashMap<u64, usize>,
     /// 每个库的封面图用的包 key -> 库下标。
     cover_index: HashMap<u64, usize>,
-    scan_rx: Option<Receiver<Vec<(usize, Vec<VarPackage>)>>>,
+    scan_rx: Option<Receiver<(u64, ScanOutput)>>,
+    scan_gen: u64,
+    usn: HashMap<String, UsnCheckpoint>,
+    /// 包元数据缓存（按 key），启动扫描和增量刷新共用。
+    pkg_cache: HashMap<u64, VarPackage>,
+    watchers: Option<watch::Watchers>,
+    watch_tx: Sender<WatchMsg>,
+    watch_rx: Receiver<WatchMsg>,
+    watched_roots: Vec<PathBuf>,
+    watch_pending: HashMap<PathBuf, bool>,
+    watch_due: Option<Instant>,
+    delta_rx: Option<Receiver<DeltaResult>>,
     dialog: DialogKind,
+    settings: Settings,
 }
 
 struct App {
@@ -52,16 +93,31 @@ struct App {
 }
 
 pub fn run() {
+    #[cfg(debug_assertions)]
+    eprintln!("data dir: {}", crate::paths::data_dir().display());
+
     let libs = library::load();
+    let cfg = settings::load();
+    let initial_selection = load_selection(&cfg);
+    let pkg_cache = cache::load();
+    let usn_checkpoints = cache::load_usn();
+    let (watch_tx, watch_rx) = channel();
 
     let cards = Rc::new(VecModel::<VarCard>::default());
     let tree = Rc::new(VecModel::<TreeRow>::default());
     let lib_rows = Rc::new(VecModel::<LibraryRow>::default());
+    let game_rows = Rc::new(VecModel::<slint::SharedString>::default());
 
     let ui = MainWindow::new().expect("创建窗口失败");
+    ui.global::<I18n>()
+        .set_lang(i18n::resolve(&cfg.language).into());
+    ui.set_language_index(i18n::index_of(&cfg.language));
+    ui.set_sidebar_width(cfg.sidebar_width.clamp(180.0, 520.0));
     ui.set_cards(ModelRc::from(cards.clone()));
     ui.set_tree(ModelRc::from(tree.clone()));
     ui.set_libraries(ModelRc::from(lib_rows.clone()));
+    ui.set_game_names(ModelRc::from(game_rows.clone()));
+    ui.set_game_index(cfg.game_index as i32);
 
     let app = Rc::new(App {
         ui,
@@ -71,18 +127,30 @@ pub fn run() {
             expanded: HashSet::new(),
             selected_dir: PathBuf::new(),
             visible: Vec::new(),
-            selection: HashSet::new(),
+            selection: initial_selection,
             page: 0,
             cards,
             tree,
             libs_model: lib_rows,
+            games_model: game_rows,
             cache: HashMap::new(),
             failed: HashSet::new(),
             pending: HashSet::new(),
             key_index: HashMap::new(),
             cover_index: HashMap::new(),
             scan_rx: None,
+            scan_gen: 0,
+            pkg_cache,
+            usn: usn_checkpoints,
+            watchers: None,
+            watch_tx,
+            watch_rx,
+            watched_roots: Vec::new(),
+            watch_pending: HashMap::new(),
+            watch_due: None,
+            delta_rx: None,
             dialog: DialogKind::None,
+            settings: cfg,
         }),
         pool: Pool::new(),
     });
@@ -90,10 +158,13 @@ pub fn run() {
     app.wire();
     app.ui.set_page(0);
     app.rebuild_libraries();
+    app.rebuild_games();
     app.rebuild_tree();
     if !app.st.borrow().libs.is_empty() {
-        app.start_scan_all();
+        app.start_scan_all(false);
     }
+    app.restart_watchers();
+    crate::thumbs::init_disk_cache();
 
     app.ui.show().expect("显示窗口失败");
 
@@ -150,9 +221,15 @@ fn fit_window(ui: &MainWindow) {
         let aw = (work.right - work.left) as f32;
         let ah = (work.bottom - work.top) as f32;
 
+        // Slint 的 Window 声明式 width/height 会让窗口变成不可缩放，
+        // 所以初始尺寸改在这里设置：逻辑 1440x900，按实际 DPI 换算。
+        let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd) as f32;
+        let scale = if dpi > 0.0 { dpi / 96.0 } else { 1.0 };
         let cur = w.outer_size();
-        let w0 = (cur.width as f32).min(aw * 0.95);
-        let h0 = (cur.height as f32).min(ah * 0.95);
+        let want_w = 1440.0 * scale;
+        let want_h = 900.0 * scale;
+        let w0 = (cur.width as f32).max(want_w).min(aw * 0.95);
+        let h0 = (cur.height as f32).max(want_h).min(ah * 0.95);
         let x = work.left as f32 + ((aw - w0) / 2.0).max(0.0);
         let y = work.top as f32 + ((ah - h0) / 2.0).max(0.0);
 
@@ -207,9 +284,6 @@ impl App {
         });
 
         let a = self.clone();
-        self.ui.on_refresh(move || a.start_scan_all());
-
-        let a = self.clone();
         self.ui
             .on_tree_select(move |path| a.select_dir(PathBuf::from(path.as_str())));
 
@@ -225,6 +299,93 @@ impl App {
 
         let a = self.clone();
         self.ui.on_clear_selection(move || a.clear_selection());
+
+        let a = self.clone();
+        self.ui
+            .on_language_changed(move |i| a.change_language(i));
+
+        let a = self.clone();
+        self.ui
+            .on_sidebar_width_changed(move |w| a.save_sidebar_width(w));
+
+        let a = self.clone();
+        self.ui.on_sync_links(move || a.sync_links());
+
+        let a = self.clone();
+        self.ui.on_add_game(move || a.add_game());
+
+        let a = self.clone();
+        self.ui.on_edit_game(move |i| a.edit_game(i as usize));
+
+        let a = self.clone();
+        self.ui.on_delete_game(move |i| a.delete_game(i as usize));
+
+        let a = self.clone();
+        self.ui.on_game_changed(move |i| a.change_game(i));
+    }
+
+    fn change_language(self: &Rc<Self>, index: i32) {
+        let code = i18n::code_of(index);
+        {
+            let mut st = self.st.borrow_mut();
+            st.settings.language = code.to_string();
+            settings::save(&st.settings);
+        }
+        self.ui
+            .global::<I18n>()
+            .set_lang(i18n::resolve(code).into());
+        self.ui.set_language_index(index);
+        self.rebuild_games();
+    }
+
+    fn sync_links(self: &Rc<Self>) {
+        use std::sync::atomic::AtomicBool;
+        static SYNCING: AtomicBool = AtomicBool::new(false);
+        if SYNCING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+
+        let (root, selected) = {
+            let st = self.st.borrow();
+            (
+                PathBuf::from(st.settings.sync_root()),
+                st.selection.iter().cloned().collect::<Vec<_>>(),
+            )
+        };
+
+        self.ui.set_sync_code(5);
+        let weak = self.ui.as_weak();
+        std::thread::spawn(move || {
+            // 普通权限先试一次；失败再让 SYSTEM 服务做（必要时装服务）。
+            let outcome = match link_sync::sync(&root, &selected) {
+                link_sync::Outcome::Failed(e) => {
+                    eprintln!("直接创建符号链接失败（{e}），改用提权服务");
+                    // 用户主动点了同步：允许再弹一次提权（启动时可能已拒绝过）。
+                    crate::service::allow_again();
+                    match crate::service::sync(&root, &selected) {
+                        Ok((true, r)) => link_sync::Outcome::Cleared(r),
+                        Ok((false, r)) => link_sync::Outcome::Synced(r),
+                        Err(e2) => {
+                            eprintln!("提权服务同步失败: {e2}");
+                            link_sync::Outcome::Failed(format!("{e}；{e2}"))
+                        }
+                    }
+                }
+                other => other,
+            };
+            let _ = slint::invoke_from_event_loop(move || {
+                SYNCING.store(false, std::sync::atomic::Ordering::SeqCst);
+                if let Some(ui) = weak.upgrade() {
+                    apply_sync_outcome(&ui, outcome);
+                }
+            });
+        });
+    }
+
+    fn save_sidebar_width(self: &Rc<Self>, width: f32) {
+        let mut st = self.st.borrow_mut();
+        st.settings.sidebar_width = width.clamp(180.0, 520.0);
+        settings::save(&st.settings);
     }
 
     // ── 页面切换 ─────────────────────────────────────────────
@@ -253,7 +414,7 @@ impl App {
         }
         let ok = !st.selected_dir.as_os_str().is_empty()
             && st.libs.iter().any(|l| {
-                l.path.is_dir() && st.selected_dir.starts_with(&l.path)
+                l.path.is_dir() && under(&st.selected_dir, &l.path)
             });
         if !ok {
             st.selected_dir = st
@@ -269,9 +430,179 @@ impl App {
         }
     }
 
+    // ── 实时刷新（目录监视 + 增量重建） ───────────────────────
+
+    /// 按当前库列表重建监视线程。库增删改、目录被删/恢复时调用。
+    fn restart_watchers(self: &Rc<Self>) {
+        let roots: Vec<PathBuf> = self
+            .st
+            .borrow()
+            .libs
+            .iter()
+            .filter(|l| l.path.is_dir())
+            .map(|l| l.path.clone())
+            .collect();
+
+        let mut st = self.st.borrow_mut();
+        st.watchers = None;
+        st.watched_roots = roots.clone();
+        if roots.is_empty() {
+            return;
+        }
+        let tx = st.watch_tx.clone();
+        st.watchers = watch::start(roots, tx);
+    }
+
+    fn poll_watch(self: &Rc<Self>) {
+        let mut patch = None;
+        let mut rescan_all = false;
+        let mut restart = false;
+        let mut new_root = false;
+
+        {
+            let mut st = self.st.borrow_mut();
+
+            if let Some(rx) = st.delta_rx.take() {
+                match rx.try_recv() {
+                    Ok(DeltaResult::Patch(p)) => patch = Some(p),
+                    Ok(DeltaResult::RescanAll) => rescan_all = true,
+                    Err(TryRecvError::Empty) => st.delta_rx = Some(rx),
+                    Err(TryRecvError::Disconnected) => {}
+                }
+            }
+
+            let mut got = Vec::new();
+            while let Ok(msg) = st.watch_rx.try_recv() {
+                match msg {
+                    WatchMsg::Changes(list) => got.extend(list),
+                    WatchMsg::Overflow => rescan_all = true,
+                }
+            }
+            if !got.is_empty() {
+                for c in got {
+                    st.watch_pending.insert(c.path, c.removed);
+                }
+                st.watch_due = Some(Instant::now() + Duration::from_millis(350));
+            }
+
+            // 定期核对：库目录被删掉/重新出现时补上（或关掉）监视。
+            let roots: Vec<PathBuf> = st
+                .libs
+                .iter()
+                .filter(|l| l.path.is_dir())
+                .map(|l| l.path.clone())
+                .collect();
+            if roots != st.watched_roots {
+                restart = true;
+                // 库目录之前不存在、现在出现了：里面已有的包要先扫一遍。
+                new_root = roots.iter().any(|r| !st.watched_roots.contains(r));
+            }
+        }
+
+        if rescan_all {
+            self.st.borrow_mut().delta_rx = None;
+            self.restart_watchers();
+            self.start_scan_all(true);
+            return;
+        }
+
+        if let Some(p) = patch {
+            self.apply_delta(p);
+        } else {
+            let job = {
+                let mut st = self.st.borrow_mut();
+                let due = st.watch_due.is_some_and(|t| Instant::now() >= t);
+                if due
+                    && st.delta_rx.is_none()
+                    && st.scan_rx.is_none()
+                    && !st.watch_pending.is_empty()
+                {
+                    let pending: Vec<(PathBuf, bool)> = st.watch_pending.drain().collect();
+                    let roots: Vec<PathBuf> = st
+                        .libs
+                        .iter()
+                        .filter(|l| l.path.is_dir())
+                        .map(|l| l.path.clone())
+                        .collect();
+                    st.watch_due = None;
+                    Some((pending, roots))
+                } else {
+                    None
+                }
+            };
+            if let Some((pending, roots)) = job {
+                let (tx, rx) = channel();
+                self.st.borrow_mut().delta_rx = Some(rx);
+                std::thread::spawn(move || {
+                    let _ = tx.send(compute_delta(pending, roots));
+                });
+            }
+        }
+
+        if restart {
+            self.restart_watchers();
+            if new_root {
+                self.start_scan_all(true);
+            }
+        }
+    }
+
+    fn apply_delta(self: &Rc<Self>, patch: DeltaPatch) {
+        let mut st = self.st.borrow_mut();
+        let mut map: HashMap<PathBuf, VarPackage> = std::mem::take(&mut st.all)
+            .into_iter()
+            .map(|p| (p.path.clone(), p))
+            .collect();
+
+        for (prefix, list) in &patch.scanned {
+            retain_outside(&mut map, std::slice::from_ref(prefix));
+            for p in list {
+                map.insert(p.path.clone(), p.clone());
+            }
+        }
+        remove_paths(&mut map, &patch.removed_files, &patch.removed_prefixes);
+        let changed_paths: Vec<PathBuf> = patch.changed.iter().map(|p| p.path.clone()).collect();
+        remove_paths(&mut map, &changed_paths, &[]);
+        for p in &patch.changed {
+            map.insert(p.path.clone(), p.clone());
+        }
+
+        st.all = map.into_values().collect();
+        st.all.sort_by(|a, b| a.path.cmp(&b.path));
+        st.pkg_cache = st.all.iter().map(|p| (p.key, p.clone())).collect();
+
+        let known: HashSet<String> = st.all.iter().map(|p| path_key(&p.path)).collect();
+        let before = st.selection.len();
+        st.selection.retain(|p| known.contains(&path_key(p)));
+        let dropped_selection = st.selection.len() != before;
+
+        if dropped_selection {
+            remember_selection(&mut st);
+        }
+        let selected = st.selection.len() as i32;
+        let cache = st.pkg_cache.clone();
+        drop(st);
+        cache::save_owned(cache);
+
+        self.ui.set_selected_count(selected);
+        self.rebuild_libraries();
+        self.rebuild_tree();
+        if self.st.borrow().page == 1 {
+            self.rebuild_cards();
+        }
+    }
+
     // ── 扫描 ─────────────────────────────────────────────────
 
-    fn start_scan_all(self: &Rc<Self>) {
+    fn start_scan_all(self: &Rc<Self>, force_full: bool) {
+        let generation = {
+            let mut st = self.st.borrow_mut();
+            st.scan_gen = st.scan_gen.wrapping_add(1);
+            st.delta_rx = None;
+            st.watch_pending.clear();
+            st.watch_due = None;
+            st.scan_gen
+        };
         let roots: Vec<(usize, PathBuf)> = self
             .st
             .borrow()
@@ -283,8 +614,18 @@ impl App {
             .collect();
 
         if roots.is_empty() {
-            self.st.borrow_mut().scan_rx = None;
-            self.ui.set_status("".into());
+            {
+                let mut st = self.st.borrow_mut();
+                st.scan_rx = None;
+                st.all.clear();
+                st.pkg_cache.clear();
+                st.visible.clear();
+                st.key_index.clear();
+                st.cover_index.clear();
+                st.cards.set_vec(Vec::new());
+                st.tree.set_vec(Vec::new());
+            }
+            self.ui.set_status_code(0);
             self.rebuild_libraries();
             self.rebuild_tree();
             if self.st.borrow().page == 1 {
@@ -294,32 +635,50 @@ impl App {
         }
 
         let (tx, rx) = channel();
+        let (cache, checkpoints) = {
+            let st = self.st.borrow();
+            (st.pkg_cache.clone(), st.usn.clone())
+        };
         self.st.borrow_mut().scan_rx = Some(rx);
-        self.ui.set_status("扫描中…".into());
+        self.ui.set_status_code(1);
 
         std::thread::spawn(move || {
-            let mut out = Vec::new();
-            for (i, root) in roots {
-                out.push((i, var_pkg::scan(&root)));
-            }
-            let _ = tx.send(out);
+            let started = Instant::now();
+            let out = scan_roots(roots, cache, checkpoints, force_full);
+            #[cfg(debug_assertions)]
+            eprintln!(
+                "scan: {:?}, {} packages (usn: {})",
+                started.elapsed(),
+                out.parts.iter().map(|(_, v)| v.len()).sum::<usize>(),
+                out.usn.is_some()
+            );
+            let _ = tx.send((generation, out));
         });
     }
 
     fn poll(self: &Rc<Self>) {
+        self.poll_watch();
+
         let mut scanned = None;
+        let mut dead_scan = false;
         {
             let mut st = self.st.borrow_mut();
             if let Some(rx) = st.scan_rx.take() {
                 match rx.try_recv() {
-                    Ok(v) => scanned = Some(v),
+                    Ok((generation, v)) if generation == st.scan_gen => scanned = Some(v),
+                    Ok(_) => {}
                     Err(TryRecvError::Empty) => st.scan_rx = Some(rx),
-                    Err(TryRecvError::Disconnected) => {}
+                    Err(TryRecvError::Disconnected) => {
+                        // 扫描线程崩了：别让底栏永远停在「扫描中…」。
+                        dead_scan = true;
+                    }
                 }
             }
         }
-        if let Some(parts) = scanned {
-            self.apply_scan(parts);
+        if let Some(out) = scanned {
+            self.apply_scan(out);
+        } else if dead_scan {
+            self.ui.set_status_code(0);
         }
 
         let mut results = Vec::new();
@@ -362,13 +721,12 @@ impl App {
             }
 
             // 卡片缩略图
-            if let (Some(img), Some(&idx)) = (&decoded, st.key_index.get(&r.key)) {
-                if let Some(mut card) = st.cards.row_data(idx) {
+            if let (Some(img), Some(&idx)) = (&decoded, st.key_index.get(&r.key))
+                && let Some(mut card) = st.cards.row_data(idx) {
                     card.image = img.clone();
                     card.has_preview = true;
                     st.cards.set_row_data(idx, card);
                 }
-            }
         }
         drop(st);
 
@@ -382,21 +740,46 @@ impl App {
         }
     }
 
-    fn apply_scan(self: &Rc<Self>, parts: Vec<(usize, Vec<VarPackage>)>) {
+    fn apply_scan(self: &Rc<Self>, out: ScanOutput) {
+        let checkpoints = out.usn.clone();
         {
             let mut st = self.st.borrow_mut();
-            st.all = parts.into_iter().flat_map(|(_, v)| v).collect();
+            st.all = out.parts.into_iter().flat_map(|(_, v)| v).collect();
+            st.pkg_cache = st.all.iter().map(|p| (p.key, p.clone())).collect();
+            if let Some(cps) = out.usn {
+                st.usn = cps;
+            }
             st.scan_rx = None;
 
+            // 全量扫描会丢掉已删除的包，勾选也要跟着失效，否则同步会一直带着幽灵路径。
+            let known: HashSet<String> = st.all.iter().map(|p| path_key(&p.path)).collect();
+            let before = st.selection.len();
+            st.selection.retain(|p| known.contains(&path_key(p)));
+            let dropped = st.selection.len() != before;
+
+            let mut cleared_dir = false;
             if !st.selected_dir.as_os_str().is_empty() {
-                let ok = st.libs.iter().any(|l| st.selected_dir.starts_with(&l.path));
+                let ok = st.libs.iter().any(|l| under(&st.selected_dir, &l.path));
                 if !ok {
                     st.selected_dir.clear();
                     st.selection.clear();
+                    cleared_dir = true;
                 }
             }
+            if dropped || cleared_dir {
+                remember_selection(&mut st);
+            }
         }
-        self.ui.set_status("".into());
+        {
+            let st = self.st.borrow();
+            cache::save_now(&st.pkg_cache);
+            if checkpoints.is_some() {
+                cache::save_usn(&st.usn);
+            }
+        }
+        self.ui.set_status_code(0);
+        self.ui
+            .set_selected_count(self.st.borrow().selection.len() as i32);
         self.ensure_selection();
         self.rebuild_libraries();
         self.rebuild_tree();
@@ -427,7 +810,7 @@ impl App {
 
                 if !missing {
                     // 第一个有有效预览图的包作为封面。
-                    for p in all.iter().filter(|p| p.path.starts_with(path)) {
+                    for p in all.iter().filter(|p| under(&p.path, path)) {
                         let Some(preview) = &p.preview else { continue };
                         if st.failed.contains(&p.key) {
                             continue;
@@ -499,7 +882,7 @@ impl App {
         let mut list: Vec<&VarPackage> = if dir.as_os_str().is_empty() {
             Vec::new()
         } else {
-            all.iter().filter(|p| p.path.starts_with(&dir)).collect()
+            all.iter().filter(|p| under(&p.path, &dir)).collect()
         };
         list.sort_by(|a, b| {
             a.package
@@ -521,17 +904,18 @@ impl App {
                 creator: p.creator.clone().into(),
                 name: p.package.clone().into(),
                 version: version_text(&p.version).into(),
-                badge: p.kind.label().into(),
+                kind: p.kind.index(),
                 badge_color: slint::Color::from_rgb_u8(r, g, b),
                 selected: st.selection.contains(&p.path),
                 has_preview: has,
                 image: cached.unwrap_or_default(),
-                detail: format!("{} · 依赖 {}", var_pkg::human_size(p.size), p.deps).into(),
+                size_text: var_pkg::human_size(p.size).into(),
+                deps: p.deps as i32,
             });
             st.key_index.insert(p.key, idx);
 
-            if !has && !st.failed.contains(&p.key) {
-                if let Some(prev) = &p.preview {
+            if !has && !st.failed.contains(&p.key) && !st.pending.contains(&p.key)
+                && let Some(prev) = &p.preview {
                     st.pending.insert(p.key);
                     jobs.push(Job {
                         key: p.key,
@@ -539,7 +923,6 @@ impl App {
                         preview: prev.clone(),
                     });
                 }
-            }
         }
 
         let total = count_in(&all, &dir);
@@ -598,30 +981,32 @@ impl App {
             st.cards.set_row_data(idx, card);
         }
         self.ui.set_selected_count(st.selection.len() as i32);
+        remember_selection(&mut st);
     }
 
     fn clear_selection(self: &Rc<Self>) {
         let mut st = self.st.borrow_mut();
         st.selection.clear();
         for i in 0..st.cards.row_count() {
-            if let Some(mut card) = st.cards.row_data(i) {
-                if card.selected {
+            if let Some(mut card) = st.cards.row_data(i)
+                && card.selected {
                     card.selected = false;
                     st.cards.set_row_data(i, card);
                 }
-            }
         }
         self.ui.set_selected_count(0);
+        remember_selection(&mut st);
     }
 
     // ── 库管理 ───────────────────────────────────────────────
 
     fn add_library(self: &Rc<Self>) {
         self.st.borrow_mut().dialog = DialogKind::Add;
+        self.ui.set_dialog_kind(0);
         self.ui.set_dialog_mode(1);
         self.ui.set_dialog_name("".into());
         self.ui.set_dialog_path("".into());
-        self.ui.set_dialog_error("".into());
+        self.ui.set_dialog_error_code(0);
         self.ui.set_dialog_open(true);
     }
 
@@ -632,10 +1017,11 @@ impl App {
             (l.name.clone(), l.path.display().to_string())
         };
         self.st.borrow_mut().dialog = DialogKind::Edit(i);
+        self.ui.set_dialog_kind(0);
         self.ui.set_dialog_mode(2);
         self.ui.set_dialog_name(name.into());
         self.ui.set_dialog_path(path.into());
-        self.ui.set_dialog_error("".into());
+        self.ui.set_dialog_error_code(0);
         self.ui.set_dialog_open(true);
     }
 
@@ -646,6 +1032,7 @@ impl App {
             l.name.clone()
         };
         self.st.borrow_mut().dialog = DialogKind::Delete(i);
+        self.ui.set_delete_kind(0);
         self.ui.set_delete_target(name.into());
         self.ui.set_delete_open(true);
     }
@@ -659,14 +1046,26 @@ impl App {
         if path.is_dir() {
             let _ = std::process::Command::new("explorer").arg(&path).spawn();
         } else {
-            self.ui.set_status("目录不存在".into());
+            self.ui.set_status_code(2);
         }
     }
 
     fn browse_path(self: &Rc<Self>) {
+        let is_game = matches!(
+            self.st.borrow().dialog,
+            DialogKind::AddGame | DialogKind::EditGame(_)
+        );
         let current = PathBuf::from(self.ui.get_dialog_path().as_str());
         let start = if current.is_dir() {
             current
+        } else if is_game {
+            self.st
+                .borrow()
+                .settings
+                .games
+                .last()
+                .map(|g| PathBuf::from(&g.path))
+                .unwrap_or_default()
         } else {
             self.st
                 .borrow()
@@ -675,20 +1074,105 @@ impl App {
                 .map(|l| l.path.clone())
                 .unwrap_or_default()
         };
+        let i18n = self.ui.global::<I18n>();
+        let title = if is_game {
+            i18n.get_choose_game_dir()
+        } else {
+            i18n.get_choose_library_dir()
+        };
         if let Some(dir) = rfd::FileDialog::new()
-            .set_title("选择库目录")
+            .set_title(title.as_str())
             .set_directory(&start)
             .pick_folder()
         {
             self.ui
                 .set_dialog_path(dir.display().to_string().into());
-            if self.ui.get_dialog_name().trim().is_empty() {
-                if let Some(name) = dir.file_name() {
+            if self.ui.get_dialog_name().trim().is_empty()
+                && let Some(name) = dir.file_name() {
                     self.ui
                         .set_dialog_name(name.to_string_lossy().to_string().into());
                 }
+            self.ui.set_dialog_error_code(0);
+        }
+    }
+
+    // ── 游戏本体 ─────────────────────────────────────────────
+
+    fn rebuild_games(self: &Rc<Self>) {
+        let (names, index) = {
+            let st = self.st.borrow();
+            let mut names: Vec<slint::SharedString> = st
+                .settings
+                .games
+                .iter()
+                .map(|g| g.name.clone().into())
+                .collect();
+            if names.is_empty() {
+                names.push(self.ui.global::<I18n>().get_game_none());
             }
-            self.ui.set_dialog_error("".into());
+            (names, st.settings.game_index as i32)
+        };
+        self.st.borrow().games_model.set_vec(names);
+        self.ui.set_has_games(!self.st.borrow().settings.games.is_empty());
+        self.ui.set_game_index(index);
+    }
+
+    fn add_game(self: &Rc<Self>) {
+        self.st.borrow_mut().dialog = DialogKind::AddGame;
+        self.ui.set_dialog_kind(1);
+        self.ui.set_dialog_mode(1);
+        self.ui.set_dialog_name("".into());
+        self.ui.set_dialog_path("".into());
+        self.ui.set_dialog_error_code(0);
+        self.ui.set_dialog_open(true);
+    }
+
+    fn edit_game(self: &Rc<Self>, i: usize) {
+        let (name, path) = {
+            let st = self.st.borrow();
+            let Some(g) = st.settings.games.get(i) else { return };
+            (g.name.clone(), g.path.clone())
+        };
+        self.st.borrow_mut().dialog = DialogKind::EditGame(i);
+        self.ui.set_dialog_kind(1);
+        self.ui.set_dialog_mode(2);
+        self.ui.set_dialog_name(name.into());
+        self.ui.set_dialog_path(path.into());
+        self.ui.set_dialog_error_code(0);
+        self.ui.set_dialog_open(true);
+    }
+
+    fn delete_game(self: &Rc<Self>, i: usize) {
+        let name = {
+            let st = self.st.borrow();
+            let Some(g) = st.settings.games.get(i) else { return };
+            g.name.clone()
+        };
+        self.st.borrow_mut().dialog = DialogKind::DeleteGame(i);
+        self.ui.set_delete_kind(1);
+        self.ui.set_delete_target(name.into());
+        self.ui.set_delete_open(true);
+    }
+
+    fn change_game(self: &Rc<Self>, i: i32) {
+        let count;
+        {
+            let mut st = self.st.borrow_mut();
+            if st.settings.games.is_empty() {
+                return;
+            }
+            // 先把当前游戏的勾选存回去，再切到目标游戏自己的勾选。
+            remember_selection(&mut st);
+            st.settings.game_index = i.max(0) as usize;
+            st.settings.normalize();
+            st.selection = load_selection(&st.settings);
+            count = st.selection.len();
+            crate::settings::save(&st.settings);
+        }
+        self.ui.set_game_index(i.max(0));
+        self.ui.set_selected_count(count as i32);
+        if self.st.borrow().page == 1 {
+            self.rebuild_cards();
         }
     }
 
@@ -697,29 +1181,92 @@ impl App {
         let path_text = self.ui.get_dialog_path().trim().to_string();
 
         if name.is_empty() {
-            self.ui.set_dialog_error("请输入库名称".into());
+            self.ui.set_dialog_error_code(1);
             return;
         }
         if path_text.is_empty() {
-            self.ui.set_dialog_error("请选择库目录".into());
+            self.ui.set_dialog_error_code(2);
             return;
         }
         let path = PathBuf::from(&path_text);
         if !path.is_dir() {
-            self.ui.set_dialog_error("目录不存在，请选择有效目录".into());
+            self.ui.set_dialog_error_code(3);
             return;
         }
 
         let kind = self.st.borrow().dialog;
+        let is_game = matches!(kind, DialogKind::AddGame | DialogKind::EditGame(_));
+
+        if is_game {
+            let dup = self.st.borrow().settings.games.iter().enumerate().any(|(i, g)| {
+                let a = path_key(Path::new(&g.path));
+                let b = path_key(&path);
+                a.trim_end_matches('\\') == b.trim_end_matches('\\')
+                    && !matches!(kind, DialogKind::EditGame(j) if i == j)
+            });
+            if dup {
+                self.ui.set_dialog_error_code(4);
+                return;
+            }
+
+            let mut selection_count = None;
+            {
+                let mut st = self.st.borrow_mut();
+                match kind {
+                    DialogKind::AddGame => {
+                        st.settings.games.push(crate::settings::Game {
+                            name,
+                            path: path_text,
+                        });
+                        st.settings.game_index = st.settings.games.len() - 1;
+                        // 切到新游戏后要显示它自己的勾选，不能沿用上一个游戏的。
+                        st.selection = load_selection(&st.settings);
+                        selection_count = Some(st.selection.len());
+                    }
+                    DialogKind::EditGame(i) => {
+                        let old_path = st.settings.games.get(i).map(|g| g.path.clone());
+                        if let Some(g) = st.settings.games.get_mut(i) {
+                            g.name = name;
+                            g.path = path_text.clone();
+                        }
+                        // 游戏改名/换路径时把该游戏记住的勾选一起搬过去，
+                        // 否则下次切回来勾选就全没了（.var 路径其实没变）。
+                        if let Some(old) = old_path
+                            && old != path_text
+                                && let Some(list) = st.settings.selections.remove(&old) {
+                                    st.settings.selections.insert(path_text.clone(), list);
+                                }
+                    }
+                    _ => return,
+                }
+                st.settings.normalize();
+                st.dialog = DialogKind::None;
+                crate::settings::save(&st.settings);
+            }
+
+            self.ui.set_dialog_open(false);
+            if let Some(n) = selection_count {
+                self.ui.set_selected_count(n as i32);
+                if self.st.borrow().page == 1 {
+                    self.rebuild_cards();
+                }
+            }
+            self.rebuild_games();
+            return;
+        }
+
         let dup = self
             .st
             .borrow()
             .libs
             .iter()
             .enumerate()
-            .any(|(i, l)| l.path == path && !matches!(kind, DialogKind::Edit(j) if i == j));
+            .any(|(i, l)| {
+                path_key(&l.path) == path_key(&path)
+                    && !matches!(kind, DialogKind::Edit(j) if i == j)
+            });
         if dup {
-            self.ui.set_dialog_error("该目录已经在库中".into());
+            self.ui.set_dialog_error_code(4);
             return;
         }
 
@@ -741,7 +1288,7 @@ impl App {
                         let old = l.path.clone();
                         l.name = name;
                         l.path = path.clone();
-                        if let Ok(rel) = st.selected_dir.strip_prefix(&old) {
+                        if let Some(rel) = strip_prefix_ci(&st.selected_dir, &old) {
                             st.selected_dir = path.join(rel);
                         }
                         if st.expanded.remove(&old) {
@@ -757,7 +1304,8 @@ impl App {
 
         self.ui.set_dialog_open(false);
         self.rebuild_libraries();
-        self.start_scan_all();
+        self.restart_watchers();
+        self.start_scan_all(true);
     }
 
     fn cancel_dialog(self: &Rc<Self>) {
@@ -767,6 +1315,39 @@ impl App {
 
     fn confirm_delete(self: &Rc<Self>) {
         let kind = self.st.borrow().dialog;
+
+        if let DialogKind::DeleteGame(i) = kind {
+            let count;
+            {
+                let mut st = self.st.borrow_mut();
+                if i < st.settings.games.len() {
+                    remember_selection(&mut st);
+                    let removed = st.settings.games.remove(i);
+                    st.settings.selections.remove(&removed.path);
+                    if st.settings.game_index > i {
+                        st.settings.game_index -= 1;
+                    }
+                    if st.settings.game_index >= st.settings.games.len() {
+                        st.settings.game_index = 0;
+                    }
+                    st.settings.normalize();
+                    st.selection = load_selection(&st.settings);
+                    count = st.selection.len();
+                    crate::settings::save(&st.settings);
+                } else {
+                    count = st.selection.len();
+                }
+                st.dialog = DialogKind::None;
+            }
+            self.ui.set_delete_open(false);
+            self.ui.set_selected_count(count as i32);
+            self.rebuild_games();
+            if self.st.borrow().page == 1 {
+                self.rebuild_cards();
+            }
+            return;
+        }
+
         let DialogKind::Delete(i) = kind else {
             self.ui.set_delete_open(false);
             return;
@@ -777,10 +1358,11 @@ impl App {
             if i < st.libs.len() {
                 let lib = st.libs.remove(i);
                 st.expanded.remove(&lib.path);
-                if st.selected_dir.starts_with(&lib.path) {
+                if under(&st.selected_dir, &lib.path) {
                     st.selected_dir.clear();
                     st.selection.clear();
                 }
+                remember_selection(&mut st);
                 library::save(&st.libs);
             }
             st.dialog = DialogKind::None;
@@ -788,13 +1370,383 @@ impl App {
 
         self.ui.set_delete_open(false);
         self.rebuild_libraries();
+        self.restart_watchers();
         self.ensure_selection();
         self.rebuild_tree();
-        self.start_scan_all();
+        self.start_scan_all(true);
         if self.st.borrow().page == 1 {
             self.rebuild_cards();
         }
     }
+}
+
+/// 把库根目录换算成卷名（`C:`）；UNC / 网络路径不参与 USN。
+fn volume_of(path: &Path) -> Option<String> {
+    let text = path.to_string_lossy();
+    let bytes = text.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        Some(text[..2].to_ascii_uppercase())
+    } else {
+        None
+    }
+}
+
+/// 启动扫描：能读 USN 的卷只应用日志增量，其余卷才遍历目录。
+fn scan_roots(
+    roots: Vec<(usize, PathBuf)>,
+    cache: HashMap<u64, VarPackage>,
+    checkpoints: HashMap<String, UsnCheckpoint>,
+    force_full: bool,
+) -> ScanOutput {
+    let root_strs: Vec<String> = roots
+        .iter()
+        .map(|(_, p)| p.to_string_lossy().to_string())
+        .collect();
+    let mut volumes: Vec<String> = roots
+        .iter()
+        .filter_map(|(_, p)| volume_of(p))
+        .collect();
+    volumes.sort();
+    volumes.dedup();
+
+    let mut results = None;
+    if !force_full && !volumes.is_empty() && crate::service::usn_ready() {
+        let requests: Vec<usn::VolRequest> = volumes
+            .iter()
+            .map(|v| {
+                let cp = checkpoints.get(v);
+                usn::VolRequest {
+                    volume: v.clone(),
+                    journal_id: cp.map(|c| c.journal_id).unwrap_or(0),
+                    usn: cp.map(|c| c.usn).unwrap_or(0),
+                }
+            })
+            .collect();
+        match crate::service::usn_scan(&root_strs, &requests) {
+            Ok(v) => {
+                #[cfg(debug_assertions)]
+                for r in &v {
+                    eprintln!(
+                        "usn {}: rebuild={} incomplete={} changes={} journal={} usn={} {}",
+                        r.volume, r.rebuild, r.incomplete, r.changes.len(), r.journal_id, r.usn, r.message
+                    );
+                }
+                results = Some(v);
+            }
+            Err(e) => {
+                #[cfg(debug_assertions)]
+                eprintln!("usn scan failed: {e}");
+            }
+        }
+    }
+
+    let mut map: HashMap<PathBuf, VarPackage> = cache
+        .values()
+        .filter(|p| roots.iter().any(|(_, r)| under(&p.path, r)))
+        .map(|p| (p.path.clone(), p.clone()))
+        .collect();
+
+    let mut ok_volumes: HashSet<String> = HashSet::new();
+    let mut new_checkpoints: HashMap<String, UsnCheckpoint> = HashMap::new();
+
+    if let Some(results) = &results {
+        for r in results {
+            if r.journal_id != 0 {
+                new_checkpoints.insert(
+                    r.volume.clone(),
+                    UsnCheckpoint {
+                        journal_id: r.journal_id,
+                        usn: r.usn,
+                    },
+                );
+            }
+            if !r.rebuild && !r.incomplete && r.changes.len() <= 20_000 {
+                apply_usn_changes(&mut map, &cache, &r.changes);
+                ok_volumes.insert(r.volume.clone());
+            }
+        }
+    }
+
+    for (_, root) in &roots {
+        // 缓存里这个库是空的（首次运行 / 缓存被删）时不能只信增量：
+        // 否则只有「自上次以来变过的那几个包」会显示出来。
+        let has_cached = cache.values().any(|p| under(&p.path, root));
+        let needs_scan = results.is_none()
+            || !has_cached
+            || volume_of(root)
+                .map(|v| !ok_volumes.contains(&v))
+                .unwrap_or(true);
+        if !needs_scan || !root.is_dir() {
+            continue;
+        }
+        retain_outside(&mut map, std::slice::from_ref(root));
+        for pkg in var_pkg::scan_cached(root, &cache) {
+            map.insert(pkg.path.clone(), pkg);
+        }
+    }
+
+    let parts = roots
+        .iter()
+        .map(|(idx, root)| {
+            let mut list: Vec<VarPackage> = map
+                .values()
+                .filter(|p| under(&p.path, root))
+                .cloned()
+                .collect();
+            list.sort_by(|a, b| a.path.cmp(&b.path));
+            (*idx, list)
+        })
+        .collect();
+
+    ScanOutput {
+        parts,
+        usn: results.map(|_| new_checkpoints),
+    }
+}
+
+fn apply_usn_changes(
+    map: &mut HashMap<PathBuf, VarPackage>,
+    cache: &HashMap<u64, VarPackage>,
+    changes: &[usn::Change],
+) {
+    let mut removed_files = Vec::new();
+    let mut removed_prefixes = Vec::new();
+    for change in changes.iter().filter(|c| c.removed) {
+        let path = PathBuf::from(&change.path);
+        if is_var(&path) {
+            removed_files.push(path);
+        } else {
+            removed_prefixes.push(path);
+        }
+    }
+    remove_paths(map, &removed_files, &removed_prefixes);
+
+    for change in changes.iter().filter(|c| !c.removed) {
+        let path = PathBuf::from(&change.path);
+        if path.is_dir() {
+            retain_outside(map, std::slice::from_ref(&path));
+            for pkg in var_pkg::scan_cached(&path, cache) {
+                map.insert(pkg.path.clone(), pkg);
+            }
+        } else if is_var(&path) && path.is_file() {
+            let key = var_pkg::cache_key(&path);
+            let pkg = cache
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| var_pkg::inspect_file(&path));
+            // 同一个文件可能因为大小写差异以另一个 key 留在缓存里。
+            remove_paths(map, std::slice::from_ref(&pkg.path), &[]);
+            map.insert(pkg.path.clone(), pkg);
+        }
+    }
+}
+
+fn component_eq(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let mut a = a.encode_wide();
+        let mut b = b.encode_wide();
+        loop {
+            match (a.next(), b.next()) {
+                (None, None) => return true,
+                (Some(x), Some(y)) if x == y => {}
+                (Some(x), Some(y)) if x < 128 && y < 128 => {
+                    if !(x as u8).eq_ignore_ascii_case(&(y as u8)) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+/// 大小写不敏感的「在目录下」判断（Windows 路径大小写不敏感）。
+fn under(path: &Path, root: &Path) -> bool {
+    if root.as_os_str().is_empty() {
+        return false;
+    }
+    if path.starts_with(root) {
+        return true;
+    }
+    let mut p = path.components();
+    let mut r = root.components();
+    loop {
+        match r.next() {
+            None => return true,
+            Some(rc) => match p.next() {
+                Some(pc) if component_eq(pc.as_os_str(), rc.as_os_str()) => {}
+                _ => return false,
+            },
+        }
+    }
+}
+
+/// 大小写不敏感地去掉前缀，返回相对路径。
+fn strip_prefix_ci(path: &Path, base: &Path) -> Option<PathBuf> {
+    let pcs: Vec<_> = path.components().collect();
+    let bcs: Vec<_> = base.components().collect();
+    if pcs.len() < bcs.len() {
+        return None;
+    }
+    for (p, b) in pcs.iter().zip(bcs.iter()) {
+        if !component_eq(p.as_os_str(), b.as_os_str()) {
+            return None;
+        }
+    }
+    let mut out = PathBuf::new();
+    for c in &pcs[bcs.len()..] {
+        out.push(c.as_os_str());
+    }
+    Some(out)
+}
+
+/// Windows 路径大小写不敏感：比较前统一成小写反斜杠。
+fn path_key(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('/', "\\")
+        .to_lowercase()
+}
+
+fn starts_with_key(path: &Path, prefix: &Path) -> bool {
+    let key = path_key(path);
+    let prefix = path_key(prefix);
+    key == prefix || key.starts_with(&(prefix.trim_end_matches('\\').to_string() + "\\"))
+}
+
+fn retain_outside(map: &mut HashMap<PathBuf, VarPackage>, prefixes: &[PathBuf]) {
+    map.retain(|path, _| !prefixes.iter().any(|prefix| starts_with_key(path, prefix)));
+}
+
+fn remove_paths(
+    map: &mut HashMap<PathBuf, VarPackage>,
+    files: &[PathBuf],
+    prefixes: &[PathBuf],
+) {
+    if files.is_empty() && prefixes.is_empty() {
+        return;
+    }
+    let file_keys: HashSet<String> = files.iter().map(|p| path_key(p)).collect();
+    let prefix_keys: Vec<String> = prefixes
+        .iter()
+        .map(|p| path_key(p).trim_end_matches('\\').to_string())
+        .collect();
+    map.retain(|path, _| {
+        let key = path_key(path);
+        if file_keys.contains(&key) {
+            return false;
+        }
+        !prefix_keys
+            .iter()
+            .any(|prefix| key == *prefix || key.starts_with(&(prefix.clone() + "\\")))
+    });
+}
+
+fn is_var(path: &Path) -> bool {
+    path.extension()
+        .map(|e| e.eq_ignore_ascii_case("var"))
+        .unwrap_or(false)
+}
+
+fn is_image(path: &Path) -> bool {
+    path.extension()
+        .map(|e| {
+            matches!(
+                e.to_string_lossy().to_ascii_lowercase().as_str(),
+                "jpg" | "jpeg" | "png" | "webp" | "bmp"
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// 把一批路径变更翻译成「读哪几个包、删哪几个路径、重扫哪几个目录」。
+/// 全部在后台线程里做：打开 zip 读 meta.json 可能要几十毫秒。
+fn compute_delta(pending: Vec<(PathBuf, bool)>, roots: Vec<PathBuf>) -> DeltaResult {
+    // 库可能刚被删掉，后台任务里的旧路径不能再扫回来。
+    let pending: Vec<(PathBuf, bool)> = pending
+        .into_iter()
+        .filter(|(p, _)| roots.iter().any(|r| under(p, r)))
+        .collect();
+    if pending.len() > 800 {
+        return DeltaResult::RescanAll;
+    }
+
+    let mut changed = Vec::new();
+    let mut removed_files = Vec::new();
+    let mut removed_prefixes: Vec<PathBuf> = Vec::new();
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut seen_vars: HashSet<PathBuf> = HashSet::new();
+    let mut seen_prefixes: HashSet<PathBuf> = HashSet::new();
+
+    let mut push_inspect = |path: PathBuf, changed: &mut Vec<VarPackage>| {
+        if !seen_vars.insert(path.clone()) {
+            return;
+        }
+        changed.push(var_pkg::inspect_file(&path));
+    };
+
+    for (path, removed) in pending {
+        if is_var(&path) {
+            if removed {
+                removed_files.push(path);
+            } else if path.is_file() {
+                push_inspect(path, &mut changed);
+            } else {
+                removed_files.push(path);
+            }
+            continue;
+        }
+
+        if is_image(&path) {
+            // 同名封面图变了：重新读它旁边的 .var（预览可能从 zip 内切到外挂图）。
+            let var = path.with_extension("var");
+            if var.is_file() {
+                push_inspect(var, &mut changed);
+            }
+            continue;
+        }
+
+        if removed {
+            if path.exists() {
+                // 改名事件可能先报「旧名删除」，但路径又被别的文件占了。
+                continue;
+            }
+            if seen_prefixes.insert(path.clone()) {
+                removed_prefixes.push(path);
+            }
+            continue;
+        }
+
+        if path.is_dir() {
+            dirs.push(path);
+        }
+    }
+
+    // 只保留最外层目录：复制一整棵树时不要对每个子目录各扫一遍。
+    dirs.sort_by_key(|p| p.components().count());
+    let mut scanned = Vec::new();
+    for dir in dirs {
+        if scanned.iter().any(|(kept, _): &(PathBuf, Vec<VarPackage>)| under(&dir, kept)) {
+            continue;
+        }
+        let list = var_pkg::scan(&dir);
+        scanned.push((dir, list));
+    }
+    if changed.len() > 400 {
+        return DeltaResult::RescanAll;
+    }
+
+    DeltaResult::Patch(DeltaPatch {
+        removed_files,
+        removed_prefixes,
+        scanned,
+        changed,
+    })
 }
 
 fn version_text(version: &str) -> String {
@@ -849,7 +1801,7 @@ fn flatten_tree(
 fn child_dirs(all: &[VarPackage], dir: &Path) -> Vec<PathBuf> {
     let mut set = BTreeSet::new();
     for p in all {
-        if let Ok(rel) = p.path.strip_prefix(dir) {
+        if let Some(rel) = strip_prefix_ci(&p.path, dir) {
             let mut it = rel.components();
             if let (Some(first), Some(_)) = (it.next(), it.next()) {
                 set.insert(dir.join(first.as_os_str()));
@@ -869,5 +1821,83 @@ fn count_in(all: &[VarPackage], dir: &Path) -> usize {
     if dir.as_os_str().is_empty() {
         return 0;
     }
-    all.iter().filter(|p| p.path.starts_with(dir)).count()
+    all.iter().filter(|p| under(&p.path, dir)).count()
+}
+
+fn apply_sync_outcome(ui: &MainWindow, outcome: link_sync::Outcome) {
+    match outcome {
+        link_sync::Outcome::Synced(r) => {
+            ui.set_sync_added(r.added as i32);
+            ui.set_sync_removed(r.removed as i32);
+            ui.set_sync_dir_removed(false);
+            ui.set_sync_code(1);
+        }
+        link_sync::Outcome::Cleared(r) => {
+            ui.set_sync_added(0);
+            ui.set_sync_removed(r.removed as i32);
+            ui.set_sync_dir_removed(r.dir_removed);
+            ui.set_sync_code(2);
+        }
+        link_sync::Outcome::RootMissing => {
+            ui.set_sync_code(4);
+        }
+        link_sync::Outcome::Failed(e) => {
+            eprintln!("同步符号链接失败: {e}");
+            ui.set_sync_code(3);
+        }
+    }
+}
+
+
+/// 当前游戏已经记下的勾选（只保留磁盘上还存在的文件）。
+fn load_selection(cfg: &Settings) -> HashSet<PathBuf> {
+    cfg.selected_game()
+        .and_then(|g| cfg.selections.get(&g.path))
+        .map(|list| {
+            list.iter()
+                .filter(|p| Path::new(p).is_file())
+                .map(PathBuf::from)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 把当前勾选写进 settings（按游戏路径分开存），下次启动/切游戏时恢复。
+fn remember_selection(st: &mut State) {
+    let Some(game) = st.settings.selected_game() else {
+        return;
+    };
+    let key = game.path.clone();
+    let mut list: Vec<String> = st
+        .selection
+        .iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect();
+    list.sort();
+    st.settings.selections.insert(key, list);
+    crate::settings::save(&st.settings);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_prefix_is_case_insensitive() {
+        let root = Path::new("C:/VaM/AddonPackages");
+        assert!(under(Path::new("c:/vam/addonpackages/a.var"), root));
+        assert!(!under(Path::new("C:/VaM2/a.var"), root));
+        assert!(under(root, root));
+        assert!(!under(Path::new("C:/VaM"), root));
+    }
+
+    #[test]
+    fn strip_prefix_keeps_relative_components() {
+        let rel = strip_prefix_ci(
+            Path::new("C:/VaM/AddonPackages/Sub/A.var"),
+            Path::new("c:/vam/addonpackages"),
+        )
+        .unwrap();
+        assert_eq!(rel, PathBuf::from("Sub").join("A.var"));
+    }
 }

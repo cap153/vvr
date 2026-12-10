@@ -1,4 +1,5 @@
 import { Theme } from "theme.slint";
+import { I18n } from "i18n.slint";
 
 component DialogButton inherits Rectangle {
     in property <string> text: "";
@@ -69,9 +70,12 @@ component Field inherits Rectangle {
 
 export component LibDialog inherits Rectangle {
     in property <bool> edit-mode: false;
+    /// 0 库目录 / 1 游戏本体
+    in property <int> kind: 0;
     in-out property <string> lib-name: "";
     in-out property <string> lib-path: "";
-    in property <string> error: "";
+    /// 0 无 / 1 名称必填 / 2 路径必填 / 3 目录无效 / 4 目录重复
+    in property <int> error-code: 0;
 
     callback confirm();
     callback cancel();
@@ -100,7 +104,9 @@ export component LibDialog inherits Rectangle {
             HorizontalLayout {
                 
                 Text {
-                    text: edit-mode ? "编辑库" : "添加库目录";
+                    text: edit-mode
+                        ? (kind == 1 ? I18n.dialog_edit_game : I18n.dialog_edit_title)
+                        : (kind == 1 ? I18n.dialog_add_game : I18n.dialog_add_title);
                     color: Theme.text;
                     font-size: 16px;
                     font-weight: 700;
@@ -132,7 +138,7 @@ export component LibDialog inherits Rectangle {
             }
 
             Field {
-                label: "库名称（预览页左侧根节点显示的名字）";
+                label: kind == 1 ? I18n.field_alias : I18n.field_name;
                 value <=> root.lib-name;
             }
 
@@ -140,7 +146,7 @@ export component LibDialog inherits Rectangle {
                 spacing: 4px;
 
                 Text {
-                    text: "目录路径";
+                    text: kind == 1 ? I18n.field_game_path : I18n.field_path;
                     color: Theme.text-dim;
                     font-size: 11px;
                 }
@@ -177,7 +183,7 @@ export component LibDialog inherits Rectangle {
                         Text {
                             width: 100%;
                             height: 100%;
-                            text: "浏览…";
+                            text: I18n.browse;
                             color: Theme.text;
                             font-size: 12px;
                             horizontal-alignment: center;
@@ -192,10 +198,17 @@ export component LibDialog inherits Rectangle {
             }
 
             Text {
-                text: root.error;
+                text: root.error-code == 1
+                        ? (kind == 1 ? I18n.err_game_alias : I18n.err_name)
+                    : (root.error-code == 2
+                        ? (kind == 1 ? I18n.err_game_path : I18n.err_path)
+                    : (root.error-code == 3 ? I18n.err_invalid
+                    : (root.error-code == 4
+                        ? (kind == 1 ? I18n.err_game_dup : I18n.err_dup)
+                        : "")));
                 color: Theme.danger;
                 font-size: 12px;
-                visible: root.error != "";
+                visible: root.error-code != 0;
             }
 
             Rectangle { horizontal-stretch: 1; background: transparent; }
@@ -206,12 +219,12 @@ export component LibDialog inherits Rectangle {
                 Rectangle { horizontal-stretch: 1; background: transparent; }
 
                 DialogButton {
-                    text: "取消";
+                    text: I18n.cancel;
                     clicked => { root.cancel(); }
                 }
 
                 DialogButton {
-                    text: edit-mode ? "保存" : "添加";
+                    text: edit-mode ? I18n.save : I18n.add;
                     primary: true;
                     clicked => { root.confirm(); }
                 }
@@ -222,6 +235,8 @@ export component LibDialog inherits Rectangle {
 
 export component DeleteDialog inherits Rectangle {
     in property <string> target: "";
+    /// 0 库目录 / 1 游戏本体
+    in property <int> kind: 0;
 
     callback confirm();
     callback cancel();
@@ -268,7 +283,7 @@ export component DeleteDialog inherits Rectangle {
                 }
 
                 Text {
-                    text: "删除确认";
+                    text: kind == 1 ? I18n.delete_game_title : I18n.delete_title;
                     color: #ffffff;
                     font-size: 16px;
                     font-weight: 700;
@@ -300,7 +315,7 @@ export component DeleteDialog inherits Rectangle {
             }
 
             Text {
-                text: "确定要删除「" + root.target + "」吗？";
+                text: I18n.delete_question(root.target);
                 color: #ffffff;
                 font-size: 14px;
                 font-weight: 700;
@@ -308,7 +323,7 @@ export component DeleteDialog inherits Rectangle {
             }
 
             Text {
-                text: "只会从库列表中移除，不会删除本地文件。";
+                text: kind == 1 ? I18n.delete_game_note : I18n.delete_note;
                 color: Theme.text-dim;
                 font-size: 11px;
                 wrap: word-wrap;
@@ -322,12 +337,12 @@ export component DeleteDialog inherits Rectangle {
                 Rectangle { horizontal-stretch: 1; background: transparent; }
 
                 DialogButton {
-                    text: "取消";
+                    text: I18n.cancel;
                     clicked => { root.cancel(); }
                 }
 
                 DialogButton {
-                    text: "删除";
+                    text: I18n.delete;
                     warn: true;
                     clicked => { root.confirm(); }
                 }

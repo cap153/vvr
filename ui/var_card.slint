@@ -19,9 +19,9 @@ export component VarCardView inherits Rectangle {
     VerticalLayout {
         spacing: 0px;
 
-        thumb := Rectangle {
+        Rectangle {
             height: self.width;
-            background: #101218;
+            background: Theme.input-bg;
             clip: true;
 
             Image {
@@ -36,7 +36,7 @@ export component VarCardView inherits Rectangle {
                 width: 100%;
                 height: 26px;
                 text: I18n.no_preview;
-                color: #4a4f5b;
+                color: Theme.text-disabled;
                 font-size: 13px;
                 horizontal-alignment: center;
                 vertical-alignment: center;
@@ -93,7 +93,7 @@ export component VarCardView inherits Rectangle {
             }
         }
 
-        title-wrap := Rectangle {
+        Rectangle {
             background: transparent;
 
             VerticalLayout {

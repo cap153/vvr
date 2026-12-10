@@ -41,6 +41,15 @@ pub struct Settings {
     /// 预览页每页显示的卡片数（20/50/100/200）。
     #[serde(default = "default_page_size")]
     pub page_size: u32,
+    /// 上次打开的页面：0 库 / 1 预览 / 2 设置。
+    #[serde(default)]
+    pub last_page: u32,
+    /// 预览页上次选中的目录。
+    #[serde(default)]
+    pub last_dir: String,
+    /// 预览页上次展开的目录列表。
+    #[serde(default)]
+    pub expanded_dirs: Vec<String>,
 }
 
 pub const PAGE_SIZES: [u32; 4] = [20, 50, 100, 200];
@@ -81,6 +90,9 @@ impl Default for Settings {
             auto_dependencies: true,
             thumb_cache_mb: crate::thumbs::DEFAULT_CACHE_MB,
             page_size: default_page_size(),
+            last_page: 0,
+            last_dir: String::new(),
+            expanded_dirs: Vec::new(),
         }
     }
 }
@@ -109,6 +121,7 @@ impl Settings {
             crate::thumbs::MAX_CACHE_MB,
         );
         self.page_size = normalize_page_size(self.page_size);
+        self.last_page = self.last_page.min(2);
         if self.game_index >= self.games.len() {
             self.game_index = 0;
         }

@@ -120,6 +120,14 @@ pub fn run() {
     let cfg = settings::load();
     crate::thumbs::set_budget_bytes(cfg.thumb_cache_mb as u64 * 1024 * 1024);
     let initial_selection = load_selection(&cfg);
+    let initial_page = cfg.last_page.min(2) as i32;
+    let initial_dir = PathBuf::from(&cfg.last_dir);
+    let initial_expanded: HashSet<PathBuf> = cfg
+        .expanded_dirs
+        .iter()
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .collect();
     let pkg_cache = cache::load();
     let usn_checkpoints = cache::load_usn();
     let (watch_tx, watch_rx) = channel();
@@ -148,15 +156,15 @@ pub fn run() {
         st: RefCell::new(State {
             libs,
             all: Vec::new(),
-            expanded: HashSet::new(),
-            selected_dir: PathBuf::new(),
+            expanded: initial_expanded,
+            selected_dir: initial_dir,
             visible: Vec::new(),
             selection: initial_selection,
             dep_paths: HashSet::new(),
             selection_gen: 0,
             thumb_usage_at: None,
             card_page: 0,
-            page: 0,
+            page: initial_page,
             cards,
             tree,
             libs_model: lib_rows,
@@ -185,10 +193,19 @@ pub fn run() {
     });
 
     app.wire();
-    app.ui.set_page(0);
+    app.ui.set_page(initial_page);
     app.rebuild_libraries();
     app.rebuild_games();
+    // 恢复上次页面时可能不会经过预览页的重建，先把已保存的勾选数量同步到底栏。
+    app.ui
+        .set_selected_count(app.st.borrow().selection.len() as i32);
+    app.ensure_selection();
     app.rebuild_tree();
+    if initial_page == 1 {
+        app.rebuild_cards();
+    } else if initial_page == 2 {
+        app.refresh_thumb_cache_usage();
+    }
     if !app.st.borrow().libs.is_empty() {
         app.start_scan_all(false);
     }
@@ -196,6 +213,9 @@ pub fn run() {
     crate::thumbs::init_disk_cache();
 
     app.ui.show().expect("显示窗口失败");
+    // 立刻按 75% 居中一次，避免先看到默认大小再跳；延迟那一拍仍保留，
+    // 用来兜住 winit 在窗口 map 后再次应用尺寸/位置的情况。
+    fit_window(&app.ui);
 
     // 窗口 map 之后 winit 还会应用一次尺寸/位置，延迟一拍再做 DPI 修正。
     let fit_ui = app.ui.as_weak();
@@ -231,7 +251,7 @@ fn fit_window(ui: &MainWindow) {
         GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER,
+        GetClientRect, GetWindowRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER,
     };
 
     ui.window().with_winit_window(|w: &winit::window::Window| unsafe {
@@ -250,18 +270,49 @@ fn fit_window(ui: &MainWindow) {
         let aw = (work.right - work.left) as f32;
         let ah = (work.bottom - work.top) as f32;
 
-        // Slint 的 Window 声明式 width/height 会让窗口变成不可缩放，
-        // 所以初始尺寸改在这里设置：逻辑 1440x900，按实际 DPI 换算。
         let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd) as f32;
         let scale = if dpi > 0.0 { dpi / 96.0 } else { 1.0 };
-        let cur = w.outer_size();
-        let want_w = 1440.0 * scale;
-        let want_h = 900.0 * scale;
-        let w0 = (cur.width as f32).max(want_w).min(aw * 0.95);
-        let h0 = (cur.height as f32).max(want_h).min(ah * 0.95);
+        let screen_w = (mi.rcMonitor.right - mi.rcMonitor.left) as f32 / scale;
+        let screen_h = (mi.rcMonitor.bottom - mi.rcMonitor.top) as f32 / scale;
+
+        // 最小尺寸限制在「外框」的 75%：winit 只能限制客户区，
+        // 所以先量出标题栏/边框占用的像素，再从 75% 里扣掉。
+        let mut wr: windows_sys::Win32::Foundation::RECT = std::mem::zeroed();
+        let mut cr: windows_sys::Win32::Foundation::RECT = std::mem::zeroed();
+        let (frame_w, frame_h) =
+            if GetWindowRect(hwnd, &mut wr) != 0 && GetClientRect(hwnd, &mut cr) != 0 {
+                (
+                    ((wr.right - wr.left - (cr.right - cr.left)) as f32 / scale).max(0.0),
+                    ((wr.bottom - wr.top - (cr.bottom - cr.top)) as f32 / scale).max(0.0),
+                )
+            } else {
+                (0.0, 0.0)
+            };
+        let min_w = (screen_w * 0.75 - frame_w).max(1.0);
+        let min_h = (screen_h * 0.75 - frame_h).max(1.0);
+        w.set_min_inner_size(Some(winit::dpi::LogicalSize::new(min_w, min_h)));
+
+        // 启动时外框占屏幕 75%，然后按真实外框居中。
+        let want_w = (screen_w * 0.75 * scale).min(aw);
+        let want_h = (screen_h * 0.75 * scale).min(ah);
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            0,
+            0,
+            want_w as i32,
+            want_h as i32,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+
+        let mut rect: windows_sys::Win32::Foundation::RECT = std::mem::zeroed();
+        if GetWindowRect(hwnd, &mut rect) == 0 {
+            return;
+        }
+        let w0 = (rect.right - rect.left) as f32;
+        let h0 = (rect.bottom - rect.top) as f32;
         let x = work.left as f32 + ((aw - w0) / 2.0).max(0.0);
         let y = work.top as f32 + ((ah - h0) / 2.0).max(0.0);
-
         SetWindowPos(
             hwnd,
             std::ptr::null_mut(),
@@ -319,6 +370,10 @@ impl App {
         let a = self.clone();
         self.ui
             .on_tree_toggle(move |path| a.toggle_dir(PathBuf::from(path.as_str())));
+
+        let a = self.clone();
+        self.ui
+            .on_tree_toggle_all(move |path| a.toggle_path(PathBuf::from(path.as_str())));
 
         let a = self.clone();
         self.ui.on_card_click(move |i| a.toggle_card(i as usize));
@@ -527,13 +582,28 @@ impl App {
         };
         self.ui.set_sync_deps(dep_count as i32);
         if page == 1 {
-            self.rebuild_cards();
+            // 只更新当前页卡片的粉框，不重建卡片模型：重建会让 Flickable
+            // 把滚动位置夹回顶部，用户点一次同步就丢掉浏览位置。
+            let st = self.st.borrow_mut();
+            let offset = st.card_page * st.settings.page_size as usize;
+            for i in 0..st.cards.row_count() {
+                let Some(path) = st.visible.get(offset + i) else {
+                    break;
+                };
+                let dep = st.dep_paths.contains(&crate::deps::path_key(path));
+                if let Some(mut card) = st.cards.row_data(i)
+                    && card.dependency != dep {
+                        card.dependency = dep;
+                        st.cards.set_row_data(i, card);
+                    }
+            }
         }
     }
 
     /// 勾选变了：粉框立即失效，等下次同步再重新算。
     fn selection_changed(self: &Rc<Self>, st: &mut State) {
         st.selection_gen = st.selection_gen.wrapping_add(1);
+        refresh_tree_checks(st);
         if st.dep_paths.is_empty() {
             return;
         }
@@ -563,6 +633,7 @@ impl App {
                 return;
             }
             st.page = page;
+            remember_nav(&mut st);
         }
         self.ui.set_page(page);
         if page == 1 {
@@ -588,9 +659,11 @@ impl App {
             return;
         }
         let ok = !st.selected_dir.as_os_str().is_empty()
+            && st.selected_dir.is_dir()
             && st.libs.iter().any(|l| {
                 l.path.is_dir() && under(&st.selected_dir, &l.path)
             });
+        let mut dirty = false;
         if !ok {
             let before = st.selected_dir.clone();
             st.selected_dir = st
@@ -601,11 +674,35 @@ impl App {
                 .unwrap_or_default();
             if st.selected_dir != before {
                 st.card_page = 0;
+                dirty = true;
             }
         }
+        // 只展开选中目录的上级，让选中的行可见；不要强行展开选中的目录本身，
+        // 否则用户把它收起后，重启又会被掰开，展开状态就没法真正记住。
         if !st.selected_dir.as_os_str().is_empty() {
-            let sel = st.selected_dir.clone();
-            st.expanded.insert(sel);
+            let selected = st.selected_dir.clone();
+            let mut cur = selected.parent();
+            while let Some(parent) = cur {
+                if st
+                    .libs
+                    .iter()
+                    .any(|l| path_key(&l.path) == path_key(parent))
+                {
+                    if st.expanded.insert(parent.to_path_buf()) {
+                        dirty = true;
+                    }
+                    break;
+                }
+                if st.libs.iter().any(|l| under(parent, &l.path))
+                    && st.expanded.insert(parent.to_path_buf())
+                {
+                    dirty = true;
+                }
+                cur = parent.parent();
+            }
+        }
+        if dirty {
+            remember_nav(&mut st);
         }
     }
 
@@ -1067,19 +1164,17 @@ impl App {
     fn rebuild_tree(&self) {
         let st = self.st.borrow();
         let mut rows = Vec::new();
+        let ctx = TreeCtx {
+            all: &st.all,
+            expanded: &st.expanded,
+            selected: &st.selected_dir,
+            selection: &st.selection,
+        };
         for lib in &st.libs {
             if lib.path.as_os_str().is_empty() {
                 continue;
             }
-            flatten_tree(
-                &lib.path,
-                0,
-                &lib.name,
-                &st.all,
-                &st.expanded,
-                &st.selected_dir,
-                &mut rows,
-            );
+            flatten_tree(&lib.path, 0, &lib.name, &ctx, &mut rows);
         }
         st.tree.set_vec(rows);
     }
@@ -1209,6 +1304,7 @@ impl App {
             }
             st.selected_dir = dir;
             st.card_page = 0;
+            remember_nav(&mut st);
         }
         self.rebuild_tree();
         self.rebuild_cards();
@@ -1220,6 +1316,7 @@ impl App {
             if !st.expanded.remove(&dir) {
                 st.expanded.insert(dir);
             }
+            remember_nav(&mut st);
         }
         self.rebuild_tree();
     }
@@ -1243,6 +1340,36 @@ impl App {
         }
         self.ui.set_selected_count(st.selection.len() as i32);
         remember_selection(&mut st);
+    }
+
+    fn toggle_path(self: &Rc<Self>, dir: PathBuf) {
+        let count = {
+            let mut st = self.st.borrow_mut();
+            let paths: Vec<PathBuf> = st
+                .all
+                .iter()
+                .filter(|p| under(&p.path, &dir))
+                .map(|p| p.path.clone())
+                .collect();
+            if paths.is_empty() {
+                return;
+            }
+            let all_selected = paths.iter().all(|p| st.selection.contains(p));
+            if all_selected {
+                for p in paths {
+                    st.selection.remove(&p);
+                }
+            } else {
+                for p in paths {
+                    st.selection.insert(p);
+                }
+            }
+            self.selection_changed(&mut st);
+            remember_selection(&mut st);
+            refresh_selected_cards(&mut st);
+            st.selection.len()
+        };
+        self.ui.set_selected_count(count as i32);
     }
 
     fn clear_selection(self: &Rc<Self>) {
@@ -1563,6 +1690,7 @@ impl App {
                 _ => return,
             }
             st.dialog = DialogKind::None;
+            remember_nav(&mut st);
             library::save(&st.libs);
         }
 
@@ -1628,6 +1756,7 @@ impl App {
                     st.selection.clear();
                 }
                 remember_selection(&mut st);
+                remember_nav(&mut st);
                 library::save(&st.libs);
             }
             st.dialog = DialogKind::None;
@@ -2022,28 +2151,52 @@ fn version_text(version: &str) -> String {
     }
 }
 
+struct TreeCtx<'a> {
+    all: &'a [VarPackage],
+    expanded: &'a HashSet<PathBuf>,
+    selected: &'a Path,
+    selection: &'a HashSet<PathBuf>,
+}
+
 fn flatten_tree(
     dir: &Path,
     depth: usize,
     label: &str,
-    all: &[VarPackage],
-    expanded: &HashSet<PathBuf>,
-    selected: &Path,
+    ctx: &TreeCtx<'_>,
     rows: &mut Vec<TreeRow>,
 ) {
-    let children = child_dirs(all, dir);
+    let children = child_dirs(ctx.all, dir);
+    let total = count_in(ctx.all, dir);
+    let selected_count = ctx
+        .all
+        .iter()
+        .filter(|p| under(&p.path, dir) && ctx.selection.contains(&p.path))
+        .count();
+    let check_state = if selected_count == 0 {
+        0
+    } else if selected_count >= total {
+        1
+    } else {
+        2
+    };
 
+    let is_selected = dir == ctx.selected;
     rows.push(TreeRow {
         label: label.into(),
         path: dir.display().to_string().into(),
         depth: depth as i32,
         has_children: !children.is_empty(),
-        expanded: expanded.contains(dir),
-        selected: dir == selected,
-        count: count_in(all, dir) as i32,
+        expanded: ctx.expanded.contains(dir),
+        selected: is_selected,
+        ancestor: !is_selected
+            && !ctx.selected.as_os_str().is_empty()
+            && under(ctx.selected, dir),
+        count: total as i32,
+        selected_count: selected_count as i32,
+        check_state,
     });
 
-    if !expanded.contains(dir) {
+    if !ctx.expanded.contains(dir) {
         return;
     }
     for child in children {
@@ -2051,15 +2204,7 @@ fn flatten_tree(
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
-        flatten_tree(
-            &child,
-            depth + 1,
-            &child_label,
-            all,
-            expanded,
-            selected,
-            rows,
-        );
+        flatten_tree(&child, depth + 1, &child_label, ctx, rows);
     }
 }
 
@@ -2151,6 +2296,69 @@ fn load_selection(cfg: &Settings) -> HashSet<PathBuf> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// 把当前页卡片的勾选状态从 selection 同步回来，不重建模型、不影响滚动位置。
+fn refresh_selected_cards(st: &mut State) {
+    let offset = st.card_page * st.settings.page_size as usize;
+    for i in 0..st.cards.row_count() {
+        let Some(path) = st.visible.get(offset + i).cloned() else {
+            break;
+        };
+        let selected = st.selection.contains(&path);
+        if let Some(mut card) = st.cards.row_data(i)
+            && card.selected != selected
+        {
+            card.selected = selected;
+            st.cards.set_row_data(i, card);
+        }
+    }
+}
+
+/// 刷新目录树的三态勾选（全选 / 部分 / 未选）。
+fn refresh_tree_checks(st: &mut State) {
+    let updates: Vec<(usize, i32, i32)> = (0..st.tree.row_count())
+        .filter_map(|i| {
+            let row = st.tree.row_data(i)?;
+            let dir = PathBuf::from(row.path.as_str());
+            let total = count_in(&st.all, &dir);
+            let selected = st
+                .all
+                .iter()
+                .filter(|p| under(&p.path, &dir) && st.selection.contains(&p.path))
+                .count();
+            let state = if selected == 0 {
+                0
+            } else if selected >= total {
+                1
+            } else {
+                2
+            };
+            (row.check_state != state || row.selected_count != selected as i32)
+                .then_some((i, selected as i32, state))
+        })
+        .collect();
+    for (i, selected, state) in updates {
+        if let Some(mut row) = st.tree.row_data(i) {
+            row.selected_count = selected;
+            row.check_state = state;
+            st.tree.set_row_data(i, row);
+        }
+    }
+}
+
+/// 记住当前页面、预览页选中的目录和展开状态，下次启动直接恢复。
+fn remember_nav(st: &mut State) {
+    st.settings.last_page = st.page.clamp(0, 2) as u32;
+    st.settings.last_dir = st.selected_dir.to_string_lossy().to_string();
+    let mut dirs: Vec<String> = st
+        .expanded
+        .iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect();
+    dirs.sort();
+    st.settings.expanded_dirs = dirs;
+    crate::settings::save(&st.settings);
 }
 
 /// 把当前勾选写进 settings（按游戏路径分开存），下次启动/切游戏时恢复。

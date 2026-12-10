@@ -8,7 +8,7 @@ component Switch inherits Rectangle {
     width: 38px;
     height: 20px;
     border-radius: 10px;
-    background: root.checked ? Theme.accent : #2a2f3a;
+    background: root.checked ? Theme.accent : #2a2a34;
     border-width: root.checked ? 0px : 1px;
     border-color: Theme.card-border;
     animate background { duration: 140ms; easing: ease-out; }
@@ -34,7 +34,7 @@ component SettingsButton inherits Rectangle {
     border-radius: 6px;
     border-width: 1px;
     border-color: Theme.card-border;
-    background: ta.has-hover ? #323744 : transparent;
+    background: ta.has-hover ? Theme.card-bg-hover : transparent;
 
     txt := Text {
         width: 100%;
@@ -93,7 +93,7 @@ component ComboRow inherits Rectangle {
 
         Text {
             text: root.hint;
-            color: #5b606c;
+            color: Theme.text-disabled;
             font-size: 11px;
             visible: root.hint != "";
             overflow: elide;
@@ -113,7 +113,7 @@ component ComboRow inherits Rectangle {
         width: 210px;
         height: 34px;
         border-radius: 6px;
-        background: #12141a;
+        background: Theme.input-bg;
         border-width: 1px;
         border-color: root.open ? Theme.accent : Theme.card-border;
 
@@ -153,10 +153,10 @@ component ComboRow inherits Rectangle {
         y: 52px;
         width: 210px;
         height: root.options.length * (root.item-actions ? 36px : 32px) + 8px;
-        background: #22262f;
+        background: Theme.card-bg;
         border-radius: 8px;
         border-width: 1px;
-        border-color: #343a47;
+        border-color: Theme.card-border;
         drop-shadow-blur: 14px;
         drop-shadow-color: #00000070;
         drop-shadow-offset-y: 4px;
@@ -168,7 +168,7 @@ component ComboRow inherits Rectangle {
             width: parent.width - 8px;
             height: root.item-actions ? 36px : 32px;
             border-radius: 4px;
-            background: i == root.selected ? Theme.accent-soft : (opt-ta.has-hover ? #2c3140 : transparent);
+            background: i == root.selected ? Theme.accent-soft : (opt-ta.has-hover ? Theme.hover-bg : transparent);
 
             Text {
                 x: 10px;
@@ -203,7 +203,7 @@ component ComboRow inherits Rectangle {
                     width: 34px;
                     height: 24px;
                     border-radius: 4px;
-                    background: edit-ta.has-hover ? #3a4050 : transparent;
+                    background: edit-ta.has-hover ? Theme.hover-bg : transparent;
 
                     Text {
                         width: 100%;
@@ -224,7 +224,7 @@ component ComboRow inherits Rectangle {
                     width: 34px;
                     height: 24px;
                     border-radius: 4px;
-                    background: del-ta.has-hover ? #4a2b2b : transparent;
+                    background: del-ta.has-hover ? #3a2626 : transparent;
 
                     Text {
                         width: 100%;
@@ -270,20 +270,7 @@ export component SettingsPage inherits Rectangle {
         padding: 22px;
         spacing: 14px;
 
-        Text {
-            text: I18n.settings_title;
-            color: Theme.text;
-            font-size: 20px;
-            font-weight: 700;
-        }
-
-        Text {
-            text: I18n.general;
-            color: Theme.text-dim;
-            font-size: 13px;
-        }
-
-        combo := ComboRow {
+        ComboRow {
             z: self.open ? 10 : 0;
             label: I18n.display_language;
             hint: I18n.language_hint;
@@ -295,7 +282,7 @@ export component SettingsPage inherits Rectangle {
             }
         }
 
-        game-combo := ComboRow {
+        ComboRow {
             z: self.open ? 10 : 0;
             label: I18n.game_body;
             hint: I18n.game_hint;
@@ -309,7 +296,7 @@ export component SettingsPage inherits Rectangle {
             delete_item(i) => { root.delete_game(i); }
         }
 
-        auto-row := Rectangle {
+        Rectangle {
             height: 58px;
             background: auto-ta.has-hover ? Theme.card-bg-hover : Theme.card-bg;
             border-radius: 10px;
@@ -341,7 +328,7 @@ export component SettingsPage inherits Rectangle {
 
                 Text {
                     text: I18n.auto_deps_hint;
-                    color: #5b606c;
+                    color: Theme.text-disabled;
                     font-size: 11px;
                     overflow: elide;
                 }
@@ -377,7 +364,7 @@ export component SettingsPage inherits Rectangle {
 
                 Text {
                     text: I18n.thumb_cache_hint;
-                    color: #5b606c;
+                    color: Theme.text-disabled;
                     font-size: 11px;
                     overflow: elide;
                 }
@@ -398,14 +385,14 @@ export component SettingsPage inherits Rectangle {
                     clicked => { root.clear_thumb_cache(); }
                 }
 
-                cache-stepper := Rectangle {
+                Rectangle {
                     x: 64px;
                     width: 108px;
                     height: 100%;
                     border-radius: 6px;
                     border-width: 1px;
                     border-color: Theme.card-border;
-                    background: #12141a;
+                    background: Theme.input-bg;
 
                     HorizontalLayout {
                         width: parent.width;
@@ -413,7 +400,7 @@ export component SettingsPage inherits Rectangle {
 
                         Rectangle {
                             width: 26px;
-                            background: cache-minus-ta.has-hover ? #2c3140 : transparent;
+                            background: cache-minus-ta.has-hover ? Theme.hover-bg : transparent;
 
                             Text {
                                 width: 100%;
@@ -449,7 +436,7 @@ export component SettingsPage inherits Rectangle {
 
                         Rectangle {
                             width: 26px;
-                            background: cache-plus-ta.has-hover ? #2c3140 : transparent;
+                            background: cache-plus-ta.has-hover ? Theme.hover-bg : transparent;
 
                             Text {
                                 width: 100%;

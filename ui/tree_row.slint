@@ -6,22 +6,100 @@ export component TreeRowView inherits Rectangle {
 
     callback selected();
     callback toggled();
+    callback toggled_all();
 
     height: 30px;
-    background: item.selected ? Theme.accent-soft : (hover ? #22262f : transparent);
+    background: item.selected
+        ? Theme.accent.transparentize(0.85)
+        : (hover ? Theme.card-bg : transparent);
     border-radius: 5px;
+    border-width: item.selected ? 1.5px : 0px;
+    border-color: Theme.accent;
 
     row-touch := TouchArea {
         changed has-hover => { root.hover = row-touch.has-hover; }
         clicked => { root.selected(); }
     }
 
+    // 选中路径的上级目录：低饱和度虚线圆角框，只作为层级提示。
+    if (item.ancestor) : Path {
+        x: 1px;
+        y: 1px;
+        width: parent.width - 2px;
+        height: parent.height - 2px;
+        stroke: Theme.creator.transparentize(0.35);
+        stroke-width: 1px;
+        stroke-dash-array: [3px, 3px];
+        fill: transparent;
+        commands: "M 6 0.5 L " + (self.width / 1px - 6) + " 0.5"
+            + " Q " + (self.width / 1px - 0.5) + " 0.5 "
+            + (self.width / 1px - 0.5) + " 6"
+            + " L " + (self.width / 1px - 0.5) + " " + (self.height / 1px - 6)
+            + " Q " + (self.width / 1px - 0.5) + " " + (self.height / 1px - 0.5)
+            + " " + (self.width / 1px - 6) + " " + (self.height / 1px - 0.5)
+            + " L 6 " + (self.height / 1px - 0.5)
+            + " Q 0.5 " + (self.height / 1px - 0.5) + " 0.5 " + (self.height / 1px - 6)
+            + " L 0.5 6"
+            + " Q 0.5 0.5 6 0.5";
+    }
+
     HorizontalLayout {
-        padding-left: 4px + item.depth * 14px;
+        padding-left: 4px;
         padding-right: 8px;
         spacing: 4px;
 
-        chevron := Rectangle {
+        // 路径勾选：勾上 = 该目录下所有 .var 全选；横线 = 只选了一部分。
+        Rectangle {
+            width: 16px;
+            height: 100%;
+            background: transparent;
+
+            Rectangle {
+                width: 16px;
+                height: 16px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 4px;
+                border-width: 1.5px;
+                border-color: item.check-state > 0 ? Theme.accent : Theme.text-disabled;
+                background: item.check-state == 1
+                    ? Theme.accent
+                    : (item.check-state == 2 ? Theme.accent.transparentize(0.85) : transparent);
+
+                if (item.check-state == 1) : Path {
+                    width: 100%;
+                    height: 100%;
+                    viewbox-width: 16;
+                    viewbox-height: 16;
+                    commands: "M 3.5 8.2 L 6.8 11.4 L 12.8 4.8";
+                    stroke: #ffffff;
+                    stroke-width: 1.8px;
+                    fill: transparent;
+                }
+
+                if (item.check-state == 2) : Rectangle {
+                    width: 6px;
+                    height: 6px;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 1px;
+                    background: Theme.accent;
+                }
+
+                TouchArea {
+                    width: 100%;
+                    height: 100%;
+                    clicked => { root.toggled_all(); }
+                }
+            }
+        }
+
+        Rectangle {
+            width: item.depth * 14px;
+            height: 100%;
+            background: transparent;
+        }
+
+        Rectangle {
             width: 16px;
             height: 100%;
             background: transparent;
@@ -29,7 +107,7 @@ export component TreeRowView inherits Rectangle {
             Text {
                 width: 100%;
                 height: 100%;
-                text: item.has-children ? (item.expanded ? "▼" : "▲") : "";
+                text: item.has-children ? (item.expanded ? "▼" : "▶") : "";
                 color: item.selected ? #ffffff : Theme.text-dim;
                 font-size: 9px;
                 font-family: Theme.symbol-font-family;
@@ -43,6 +121,8 @@ export component TreeRowView inherits Rectangle {
         }
 
         Text {
+            min-width: 0px;
+            horizontal-stretch: 1;
             text: item.label;
             color: item.selected ? #ffffff : Theme.text;
             font-size: 13px;
@@ -51,9 +131,13 @@ export component TreeRowView inherits Rectangle {
         }
 
         Text {
-            text: item.count > 0 ? item.count : "";
-            color: item.selected ? #cfc6ff : Theme.text-dim;
+            width: self.preferred-width;
+            text: item.check-state == 2
+                ? item.selected-count + "/" + item.count
+                : (item.count > 0 ? item.count : "");
+            color: item.selected ? Theme.text : Theme.text-dim;
             font-size: 11px;
+            horizontal-alignment: right;
             vertical-alignment: center;
         }
     }

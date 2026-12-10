@@ -51,7 +51,7 @@ component Pagination inherits Rectangle {
             border-radius: 5px;
             border-width: 1px;
             border-color: Theme.card-border;
-            background: prev-ta.has-hover && root.current > 1 ? #2c3140 : #1a1d24;
+            background: prev-ta.has-hover && root.current > 1 ? Theme.hover-bg : #1b1b22;
             opacity: root.current > 1 ? 1.0 : 0.4;
 
             Path {
@@ -90,9 +90,9 @@ component Pagination inherits Rectangle {
                 ? Theme.card-border
                 : Theme.accent;
             background: tok < 0 && root.jump-slot == i
-                ? #12141a
-                : (tok != root.current && tok > 0 && tok-ta.has-hover ? #22262f
-                    : (tok < 0 && tok-ta.has-hover ? #2c3140 : transparent));
+                ? Theme.input-bg
+                : (tok != root.current && tok > 0 && tok-ta.has-hover ? Theme.card-bg
+                    : (tok < 0 && tok-ta.has-hover ? Theme.hover-bg : transparent));
 
             if (tok > 0) : Text {
                 width: 100%;
@@ -109,7 +109,7 @@ component Pagination inherits Rectangle {
                 width: 100%;
                 height: 100%;
                 text: "…";
-                color: #5b606c;
+                color: Theme.text-disabled;
                 font-size: 11px;
                 horizontal-alignment: center;
                 vertical-alignment: center;
@@ -144,7 +144,7 @@ component Pagination inherits Rectangle {
                 horizontal-alignment: center;
                 vertical-alignment: center;
                 selection-background-color: Theme.accent;
-                selection-foreground-color: #ffffff;
+                selection-foreground-color: Theme.accent-text;
                 init => { self.focus(); }
                 accepted => { root.submit-jump(); }
                 key-pressed(event) => {
@@ -163,7 +163,7 @@ component Pagination inherits Rectangle {
             border-radius: 5px;
             border-width: 1px;
             border-color: Theme.card-border;
-            background: next-ta.has-hover && root.current < root.page-count ? #2c3140 : #1a1d24;
+            background: next-ta.has-hover && root.current < root.page-count ? Theme.hover-bg : #1b1b22;
             opacity: root.current < root.page-count ? 1.0 : 0.4;
 
             Path {
@@ -197,7 +197,7 @@ component Pagination inherits Rectangle {
             border-radius: 5px;
             border-width: 1px;
             border-color: Theme.card-border;
-            background: size-ta.has-hover ? #2c3140 : #1a1d24;
+            background: size-ta.has-hover ? Theme.hover-bg : #1b1b22;
 
             size-label := Text {
                 x: (parent.width - self.width - 4px - 9px) / 2;
@@ -238,8 +238,8 @@ component Pagination inherits Rectangle {
                 height: 4 * 24px + 8px;
                 border-radius: 7px;
                 border-width: 1px;
-                border-color: #343a47;
-                background: #22262f;
+                border-color: Theme.card-border;
+                background: Theme.card-bg;
                 drop-shadow-blur: 14px;
                 drop-shadow-color: #00000070;
                 drop-shadow-offset-y: 4px;
@@ -251,7 +251,7 @@ component Pagination inherits Rectangle {
                     width: parent.width - 8px;
                     height: 24px;
                     border-radius: 4px;
-                    background: opt == root.page-size ? Theme.accent-soft : (opt-ta.has-hover ? #2c3140 : transparent);
+                    background: opt == root.page-size ? Theme.accent-soft : (opt-ta.has-hover ? Theme.hover-bg : transparent);
 
                     Text {
                         x: 8px;
@@ -353,6 +353,7 @@ export component MainWindow inherits Window {
 
     callback tree-select(path: string);
     callback tree-toggle(path: string);
+    callback tree-toggle-all(path: string);
     callback card-click(index: int);
     callback card-toggle(index: int);
     callback clear-selection();
@@ -366,6 +367,11 @@ export component MainWindow inherits Window {
             background: Theme.header-bg;
 
             HorizontalLayout {
+                x: 0px;
+                y: 0px;
+                width: 100%;
+                height: 100%;
+                cross-axis-alignment: center;
                 padding-left: 14px;
                 padding-right: 16px;
                 spacing: 6px;
@@ -451,7 +457,7 @@ export component MainWindow inherits Window {
 
                     Text {
                         text: I18n.no_libraries_hint;
-                        color: #5b606c;
+                        color: Theme.text-disabled;
                         font-size: 12px;
                         horizontal-alignment: center;
                     }
@@ -547,7 +553,7 @@ export component MainWindow inherits Window {
                                         text: root.libraries[i].missing
                                             ? I18n.folder_missing
                                             : I18n.packages(root.libraries[i].vars);
-                                        color: root.libraries[i].missing ? #ff9d94 : #eef0f6;
+                                        color: root.libraries[i].missing ? Theme.danger : Theme.text;
                                         font-size: 11px;
                                         vertical-alignment: center;
                                     }
@@ -555,7 +561,7 @@ export component MainWindow inherits Window {
 
                                 Text {
                                     text: root.libraries[i].path;
-                                    color: #e9ebf2;
+                                    color: Theme.text;
                                     font-size: 11px;
                                     overflow: elide;
                                 }
@@ -615,12 +621,13 @@ export component MainWindow inherits Window {
                                 padding-bottom: 10px;
                                 padding-left: 6px;
                                 padding-right: 6px;
-                                spacing: 2px;
+                                spacing: 3px;
 
                                 for row[i] in root.tree : TreeRowView {
                                     item: root.tree[i];
                                     selected => { root.tree-select(root.tree[i].path); }
                                     toggled => { root.tree-toggle(root.tree[i].path); }
+                                    toggled_all => { root.tree-toggle-all(root.tree[i].path); }
                                 }
                             }
                         }
@@ -657,7 +664,7 @@ export component MainWindow inherits Window {
                                 text: root.libraries.length == 0
                                     ? I18n.to_library_hint
                                     : I18n.pick_root_hint;
-                                color: #5b606c;
+                                color: Theme.text-disabled;
                                 font-size: 12px;
                                 horizontal-alignment: center;
                             }
@@ -735,19 +742,24 @@ export component MainWindow inherits Window {
                     background: Theme.header-bg;
 
                     HorizontalLayout {
+                        x: 0px;
+                        y: 0px;
+                        width: 100%;
+                        height: 100%;
+                        cross-axis-alignment: center;
                         padding-left: 12px;
                         padding-right: 16px;
-                        spacing: 12px;
+                        spacing: 8px;
 
-                        Text {
+                        if (root.width > 760px) : Text {
                             text: I18n.total_shown(root.total-count, root.shown-count);
                             color: Theme.text-dim;
                             font-size: 11px;
                             vertical-alignment: center;
                         }
 
-                        Text {
-                            text: root.selected-count > 0 ? I18n.selected(root.selected-count) : "";
+                        if (root.selected-count > 0 && root.width > 680px) : Text {
+                            text: I18n.selected(root.selected-count);
                             color: Theme.creator;
                             font-size: 11px;
                             vertical-alignment: center;
@@ -755,11 +767,22 @@ export component MainWindow inherits Window {
 
                         Rectangle { horizontal-stretch: 1; background: transparent; }
 
+                        Pagination {
+                            current: root.page-index;
+                            page-count: root.page-count;
+                            tokens: root.page-tokens;
+                            page-size: root.page-size;
+                            page-selected(page) => { root.page-selected(page); }
+                            page-size-changed(size) => { root.page-size-changed(size); }
+                        }
+
+                        Rectangle { horizontal-stretch: 1; background: transparent; }
+
                         if (root.selected-count > 0) : Rectangle {
-                            height: 20px;
-                            width: clear-txt.preferred-width + 16px;
-                            border-radius: 4px;
-                            background: clear-touch.has-hover ? #323744 : #262b35;
+                            height: 30px;
+                            width: clear-txt.preferred-width + 18px;
+                            border-radius: 6px;
+                            background: clear-touch.has-hover ? Theme.card-bg-hover : #2a2a34;
 
                             clear-txt := Text {
                                 width: 100%;
@@ -776,7 +799,7 @@ export component MainWindow inherits Window {
                             }
                         }
 
-                        if (root.sync-show) : Text {
+                        if (root.sync-show && root.width > 900px) : Text {
                             text: root.sync-code == 1
                                 ? I18n.sync_done(root.sync-added, root.sync-removed)
                                     + (root.sync-deps > 0 ? " · " + I18n.sync_deps(root.sync-deps) : "")
@@ -797,18 +820,6 @@ export component MainWindow inherits Window {
                             primary: true;
                             clicked => { root.sync-links(); }
                         }
-                    }
-
-                    Pagination {
-                        x: (parent.width - self.width) / 2;
-                        y: (parent.height - self.height) / 2;
-                        z: 20;
-                        current: root.page-index;
-                        page-count: root.page-count;
-                        tokens: root.page-tokens;
-                        page-size: root.page-size;
-                        page-selected(page) => { root.page-selected(page); }
-                        page-size-changed(size) => { root.page-size-changed(size); }
                     }
                 }
             }

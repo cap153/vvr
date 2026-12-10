@@ -1,35 +1,65 @@
 import { Theme } from "theme.slint";
 import { I18n } from "i18n.slint";
 
+component CloseButton inherits Rectangle {
+    callback clicked();
+
+    width: 24px;
+    height: 24px;
+    border-radius: 4px;
+    background: ta.has-hover ? Theme.close-hover : transparent;
+
+    Path {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 9px;
+        height: 9px;
+        viewbox-width: 10;
+        viewbox-height: 10;
+        stroke: ta.has-hover ? #ffffff : Theme.text-dim;
+        stroke-width: 1.1px;
+        stroke-line-cap: round;
+        commands: "M 1.2 1.2 L 8.8 8.8 M 8.8 1.2 L 1.2 8.8";
+    }
+
+    ta := TouchArea {
+        width: 100%;
+        height: 100%;
+        clicked => { root.clicked(); }
+    }
+}
+
 component DialogButton inherits Rectangle {
     in property <string> text: "";
     in property <bool> primary: false;
     in property <bool> warn: false;
     callback clicked();
 
-    height: 32px;
-    width: txt.preferred-width + 32px;
+    width: 72px;
+    height: 34px;
     border-radius: 6px;
     border-width: primary || warn ? 0px : 1px;
-    border-color: Theme.accent;
+    border-color: Theme.card-border;
     background: warn
         ? (ta.has-hover ? #ffc45c : #f5b84a)
         : (primary
-            ? (ta.has-hover ? #7d6cf0 : Theme.accent)
-            : (ta.has-hover ? #2c3140 : transparent));
+            ? (ta.has-hover ? Theme.accent-hover : Theme.accent)
+            : (ta.has-hover ? Theme.hover-bg : transparent));
 
-    txt := Text {
+    Text {
         width: 100%;
         height: 100%;
         text: root.text;
-        color: warn ? #1a1c22 : (primary ? #ffffff : Theme.accent);
-        font-size: 13px;
-        font-weight: warn || primary ? 700 : 400;
+        color: warn ? #1a1c22 : (primary ? Theme.accent-text : Theme.text);
+        font-size: 12.5px;
+        font-weight: warn || primary ? 600 : 400;
         horizontal-alignment: center;
         vertical-alignment: center;
     }
 
     ta := TouchArea {
+        width: 100%;
+        height: 100%;
         clicked => { root.clicked(); }
     }
 }
@@ -38,19 +68,26 @@ component Field inherits Rectangle {
     in property <string> label: "";
     in-out property <string> value: "";
 
+    height: 52px;
+    background: transparent;
+
     VerticalLayout {
+        width: 100%;
+        height: 100%;
         spacing: 4px;
 
         Text {
+            height: 16px;
             text: root.label;
             color: Theme.text-dim;
-            font-size: 11px;
+            font-size: 12px;
+            vertical-alignment: center;
         }
 
         Rectangle {
             height: 32px;
             border-radius: 6px;
-            background: #12141a;
+            background: Theme.bg;
             border-width: 1px;
             border-color: input.has-focus ? Theme.accent : Theme.card-border;
 
@@ -62,7 +99,7 @@ component Field inherits Rectangle {
                 text <=> root.value;
                 single-line: true;
                 color: Theme.text;
-                font-size: 13px;
+                font-size: 12.5px;
             }
         }
     }
@@ -85,55 +122,54 @@ export component LibDialog inherits Rectangle {
     y: 0px;
     width: 100%;
     height: 100%;
-    background: rgba(0, 0, 0, 0.55);
+    background: transparent;
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        background: #000000;
+        opacity: 0.45;
+
+        TouchArea {
+            width: 100%;
+            height: 100%;
+        }
+    }
 
     card := Rectangle {
-        width: 520px;
-        height: 300px;
+        width: 460px;
+        height: card-layout.preferred-height;
         x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2;
-        background: #22262f;
+        y: max(16px, (parent.height - self.height) / 2);
+        background: Theme.input-bg;
         border-radius: 10px;
         border-width: 1px;
-        border-color: #343a47;
+        border-color: Theme.card-border;
 
-        VerticalLayout {
-            padding: 20px;
-            spacing: 12px;
+        card-layout := VerticalLayout {
+            padding-left: 24px;
+            padding-right: 24px;
+            padding-top: 20px;
+            padding-bottom: 20px;
+            spacing: 14px;
+            alignment: start;
 
             HorizontalLayout {
-                
+                height: 24px;
+
                 Text {
                     text: edit-mode
                         ? (kind == 1 ? I18n.dialog_edit_game : I18n.dialog_edit_title)
                         : (kind == 1 ? I18n.dialog_add_game : I18n.dialog_add_title);
                     color: Theme.text;
                     font-size: 16px;
-                    font-weight: 700;
+                    font-weight: 600;
                     vertical-alignment: center;
+                    horizontal-stretch: 1;
                 }
 
-                Rectangle { horizontal-stretch: 1; background: transparent; }
-
-                Rectangle {
-                    width: 24px;
-                    height: 24px;
-                    border-radius: 4px;
-                    background: close-ta.has-hover ? #333947 : transparent;
-
-                    Text {
-                        width: 100%;
-                        height: 100%;
-                        text: "×";
-                        color: Theme.text-dim;
-                        font-size: 16px;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-
-                    close-ta := TouchArea {
-                        clicked => { root.cancel(); }
-                    }
+                CloseButton {
+                    clicked => { root.cancel(); }
                 }
             }
 
@@ -143,22 +179,26 @@ export component LibDialog inherits Rectangle {
             }
 
             VerticalLayout {
+                height: 52px;
                 spacing: 4px;
 
                 Text {
+                    height: 16px;
                     text: kind == 1 ? I18n.field_game_path : I18n.field_path;
                     color: Theme.text-dim;
-                    font-size: 11px;
+                    font-size: 12px;
+                    vertical-alignment: center;
                 }
 
                 HorizontalLayout {
+                    height: 32px;
                     spacing: 8px;
 
                     Rectangle {
                         horizontal-stretch: 1;
                         height: 32px;
                         border-radius: 6px;
-                        background: #12141a;
+                        background: Theme.bg;
                         border-width: 1px;
                         border-color: path-input.has-focus ? Theme.accent : Theme.card-border;
 
@@ -170,34 +210,36 @@ export component LibDialog inherits Rectangle {
                             text <=> root.lib-path;
                             single-line: true;
                             color: Theme.text;
-                            font-size: 13px;
+                            font-size: 12.5px;
                         }
                     }
 
                     Rectangle {
                         height: 32px;
-                        width: 66px;
+                        width: 72px;
                         border-radius: 6px;
-                        background: browse-ta.has-hover ? #323845 : #262b35;
+                        background: browse-ta.has-hover ? Theme.card-border : #2a2a34;
 
                         Text {
                             width: 100%;
                             height: 100%;
                             text: I18n.browse;
                             color: Theme.text;
-                            font-size: 12px;
+                            font-size: 12.5px;
                             horizontal-alignment: center;
                             vertical-alignment: center;
                         }
 
                         browse-ta := TouchArea {
+                            width: 100%;
+                            height: 100%;
                             clicked => { root.browse(); }
                         }
                     }
                 }
             }
 
-            Text {
+            if (root.error-code != 0) : Text {
                 text: root.error-code == 1
                         ? (kind == 1 ? I18n.err_game_alias : I18n.err_name)
                     : (root.error-code == 2
@@ -208,15 +250,13 @@ export component LibDialog inherits Rectangle {
                         : "")));
                 color: Theme.danger;
                 font-size: 12px;
-                visible: root.error-code != 0;
+                wrap: word-wrap;
             }
 
-            Rectangle { horizontal-stretch: 1; background: transparent; }
-
             HorizontalLayout {
-                spacing: 10px;
-
-                Rectangle { horizontal-stretch: 1; background: transparent; }
+                height: 34px;
+                spacing: 12px;
+                alignment: end;
 
                 DialogButton {
                     text: I18n.cancel;
@@ -245,96 +285,74 @@ export component DeleteDialog inherits Rectangle {
     y: 0px;
     width: 100%;
     height: 100%;
-    background: rgba(0, 0, 0, 0.55);
+    background: transparent;
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        background: #000000;
+        opacity: 0.45;
+
+        TouchArea {
+            width: 100%;
+            height: 100%;
+        }
+    }
 
     card := Rectangle {
-        width: 480px;
-        height: 212px;
+        width: 460px;
+        height: card-layout.preferred-height;
         x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2;
-        background: #26262a;
+        y: max(16px, (parent.height - self.height) / 2);
+        background: Theme.input-bg;
         border-radius: 10px;
         border-width: 1px;
-        border-color: #343a47;
+        border-color: Theme.card-border;
 
-        VerticalLayout {
-            padding: 18px;
-            spacing: 10px;
+        card-layout := VerticalLayout {
+            padding-left: 24px;
+            padding-right: 24px;
+            padding-top: 20px;
+            padding-bottom: 20px;
+            spacing: 14px;
+            alignment: start;
 
             HorizontalLayout {
-                                spacing: 10px;
-
-                Rectangle {
-                    width: 30px;
-                    height: 30px;
-                    border-radius: 15px;
-                    background: #f5b84a;
-
-                    Text {
-                        width: 100%;
-                        height: 100%;
-                        text: "!";
-                        color: #2b2b2b;
-                        font-size: 17px;
-                        font-weight: 800;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-                }
+                height: 24px;
 
                 Text {
                     text: kind == 1 ? I18n.delete_game_title : I18n.delete_title;
-                    color: #ffffff;
+                    color: Theme.text;
                     font-size: 16px;
-                    font-weight: 700;
+                    font-weight: 600;
                     vertical-alignment: center;
+                    horizontal-stretch: 1;
                 }
 
-                Rectangle { horizontal-stretch: 1; background: transparent; }
-
-                Rectangle {
-                    width: 24px;
-                    height: 24px;
-                    border-radius: 4px;
-                    background: close-ta.has-hover ? #34343c : transparent;
-
-                    Text {
-                        width: 100%;
-                        height: 100%;
-                        text: "×";
-                        color: Theme.text-dim;
-                        font-size: 16px;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-
-                    close-ta := TouchArea {
-                        clicked => { root.cancel(); }
-                    }
+                CloseButton {
+                    clicked => { root.cancel(); }
                 }
             }
 
             Text {
                 text: I18n.delete_question(root.target);
-                color: #ffffff;
+                color: Theme.text;
                 font-size: 14px;
-                font-weight: 700;
+                font-weight: 600;
                 wrap: word-wrap;
             }
 
             Text {
                 text: kind == 1 ? I18n.delete_game_note : I18n.delete_note;
                 color: Theme.text-dim;
-                font-size: 11px;
+                font-size: 12px;
                 wrap: word-wrap;
             }
 
-            Rectangle { horizontal-stretch: 1; background: transparent; }
-
             HorizontalLayout {
-                spacing: 10px;
-
-                Rectangle { horizontal-stretch: 1; background: transparent; }
+                height: 34px;
+                spacing: 12px;
+                alignment: end;
 
                 DialogButton {
                     text: I18n.cancel;

@@ -29,9 +29,9 @@ export component TreeRowView inherits Rectangle {
             Text {
                 width: 100%;
                 height: 100%;
-                text: item.has-children ? (item.expanded ? "▼" : "▶") : "";
+                text: item.has-children ? (item.expanded ? "▼" : "▲") : "";
                 color: item.selected ? #ffffff : Theme.text-dim;
-                font-size: 9.5px;
+                font-size: 9px;
                 font-family: Theme.symbol-font-family;
                 horizontal-alignment: center;
                 vertical-alignment: center;

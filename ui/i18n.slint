@@ -136,6 +136,10 @@ export global I18n {
             : (total == 1 ? "1 VAR total" : total + " VARs total") + " · showing " + shown;
     }
 
+    public pure function page_size_text(size: int) -> string {
+        return size + " / " + (zh ? "页" : "page");
+    }
+
     public pure function selected(n: int) -> string {
         return zh ? "已选 " + n : "Selected " + n;
     }

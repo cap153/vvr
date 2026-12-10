@@ -38,6 +38,23 @@ pub struct Settings {
     /// 磁盘缩略图缓存上限（MB，默认 256）。
     #[serde(default = "default_thumb_cache_mb")]
     pub thumb_cache_mb: u32,
+    /// 预览页每页显示的卡片数（20/50/100/200）。
+    #[serde(default = "default_page_size")]
+    pub page_size: u32,
+}
+
+pub const PAGE_SIZES: [u32; 4] = [20, 50, 100, 200];
+
+pub fn normalize_page_size(size: u32) -> u32 {
+    if PAGE_SIZES.contains(&size) {
+        size
+    } else {
+        50
+    }
+}
+
+fn default_page_size() -> u32 {
+    50
 }
 
 fn default_thumb_cache_mb() -> u32 {
@@ -63,6 +80,7 @@ impl Default for Settings {
             sync_root: String::new(),
             auto_dependencies: true,
             thumb_cache_mb: crate::thumbs::DEFAULT_CACHE_MB,
+            page_size: default_page_size(),
         }
     }
 }
@@ -90,6 +108,7 @@ impl Settings {
             crate::thumbs::MIN_CACHE_MB,
             crate::thumbs::MAX_CACHE_MB,
         );
+        self.page_size = normalize_page_size(self.page_size);
         if self.game_index >= self.games.len() {
             self.game_index = 0;
         }

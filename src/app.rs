@@ -69,6 +69,8 @@ struct State {
     selection_gen: u64,
     /// 设置页缩略图占用量的上次刷新时间。
     thumb_usage_at: Option<Instant>,
+    /// 预览页当前页（0 起）；`visible` 始终保留完整筛选结果。
+    card_page: usize,
     page: i32,
     cards: Rc<VecModel<VarCard>>,
     tree: Rc<VecModel<TreeRow>>,
@@ -134,6 +136,7 @@ pub fn run() {
     ui.set_sidebar_width(cfg.sidebar_width.clamp(180.0, 520.0));
     ui.set_auto_dependencies(cfg.auto_dependencies);
     ui.set_thumb_cache_mb(cfg.thumb_cache_mb as i32);
+    ui.set_page_size(cfg.page_size as i32);
     ui.set_cards(ModelRc::from(cards.clone()));
     ui.set_tree(ModelRc::from(tree.clone()));
     ui.set_libraries(ModelRc::from(lib_rows.clone()));
@@ -152,6 +155,7 @@ pub fn run() {
             dep_paths: HashSet::new(),
             selection_gen: 0,
             thumb_usage_at: None,
+            card_page: 0,
             page: 0,
             cards,
             tree,
@@ -371,6 +375,13 @@ impl App {
         });
 
         let a = self.clone();
+        self.ui.on_page_selected(move |page| a.go_page(page));
+
+        let a = self.clone();
+        self.ui
+            .on_page_size_changed(move |size| a.set_page_size(size));
+
+        let a = self.clone();
         self.ui.on_add_game(move || a.add_game());
 
         let a = self.clone();
@@ -581,12 +592,16 @@ impl App {
                 l.path.is_dir() && under(&st.selected_dir, &l.path)
             });
         if !ok {
+            let before = st.selected_dir.clone();
             st.selected_dir = st
                 .libs
                 .iter()
                 .find(|l| l.path.is_dir())
                 .map(|l| l.path.clone())
                 .unwrap_or_default();
+            if st.selected_dir != before {
+                st.card_page = 0;
+            }
         }
         if !st.selected_dir.as_os_str().is_empty() {
             let sel = st.selected_dir.clone();
@@ -1088,10 +1103,17 @@ impl App {
         });
 
         st.visible = list.iter().map(|p| p.path.clone()).collect();
-        let mut cards = Vec::with_capacity(list.len());
+        let page_size = st.settings.page_size.max(1) as usize;
+        let page_count = list.len().div_ceil(page_size).max(1);
+        if st.card_page >= page_count {
+            st.card_page = page_count - 1;
+        }
+        let start = st.card_page * page_size;
+        let end = (start + page_size).min(list.len());
+        let mut cards = Vec::with_capacity(end.saturating_sub(start));
         let mut jobs = Vec::new();
 
-        for (idx, p) in list.iter().enumerate() {
+        for (idx, p) in list[start..end].iter().enumerate() {
             let cached = st.cache.get(&p.key).cloned();
             let has = cached.is_some();
             let (r, g, b) = p.kind.rgb();
@@ -1125,8 +1147,9 @@ impl App {
         let total = count_in(&all, &dir);
         st.cards.set_vec(cards);
         st.all = all;
-        let shown = st.visible.len();
+        let shown = end.saturating_sub(start);
         let selected = st.selection.len();
+        let page_index = st.card_page + 1;
         drop(st);
 
         for job in jobs {
@@ -1136,6 +1159,44 @@ impl App {
         self.ui.set_shown_count(shown as i32);
         self.ui.set_total_count(total as i32);
         self.ui.set_selected_count(selected as i32);
+        self.ui.set_page_size(page_size as i32);
+        self.ui.set_page_index(page_index as i32);
+        self.ui.set_page_count(page_count as i32);
+        self.ui.set_page_tokens(ModelRc::from(Rc::new(VecModel::from(page_tokens(
+            page_index,
+            page_count,
+        )))));
+    }
+
+    fn go_page(self: &Rc<Self>, page: i32) {
+        let (page, current) = {
+            let st = self.st.borrow();
+            let page_size = st.settings.page_size.max(1) as usize;
+            let page_count = st.visible.len().div_ceil(page_size).max(1);
+            (
+                (page.max(1) as usize - 1).min(page_count - 1),
+                st.card_page,
+            )
+        };
+        if page == current {
+            return;
+        }
+        self.st.borrow_mut().card_page = page;
+        self.rebuild_cards();
+    }
+
+    fn set_page_size(self: &Rc<Self>, size: i32) {
+        let size = settings::normalize_page_size(size.max(0) as u32);
+        {
+            let mut st = self.st.borrow_mut();
+            if st.settings.page_size == size {
+                return;
+            }
+            st.settings.page_size = size;
+            st.card_page = 0;
+            settings::save(&st.settings);
+        }
+        self.rebuild_cards();
     }
 
     // ── 目录树 / 卡片交互 ─────────────────────────────────────
@@ -1147,6 +1208,7 @@ impl App {
                 return;
             }
             st.selected_dir = dir;
+            st.card_page = 0;
         }
         self.rebuild_tree();
         self.rebuild_cards();
@@ -1164,7 +1226,8 @@ impl App {
 
     fn toggle_card(self: &Rc<Self>, idx: usize) {
         let mut st = self.st.borrow_mut();
-        let Some(path) = st.visible.get(idx).cloned() else {
+        let offset = st.card_page * st.settings.page_size as usize;
+        let Some(path) = st.visible.get(offset + idx).cloned() else {
             return;
         };
         let selected = if st.selection.remove(&path) {
@@ -2017,6 +2080,32 @@ fn child_dirs(all: &[VarPackage], dir: &Path) -> Vec<PathBuf> {
             .unwrap_or_default()
     });
     v
+}
+
+/// 页码列表：最多 7 个位置，-1 表示省略号。
+fn page_tokens(current: usize, total: usize) -> Vec<i32> {
+    let total = total.max(1);
+    let current = current.clamp(1, total);
+    if total <= 7 {
+        return (1..=total).map(|p| p as i32).collect();
+    }
+    let mut out = Vec::with_capacity(7);
+    if current <= 4 {
+        out.extend([1, 2, 3, 4, 5]);
+        out.push(-1);
+        out.push(total as i32);
+    } else if current + 3 >= total {
+        out.push(1);
+        out.push(-1);
+        out.extend((total - 4..=total).map(|p| p as i32));
+    } else {
+        out.push(1);
+        out.push(-1);
+        out.extend([current - 1, current, current + 1].map(|p| p as i32));
+        out.push(-1);
+        out.push(total as i32);
+    }
+    out
 }
 
 fn count_in(all: &[VarPackage], dir: &Path) -> usize {

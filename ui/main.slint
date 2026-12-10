@@ -51,6 +51,8 @@ export component MainWindow inherits Window {
     in property <bool> has-games: false;
     in-out property <int> game-index: 0;
     in-out property <bool> auto-dependencies: true;
+    in-out property <int> thumb-cache-mb: 256;
+    in property <string> thumb-cache-used: "";
 
     callback nav(page: int);
     callback add-library();
@@ -68,6 +70,8 @@ export component MainWindow inherits Window {
     callback delete-game(index: int);
     callback game-changed(index: int);
     callback auto-dependencies-changed(on: bool);
+    callback thumb-cache-mb-changed(mb: int);
+    callback clear-thumb-cache();
     callback sidebar-width-changed(width: float);
     callback sync-links();
 
@@ -528,8 +532,12 @@ export component MainWindow inherits Window {
             has-games: root.has-games;
             game-index: root.game-index;
             auto-dependencies <=> root.auto-dependencies;
+            thumb-cache-mb <=> root.thumb-cache-mb;
+            thumb-cache-used: root.thumb-cache-used;
             game_changed(i) => { root.game-changed(i); }
             auto_dependencies_changed(on) => { root.auto-dependencies-changed(on); }
+            thumb_cache_mb_changed(mb) => { root.thumb-cache-mb-changed(mb); }
+            clear_thumb_cache => { root.clear-thumb-cache(); }
             add_game => { root.add-game(); }
             edit_game(i) => { root.edit-game(i); }
             delete_game(i) => { root.delete-game(i); }

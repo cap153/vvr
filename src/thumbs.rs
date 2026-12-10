@@ -4,7 +4,7 @@
 //! 避免打开目录时界面卡顿。
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -33,8 +33,35 @@ pub struct Pool {
     pub rx: Receiver<Loaded>,
 }
 
-/// 磁盘缩略图缓存预算：超了按最后修改时间删到 80%。
-const DISK_MAX_BYTES: u64 = 256 * 1024 * 1024;
+/// 磁盘缩略图缓存预算（MB）。
+pub const MIN_CACHE_MB: u32 = 64;
+pub const MAX_CACHE_MB: u32 = 4096;
+pub const DEFAULT_CACHE_MB: u32 = 256;
+
+const MB: u64 = 1024 * 1024;
+const DEFAULT_BUDGET: u64 = DEFAULT_CACHE_MB as u64 * MB;
+
+/// 超了按最后修改时间删到 80%。
+static DISK_BUDGET: AtomicU64 = AtomicU64::new(DEFAULT_BUDGET);
+/// 预算每改一次 +1：裁剪途中改了预算，旧线程结束后要按新值再裁一次。
+static BUDGET_GEN: AtomicU64 = AtomicU64::new(0);
+/// 读、写、清理、裁剪共用一把锁，避免清空时还有 worker 往缓存里写。
+static DISK_LOCK: Mutex<()> = Mutex::new(());
+
+pub fn set_budget_bytes(bytes: u64) {
+    let min = MIN_CACHE_MB as u64 * MB;
+    let max = MAX_CACHE_MB as u64 * MB;
+    DISK_BUDGET.store(bytes.clamp(min, max), Ordering::SeqCst);
+    BUDGET_GEN.fetch_add(1, Ordering::SeqCst);
+}
+
+pub fn budget_bytes() -> u64 {
+    DISK_BUDGET.load(Ordering::SeqCst)
+}
+
+fn disk_lock() -> std::sync::MutexGuard<'static, ()> {
+    DISK_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 fn cache_path(key: u64) -> PathBuf {
     let hash = format!("{key:016x}");
@@ -46,7 +73,10 @@ fn cache_path(key: u64) -> PathBuf {
 
 fn load_disk(key: u64) -> Option<(u32, u32, Vec<u8>)> {
     let path = cache_path(key);
-    let data = std::fs::read(&path).ok()?;
+    let data = {
+        let _guard = disk_lock();
+        std::fs::read(&path).ok()?
+    };
     let img = image::load_from_memory(&data).ok()?;
     let rgba = img.to_rgba8();
     let (w, h) = rgba.dimensions();
@@ -72,10 +102,13 @@ fn store_disk(key: u64, w: u32, h: u32, rgba: &[u8]) {
         return;
     }
     let path = cache_path(key);
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+    {
+        let _guard = disk_lock();
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(&path, out);
     }
-    let _ = std::fs::write(&path, out);
 
     static WRITES: AtomicUsize = AtomicUsize::new(0);
     if WRITES.fetch_add(1, Ordering::Relaxed) % 300 == 299 {
@@ -97,41 +130,89 @@ pub fn init_disk_cache() {
             }
         }
         let _reset = Reset;
+        let generation = BUDGET_GEN.load(Ordering::SeqCst);
         let root = crate::paths::data_dir().join("thumbs");
-        let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
-        let Ok(dirs) = std::fs::read_dir(&root) else {
-            return;
-        };
-        for dir in dirs.flatten() {
-            let Ok(entries) = std::fs::read_dir(dir.path()) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let Ok(meta) = entry.metadata() else { continue };
-                if meta.is_file() {
-                    files.push((
-                        entry.path(),
-                        meta.len(),
-                        meta.modified().unwrap_or(std::time::UNIX_EPOCH),
-                    ));
+        {
+            let _guard = disk_lock();
+            let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+            if let Ok(dirs) = std::fs::read_dir(&root) {
+                for dir in dirs.flatten() {
+                    let Ok(entries) = std::fs::read_dir(dir.path()) else {
+                        continue;
+                    };
+                    for entry in entries.flatten() {
+                        let Ok(meta) = entry.metadata() else { continue };
+                        if meta.is_file() {
+                            files.push((
+                                entry.path(),
+                                meta.len(),
+                                meta.modified().unwrap_or(std::time::UNIX_EPOCH),
+                            ));
+                        }
+                    }
+                }
+            }
+            let mut total: u64 = files.iter().map(|(_, size, _)| *size).sum();
+            let budget = budget_bytes();
+            if total > budget {
+                files.sort_by_key(|(_, _, time)| *time);
+                let target = (budget as f64 * 0.8) as u64;
+                for (path, size, _) in files {
+                    if total <= target {
+                        break;
+                    }
+                    if std::fs::remove_file(&path).is_ok() {
+                        total = total.saturating_sub(size);
+                    }
                 }
             }
         }
-        let mut total: u64 = files.iter().map(|(_, size, _)| *size).sum();
-        if total <= DISK_MAX_BYTES {
-            return;
-        }
-        files.sort_by_key(|(_, _, time)| *time);
-        let target = (DISK_MAX_BYTES as f64 * 0.8) as u64;
-        for (path, size, _) in files {
-            if total <= target {
-                break;
-            }
-            if std::fs::remove_file(&path).is_ok() {
-                total = total.saturating_sub(size);
-            }
+        drop(_reset);
+        if generation != BUDGET_GEN.load(Ordering::SeqCst) {
+            init_disk_cache();
         }
     });
+}
+
+fn usage_of(root: &std::path::Path) -> u64 {
+    let Ok(dirs) = std::fs::read_dir(root) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for dir in dirs.flatten() {
+        let Ok(entries) = std::fs::read_dir(dir.path()) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if let Ok(meta) = entry.metadata()
+                && meta.is_file()
+            {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
+/// 当前磁盘缩略图缓存占用了多少字节。
+pub fn disk_cache_usage() -> u64 {
+    let _guard = disk_lock();
+    usage_of(&crate::paths::data_dir().join("thumbs"))
+}
+
+fn clear_dir(root: &std::path::Path) -> std::io::Result<()> {
+    if root.exists() {
+        std::fs::remove_dir_all(root)?;
+    }
+    std::fs::create_dir_all(root)
+}
+
+/// 手动清空磁盘缩略图缓存。内存里的图不动，界面不会突然变空；
+/// 下次需要时再从 .var 重新生成。
+pub fn clear_disk_cache() -> Result<(), String> {
+    let _guard = disk_lock();
+    clear_dir(&crate::paths::data_dir().join("thumbs"))
+        .map_err(|e| format!("清空缩略图缓存失败: {e}"))
 }
 
 impl Pool {
@@ -194,5 +275,54 @@ impl Pool {
 
     pub fn submit(&self, job: Job) {
         let _ = self.tx.send(job);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_budget_is_clamped_to_limits() {
+        let old = budget_bytes();
+        set_budget_bytes(1);
+        assert_eq!(budget_bytes(), MIN_CACHE_MB as u64 * MB);
+        set_budget_bytes(u64::MAX);
+        assert_eq!(budget_bytes(), MAX_CACHE_MB as u64 * MB);
+        set_budget_bytes(old);
+    }
+
+    #[test]
+    fn usage_and_clear_work_on_generated_files() {
+        let root = std::env::temp_dir().join(format!(
+            "vvr-thumbs-usage-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("aa")).unwrap();
+        std::fs::create_dir_all(root.join("bb")).unwrap();
+        std::fs::write(root.join("aa").join("x.jpg"), b"1234").unwrap();
+        std::fs::write(root.join("bb").join("y.jpg"), b"123456").unwrap();
+        assert_eq!(usage_of(&root), 10);
+        clear_dir(&root).unwrap();
+        assert_eq!(usage_of(&root), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clear_dir_removes_generated_files() {
+        let root = std::env::temp_dir().join(format!(
+            "vvr-thumbs-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("aa")).unwrap();
+        std::fs::write(root.join("aa").join("x.jpg"), b"x").unwrap();
+        std::fs::write(root.join("y.jpg"), b"y").unwrap();
+
+        clear_dir(&root).unwrap();
+        assert!(root.is_dir());
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

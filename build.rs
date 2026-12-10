@@ -1,6 +1,8 @@
 fn main() {
     println!("cargo:rerun-if-changed=app.manifest");
-    slint_build::compile("ui/main.slint").expect("slint build failed");
+    let config = slint_build::CompilerConfiguration::new()
+        .with_debug_info(cfg!(debug_assertions));
+    slint_build::compile_with_config("ui/main.slint", config).expect("slint build failed");
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let mut res = winresource::WindowsResource::new();

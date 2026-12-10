@@ -79,6 +79,11 @@ export global I18n {
     out property <string> auto_deps_hint: zh
         ? "同步时把依赖包一并链接；只在点同步时计算"
         : "Also link required packages on sync; calculated only when you sync";
+    out property <string> thumb_cache: zh ? "缩略图缓存" : "Thumbnail cache";
+    out property <string> thumb_cache_hint: zh
+        ? "磁盘上限；超出后自动清理旧缩略图"
+        : "Disk budget; oldest thumbnails are removed when exceeded";
+    out property <string> thumb_cache_clear: zh ? "清空" : "Clear";
     out property <string> game_hint: zh
         ? "同步时会写入所选游戏的 AddonPackages/vvr-link"
         : "Sync writes links into the selected game's AddonPackages/vvr-link";

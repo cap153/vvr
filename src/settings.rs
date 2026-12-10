@@ -35,6 +35,13 @@ pub struct Settings {
     /// 同步时自动把依赖的包一起链接过去（默认开）。
     #[serde(default = "default_auto_dependencies")]
     pub auto_dependencies: bool,
+    /// 磁盘缩略图缓存上限（MB，默认 256）。
+    #[serde(default = "default_thumb_cache_mb")]
+    pub thumb_cache_mb: u32,
+}
+
+fn default_thumb_cache_mb() -> u32 {
+    crate::thumbs::DEFAULT_CACHE_MB
 }
 
 fn default_auto_dependencies() -> bool {
@@ -55,6 +62,7 @@ impl Default for Settings {
             selections: HashMap::new(),
             sync_root: String::new(),
             auto_dependencies: true,
+            thumb_cache_mb: crate::thumbs::DEFAULT_CACHE_MB,
         }
     }
 }
@@ -78,6 +86,10 @@ impl Settings {
 
     /// 保存前把旧字段同步成选中游戏的路径，并修正越界的下标。
     pub fn normalize(&mut self) {
+        self.thumb_cache_mb = self.thumb_cache_mb.clamp(
+            crate::thumbs::MIN_CACHE_MB,
+            crate::thumbs::MAX_CACHE_MB,
+        );
         if self.game_index >= self.games.len() {
             self.game_index = 0;
         }
@@ -151,6 +163,30 @@ pub fn save(cfg: &Settings) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thumb_cache_defaults_to_256_mb_for_old_config() {
+        let cfg: Settings = serde_json::from_str("{\"language\":\"system\"}").unwrap();
+        assert_eq!(cfg.thumb_cache_mb, 256);
+        assert_eq!(Settings::default().thumb_cache_mb, 256);
+    }
+
+    #[test]
+    fn thumb_cache_is_clamped_to_supported_range() {
+        let mut low = Settings {
+            thumb_cache_mb: 1,
+            ..Settings::default()
+        };
+        low.normalize();
+        assert_eq!(low.thumb_cache_mb, crate::thumbs::MIN_CACHE_MB);
+
+        let mut high = Settings {
+            thumb_cache_mb: 999_999,
+            ..Settings::default()
+        };
+        high.normalize();
+        assert_eq!(high.thumb_cache_mb, crate::thumbs::MAX_CACHE_MB);
+    }
 
     #[test]
     fn auto_dependencies_defaults_on_for_old_config() {

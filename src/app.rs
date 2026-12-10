@@ -67,6 +67,8 @@ struct State {
     dep_paths: HashSet<String>,
     /// 勾选每变一次 +1：同步回来晚了也不要把旧粉框贴上去。
     selection_gen: u64,
+    /// 设置页缩略图占用量的上次刷新时间。
+    thumb_usage_at: Option<Instant>,
     page: i32,
     cards: Rc<VecModel<VarCard>>,
     tree: Rc<VecModel<TreeRow>>,
@@ -114,6 +116,7 @@ pub fn run() {
 
     let libs = library::load();
     let cfg = settings::load();
+    crate::thumbs::set_budget_bytes(cfg.thumb_cache_mb as u64 * 1024 * 1024);
     let initial_selection = load_selection(&cfg);
     let pkg_cache = cache::load();
     let usn_checkpoints = cache::load_usn();
@@ -130,6 +133,7 @@ pub fn run() {
     ui.set_language_index(i18n::index_of(&cfg.language));
     ui.set_sidebar_width(cfg.sidebar_width.clamp(180.0, 520.0));
     ui.set_auto_dependencies(cfg.auto_dependencies);
+    ui.set_thumb_cache_mb(cfg.thumb_cache_mb as i32);
     ui.set_cards(ModelRc::from(cards.clone()));
     ui.set_tree(ModelRc::from(tree.clone()));
     ui.set_libraries(ModelRc::from(lib_rows.clone()));
@@ -147,6 +151,7 @@ pub fn run() {
             selection: initial_selection,
             dep_paths: HashSet::new(),
             selection_gen: 0,
+            thumb_usage_at: None,
             page: 0,
             cards,
             tree,
@@ -339,6 +344,33 @@ impl App {
         });
 
         let a = self.clone();
+        self.ui.on_thumb_cache_mb_changed(move |mb| {
+            let mb = (mb as u32).clamp(
+                crate::thumbs::MIN_CACHE_MB,
+                crate::thumbs::MAX_CACHE_MB,
+            );
+            {
+                let mut st = a.st.borrow_mut();
+                st.settings.thumb_cache_mb = mb;
+                settings::save(&st.settings);
+            }
+            a.ui.set_thumb_cache_mb(mb as i32);
+            crate::thumbs::set_budget_bytes(mb as u64 * 1024 * 1024);
+            // 调小上限后立刻按新预算裁剪一次。
+            crate::thumbs::init_disk_cache();
+            a.st.borrow_mut().thumb_usage_at = None;
+        });
+
+        let a = self.clone();
+        self.ui.on_clear_thumb_cache(move || {
+            if let Err(e) = crate::thumbs::clear_disk_cache() {
+                eprintln!("{e}");
+            }
+            a.st.borrow_mut().thumb_usage_at = Some(Instant::now());
+            a.refresh_thumb_cache_usage();
+        });
+
+        let a = self.clone();
         self.ui.on_add_game(move || a.add_game());
 
         let a = self.clone();
@@ -527,6 +559,15 @@ impl App {
             self.rebuild_tree();
             self.rebuild_cards();
         }
+        if page == 2 {
+            self.st.borrow_mut().thumb_usage_at = Some(Instant::now());
+            self.refresh_thumb_cache_usage();
+        }
+    }
+
+    fn refresh_thumb_cache_usage(self: &Rc<Self>) {
+        let text = var_pkg::human_size(crate::thumbs::disk_cache_usage());
+        self.ui.set_thumb_cache_used(text.into());
     }
 
     fn ensure_selection(self: &Rc<Self>) {
@@ -782,6 +823,18 @@ impl App {
 
     fn poll(self: &Rc<Self>) {
         self.poll_watch();
+
+        let refresh_usage = {
+            let st = self.st.borrow();
+            st.page == 2
+                && st
+                    .thumb_usage_at
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
+        };
+        if refresh_usage {
+            self.st.borrow_mut().thumb_usage_at = Some(Instant::now());
+            self.refresh_thumb_cache_usage();
+        }
 
         let mut finished = None;
         {
@@ -2038,6 +2091,72 @@ mod tests {
         assert!(!under(Path::new("C:/VaM2/a.var"), root));
         assert!(under(root, root));
         assert!(!under(Path::new("C:/VaM"), root));
+    }
+
+    #[test]
+    fn thumbnail_cache_controls_align_with_row() {
+        use i_slint_backend_testing::ElementHandle;
+
+        let options = i_slint_backend_testing::TestingBackendOptions {
+            mock_time: true,
+            threading: false,
+            renderer_name: Some("software".into()),
+        };
+        slint::platform::set_platform(Box::new(
+            i_slint_backend_testing::TestingBackend::new(options),
+        ))
+        .unwrap();
+        let ui = MainWindow::new().unwrap();
+        ui.set_page(2);
+        ui.window().set_size(slint::LogicalSize::new(1000.0, 800.0));
+        ui.set_thumb_cache_used("19.3 MB".into());
+        ui.show().unwrap();
+
+        // 无头软件渲染也能生成快照；这里确认渲染器可用，布局再按几何位置检查。
+        let snap = ui.window().take_snapshot().expect("headless snapshot");
+        assert!(snap.width() > 0 && snap.height() > 0);
+
+        let find = |id: &str| {
+            ElementHandle::find_by_element_id(&ui, id)
+                .next()
+                .unwrap_or_else(|| panic!("missing element {id}"))
+        };
+        let row = find("SettingsPage::cache-row");
+        let controls = find("SettingsPage::cache-controls");
+        let clear = find("SettingsPage::cache-clear");
+        let plus = find("SettingsPage::cache-plus-ta");
+
+        let row_pos = row.absolute_position();
+        let row_size = row.size();
+        let plus_pos = plus.absolute_position();
+        let plus_size = plus.size();
+        let clear_pos = clear.absolute_position();
+        let clear_size = clear.size();
+
+        let controls_pos = controls.absolute_position();
+        let controls_size = controls.size();
+        let right = row_pos.x + row_size.width - 16.0;
+        let controls_right = controls_pos.x + controls_size.width;
+        assert!(
+            (right - controls_right).abs() < 1.0,
+            "cache controls right edge {controls_right} should be {right}"
+        );
+        let plus_right = plus_pos.x + plus_size.width;
+        assert!(
+            (plus_right - controls_right).abs() < 1.0,
+            "stepper right edge {plus_right} should be {controls_right}"
+        );
+
+        let center_y = row_pos.y + row_size.height / 2.0;
+        assert!(
+            (clear_pos.y + clear_size.height / 2.0 - center_y).abs() < 1.5,
+            "clear button is not vertically centered"
+        );
+        assert!(
+            (plus_pos.y + plus_size.height / 2.0 - center_y).abs() < 1.5,
+            "stepper is not vertically centered"
+        );
+        assert!(clear_pos.x < plus_pos.x, "clear button must be left of stepper");
     }
 
     #[test]

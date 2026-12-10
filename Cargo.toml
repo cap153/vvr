@@ -52,6 +52,9 @@ windows-sys = { version = "0.59", features = [
 slint-build = "1.19"
 winresource = "0.1"
 
+[dev-dependencies]
+i-slint-backend-testing = { version = "1.19", features = ["renderer-software"] }
+
 [profile.dev]
 debug = 0
 strip = "symbols"

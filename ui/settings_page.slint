@@ -24,6 +24,35 @@ component Switch inherits Rectangle {
     }
 }
 
+// 设置页统一按钮：暗底、细边框，悬停时提亮。用于「添加」「清空」等。
+component SettingsButton inherits Rectangle {
+    in property <string> text: "";
+    callback clicked();
+
+    height: 28px;
+    width: txt.preferred-width + 24px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: Theme.card-border;
+    background: ta.has-hover ? #323744 : transparent;
+
+    txt := Text {
+        width: 100%;
+        height: 100%;
+        text: root.text;
+        color: Theme.text;
+        font-size: 11px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    ta := TouchArea {
+        width: 100%;
+        height: 100%;
+        clicked => { root.clicked(); }
+    }
+}
+
 // 下拉选项行。外观沿用 rove 设置页的 ComboRow：
 // 左侧标签，右侧值框，点开后向下弹出列表。
 component ComboRow inherits Rectangle {
@@ -71,27 +100,11 @@ component ComboRow inherits Rectangle {
         }
     }
 
-    if (root.show-add) : Rectangle {
+    if (root.show-add) : SettingsButton {
         x: parent.width - 226px - self.width - 8px;
-        y: 14px;
-        width: add-txt.preferred-width + 24px;
-        height: 30px;
-        border-radius: 6px;
-        background: add-ta.has-hover ? #7d6cf0 : Theme.accent;
-
-        add-txt := Text {
-            width: 100%;
-            height: 100%;
-            text: I18n.add;
-            color: #ffffff;
-            font-size: 12px;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-        }
-
-        add-ta := TouchArea {
-            clicked => { root.add_clicked(); }
-        }
+        y: 15px;
+        text: I18n.add;
+        clicked => { root.add_clicked(); }
     }
 
     Rectangle {
@@ -241,8 +254,12 @@ export component SettingsPage inherits Rectangle {
     in property <bool> has-games: false;
     in-out property <int> game-index: 0;
     in-out property <bool> auto-dependencies: true;
+    in-out property <int> thumb-cache-mb: 256;
+    in property <string> thumb-cache-used: "";
     callback game_changed(int);
     callback auto_dependencies_changed(bool);
+    callback thumb_cache_mb_changed(int);
+    callback clear_thumb_cache();
     callback add_game();
     callback edit_game(int);
     callback delete_game(int);
@@ -334,6 +351,128 @@ export component SettingsPage inherits Rectangle {
                 x: parent.width - 16px - self.width;
                 y: (parent.height - self.height) / 2;
                 checked: root.auto-dependencies;
+            }
+        }
+
+        cache-row := Rectangle {
+            height: 58px;
+            background: Theme.card-bg;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.card-border;
+
+            VerticalLayout {
+                x: 16px;
+                width: parent.width - 216px;
+                height: 100%;
+                alignment: center;
+                spacing: 2px;
+
+                Text {
+                    text: I18n.thumb_cache + " (" + root.thumb-cache-used + ")";
+                    color: Theme.text;
+                    font-size: 13px;
+                    overflow: elide;
+                }
+
+                Text {
+                    text: I18n.thumb_cache_hint;
+                    color: #5b606c;
+                    font-size: 11px;
+                    overflow: elide;
+                }
+            }
+
+            cache-controls := Rectangle {
+                x: parent.width - 16px - self.width;
+                y: (parent.height - self.height) / 2;
+                width: 172px;
+                height: 28px;
+                background: transparent;
+
+                cache-clear := SettingsButton {
+                    x: 0px;
+                    y: (parent.height - self.height) / 2;
+                    width: 56px;
+                    text: I18n.thumb_cache_clear;
+                    clicked => { root.clear_thumb_cache(); }
+                }
+
+                cache-stepper := Rectangle {
+                    x: 64px;
+                    width: 108px;
+                    height: 100%;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: Theme.card-border;
+                    background: #12141a;
+
+                    HorizontalLayout {
+                        width: parent.width;
+                        height: parent.height;
+
+                        Rectangle {
+                            width: 26px;
+                            background: cache-minus-ta.has-hover ? #2c3140 : transparent;
+
+                            Text {
+                                width: 100%;
+                                height: 100%;
+                                text: "—";
+                                color: Theme.text-dim;
+                                font-size: 11px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+
+                            cache-minus-ta := TouchArea {
+                                width: 100%;
+                                height: 100%;
+                                enabled: root.thumb-cache-mb > 64;
+                                clicked => {
+                                    root.thumb-cache-mb = max(64, root.thumb-cache-mb - 64);
+                                    root.thumb_cache_mb_changed(root.thumb-cache-mb);
+                                }
+                            }
+                        }
+
+                        Text {
+                            text: root.thumb-cache-mb + " MB";
+                            font-size: 11px;
+                            color: Theme.text;
+                            font-weight: 500;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            overflow: elide;
+                        }
+
+                        Rectangle {
+                            width: 26px;
+                            background: cache-plus-ta.has-hover ? #2c3140 : transparent;
+
+                            Text {
+                                width: 100%;
+                                height: 100%;
+                                text: "+";
+                                color: Theme.text-dim;
+                                font-size: 13px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+
+                            cache-plus-ta := TouchArea {
+                                width: 100%;
+                                height: 100%;
+                                enabled: root.thumb-cache-mb < 4096;
+                                clicked => {
+                                    root.thumb-cache-mb = min(4096, root.thumb-cache-mb + 64);
+                                    root.thumb_cache_mb_changed(root.thumb-cache-mb);
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 

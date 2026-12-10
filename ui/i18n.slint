@@ -75,6 +75,10 @@ export global I18n {
     out property <string> general: zh ? "通用" : "General";
     out property <string> game_body: zh ? "游戏路径" : "Game path";
     out property <string> game_none: zh ? "尚未添加游戏路径" : "No game path yet";
+    out property <string> auto_deps: zh ? "自动带上依赖" : "Include dependencies";
+    out property <string> auto_deps_hint: zh
+        ? "同步时把依赖包一并链接；只在点同步时计算"
+        : "Also link required packages on sync; calculated only when you sync";
     out property <string> game_hint: zh
         ? "同步时会写入所选游戏的 AddonPackages/vvr-link"
         : "Sync writes links into the selected game's AddonPackages/vvr-link";
@@ -135,6 +139,10 @@ export global I18n {
         return zh
             ? "已同步：新增 " + added + " 个，移除 " + removed + " 个"
             : "Synced: " + added + " added, " + removed + " removed";
+    }
+
+    public pure function sync_deps(n: int) -> string {
+        return zh ? "含 " + n + " 个依赖" : (n == 1 ? "1 dependency" : n + " dependencies");
     }
 
     public pure function sync_cleared(n: int, removed_dir: bool) -> string {

@@ -1,6 +1,29 @@
 import { Theme } from "theme.slint";
 import { I18n } from "i18n.slint";
 
+// 与 Rove 设置页同款：38x20 的胶囊 + 白色圆点，颜色跟随本项目的主题色。
+component Switch inherits Rectangle {
+    in property <bool> checked: true;
+
+    width: 38px;
+    height: 20px;
+    border-radius: 10px;
+    background: root.checked ? Theme.accent : #2a2f3a;
+    border-width: root.checked ? 0px : 1px;
+    border-color: Theme.card-border;
+    animate background { duration: 140ms; easing: ease-out; }
+
+    Rectangle {
+        x: root.checked ? parent.width - self.width - 2px : 2px;
+        y: (parent.height - self.height) / 2;
+        width: 16px;
+        height: 16px;
+        border-radius: 8px;
+        background: #ffffff;
+        animate x { duration: 140ms; easing: ease-out; }
+    }
+}
+
 // 下拉选项行。外观沿用 rove 设置页的 ComboRow：
 // 左侧标签，右侧值框，点开后向下弹出列表。
 component ComboRow inherits Rectangle {
@@ -217,7 +240,9 @@ export component SettingsPage inherits Rectangle {
     in property <[string]> game-names: [];
     in property <bool> has-games: false;
     in-out property <int> game-index: 0;
+    in-out property <bool> auto-dependencies: true;
     callback game_changed(int);
+    callback auto_dependencies_changed(bool);
     callback add_game();
     callback edit_game(int);
     callback delete_game(int);
@@ -265,6 +290,51 @@ export component SettingsPage inherits Rectangle {
             add_clicked => { root.add_game(); }
             edit_item(i) => { root.edit_game(i); }
             delete_item(i) => { root.delete_game(i); }
+        }
+
+        auto-row := Rectangle {
+            height: 58px;
+            background: auto-ta.has-hover ? Theme.card-bg-hover : Theme.card-bg;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.card-border;
+
+            auto-ta := TouchArea {
+                width: 100%;
+                height: 100%;
+                clicked => {
+                    root.auto-dependencies = !root.auto-dependencies;
+                    root.auto_dependencies_changed(root.auto-dependencies);
+                }
+            }
+
+            VerticalLayout {
+                x: 16px;
+                width: parent.width - 90px;
+                height: 100%;
+                alignment: center;
+                spacing: 2px;
+
+                Text {
+                    text: I18n.auto_deps;
+                    color: Theme.text;
+                    font-size: 13px;
+                    overflow: elide;
+                }
+
+                Text {
+                    text: I18n.auto_deps_hint;
+                    color: #5b606c;
+                    font-size: 11px;
+                    overflow: elide;
+                }
+            }
+
+            Switch {
+                x: parent.width - 16px - self.width;
+                y: (parent.height - self.height) / 2;
+                checked: root.auto-dependencies;
+            }
         }
 
         Rectangle { vertical-stretch: 1; background: transparent; }

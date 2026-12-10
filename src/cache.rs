@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::var_pkg::VarPackage;
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 #[derive(Serialize, Deserialize)]
 struct Store {

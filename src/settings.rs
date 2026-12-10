@@ -32,6 +32,13 @@ pub struct Settings {
     /// 旧版单一路径；仅用于从旧配置迁移，保存时跟选中游戏保持一致。
     #[serde(default)]
     pub sync_root: String,
+    /// 同步时自动把依赖的包一起链接过去（默认开）。
+    #[serde(default = "default_auto_dependencies")]
+    pub auto_dependencies: bool,
+}
+
+fn default_auto_dependencies() -> bool {
+    true
 }
 
 fn default_sidebar_width() -> f32 {
@@ -47,6 +54,7 @@ impl Default for Settings {
             game_index: 0,
             selections: HashMap::new(),
             sync_root: String::new(),
+            auto_dependencies: true,
         }
     }
 }
@@ -143,6 +151,13 @@ pub fn save(cfg: &Settings) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_dependencies_defaults_on_for_old_config() {
+        let cfg: Settings = serde_json::from_str("{\"language\":\"system\"}").unwrap();
+        assert!(cfg.auto_dependencies);
+        assert!(Settings::default().auto_dependencies);
+    }
 
     #[test]
     fn addon_packages_is_appended_to_game_root() {

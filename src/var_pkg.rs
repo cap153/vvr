@@ -58,7 +58,8 @@ pub struct VarPackage {
     pub version: String,
     pub kind: VarKind,
     pub size: u64,
-    pub deps: usize,
+    /// meta.json 里声明的依赖（作者.包名.版本 / .latest / .min.N）。
+    pub dependencies: Vec<String>,
     pub preview: Option<Preview>,
     /// 缩略图缓存键：路径 + 大小 + 修改时间。
     pub key: u64,
@@ -146,7 +147,7 @@ pub fn inspect_file(path: &Path) -> VarPackage {
 
     let mut kind = VarKind::Other;
     let mut preview = None;
-    let mut deps = 0usize;
+    let mut dependencies = Vec::new();
 
     if let Ok(file) = File::open(path)
         && let Ok(mut zip) = zip::ZipArchive::new(file) {
@@ -170,7 +171,8 @@ pub fn inspect_file(path: &Path) -> VarPackage {
                                 package = s.to_string();
                             }
                         if let Some(d) = v.get("dependencies").and_then(|x| x.as_object()) {
-                            deps = d.len();
+                            dependencies = d.keys().cloned().collect();
+                            dependencies.sort();
                         }
                     }
             }
@@ -193,7 +195,7 @@ pub fn inspect_file(path: &Path) -> VarPackage {
         version,
         kind,
         size,
-        deps,
+        dependencies,
         preview,
         key,
     }

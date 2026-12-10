@@ -2,6 +2,7 @@
 
 mod app;
 mod cache;
+mod deps;
 mod i18n;
 mod link_sync;
 mod paths;

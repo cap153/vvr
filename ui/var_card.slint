@@ -10,8 +10,10 @@ export component VarCardView inherits Rectangle {
 
     background: hover ? Theme.card-bg-hover : Theme.card-bg;
     border-radius: Theme.radius;
-    border-width: card.selected ? 1.5px : 1px;
-    border-color: card.selected ? Theme.accent : Theme.card-border;
+    border-width: (card.selected || card.dependency) ? 1.5px : 1px;
+    border-color: card.dependency
+        ? Theme.dependency
+        : (card.selected ? Theme.accent : Theme.card-border);
     clip: true;
 
     VerticalLayout {

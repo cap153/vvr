@@ -8,6 +8,7 @@ use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
 use slint::{Model, ModelRc, VecModel};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::cache::{self, UsnCheckpoint};
 use crate::usn;
@@ -20,6 +21,9 @@ use crate::var_pkg::{self, VarPackage};
 use crate::watch::{self, WatchMsg};
 
 slint::include_modules!();
+
+/// 同一时间只允许一个同步任务。
+static SYNCING: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, PartialEq)]
 enum DialogKind {
@@ -59,6 +63,10 @@ struct State {
     /// 卡片顺序对应的包路径（下标 -> 路径）。
     visible: Vec<PathBuf>,
     selection: HashSet<PathBuf>,
+    /// 点击同步后算出来的依赖包（按大小写不敏感的路径去重），只用于画粉框。
+    dep_paths: HashSet<String>,
+    /// 勾选每变一次 +1：同步回来晚了也不要把旧粉框贴上去。
+    selection_gen: u64,
     page: i32,
     cards: Rc<VecModel<VarCard>>,
     tree: Rc<VecModel<TreeRow>>,
@@ -82,8 +90,16 @@ struct State {
     watch_pending: HashMap<PathBuf, bool>,
     watch_due: Option<Instant>,
     delta_rx: Option<Receiver<DeltaResult>>,
+    sync_rx: Option<Receiver<SyncFinish>>,
     dialog: DialogKind,
     settings: Settings,
+}
+
+struct SyncFinish {
+    outcome: link_sync::Outcome,
+    marks: HashSet<String>,
+    dep_count: usize,
+    selection_gen: u64,
 }
 
 struct App {
@@ -113,6 +129,7 @@ pub fn run() {
         .set_lang(i18n::resolve(&cfg.language).into());
     ui.set_language_index(i18n::index_of(&cfg.language));
     ui.set_sidebar_width(cfg.sidebar_width.clamp(180.0, 520.0));
+    ui.set_auto_dependencies(cfg.auto_dependencies);
     ui.set_cards(ModelRc::from(cards.clone()));
     ui.set_tree(ModelRc::from(tree.clone()));
     ui.set_libraries(ModelRc::from(lib_rows.clone()));
@@ -128,6 +145,8 @@ pub fn run() {
             selected_dir: PathBuf::new(),
             visible: Vec::new(),
             selection: initial_selection,
+            dep_paths: HashSet::new(),
+            selection_gen: 0,
             page: 0,
             cards,
             tree,
@@ -149,6 +168,7 @@ pub fn run() {
             watch_pending: HashMap::new(),
             watch_due: None,
             delta_rx: None,
+            sync_rx: None,
             dialog: DialogKind::None,
             settings: cfg,
         }),
@@ -312,6 +332,13 @@ impl App {
         self.ui.on_sync_links(move || a.sync_links());
 
         let a = self.clone();
+        self.ui.on_auto_dependencies_changed(move |on| {
+            let mut st = a.st.borrow_mut();
+            st.settings.auto_dependencies = on;
+            settings::save(&st.settings);
+        });
+
+        let a = self.clone();
         self.ui.on_add_game(move || a.add_game());
 
         let a = self.clone();
@@ -339,22 +366,64 @@ impl App {
     }
 
     fn sync_links(self: &Rc<Self>) {
-        use std::sync::atomic::AtomicBool;
-        static SYNCING: AtomicBool = AtomicBool::new(false);
-        if SYNCING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        if SYNCING.swap(true, Ordering::SeqCst) {
             return;
         }
 
-        let (root, selected) = {
+        let (root, selected, marks, dep_count, selection_gen) = {
             let st = self.st.borrow();
+            let selected_set = st.selection.clone();
+            let libraries: Vec<PathBuf> = st
+                .libs
+                .iter()
+                .filter(|l| l.path.is_dir())
+                .map(|l| l.path.clone())
+                .collect();
+            let deps = if st.settings.auto_dependencies {
+                crate::deps::resolve(&selected_set, &st.all, &libraries)
+            } else {
+                crate::deps::Resolved::default()
+            };
+            // 手动勾选的包优先：同名文件冲突时不要让自动依赖顶掉用户的选择。
+            let mut manual: Vec<PathBuf> = selected_set.iter().cloned().collect();
+            manual.sort();
+            let mut seen: HashSet<PathBuf> = HashSet::new();
+            let mut desired: Vec<PathBuf> = Vec::new();
+            for p in manual {
+                if seen.insert(p.clone()) {
+                    desired.push(p);
+                }
+            }
+            for p in &deps.paths {
+                if !selected_set.contains(p) && seen.insert(p.clone()) {
+                    desired.push(p.clone());
+                }
+            }
+            let marks: HashSet<String> = deps
+                .paths
+                .iter()
+                .map(|p| crate::deps::path_key(p))
+                .collect();
             (
                 PathBuf::from(st.settings.sync_root()),
-                st.selection.iter().cloned().collect::<Vec<_>>(),
+                desired,
+                marks,
+                deps.auto_count,
+                st.selection_gen,
             )
         };
 
+        #[cfg(debug_assertions)]
+        eprintln!(
+            "sync: {} manual + dependencies, {} deps marked, {} auto",
+            selected.len(),
+            marks.len(),
+            dep_count
+        );
+        self.ui.set_sync_deps(0);
         self.ui.set_sync_code(5);
-        let weak = self.ui.as_weak();
+        let (tx, rx) = channel();
+        self.st.borrow_mut().sync_rx = Some(rx);
         std::thread::spawn(move || {
             // 普通权限先试一次；失败再让 SYSTEM 服务做（必要时装服务）。
             let outcome = match link_sync::sync(&root, &selected) {
@@ -373,13 +442,67 @@ impl App {
                 }
                 other => other,
             };
-            let _ = slint::invoke_from_event_loop(move || {
-                SYNCING.store(false, std::sync::atomic::Ordering::SeqCst);
-                if let Some(ui) = weak.upgrade() {
-                    apply_sync_outcome(&ui, outcome);
-                }
+            let _ = tx.send(SyncFinish {
+                outcome,
+                marks,
+                dep_count,
+                selection_gen,
             });
         });
+    }
+
+    fn finish_sync(
+        self: &Rc<Self>,
+        outcome: link_sync::Outcome,
+        marks: HashSet<String>,
+        dep_count: usize,
+        selection_gen: u64,
+    ) {
+        let success = matches!(
+            outcome,
+            link_sync::Outcome::Synced(_) | link_sync::Outcome::Cleared(_)
+        );
+        apply_sync_outcome(&self.ui, outcome);
+        if !success {
+            return;
+        }
+        let page = {
+            let mut st = self.st.borrow_mut();
+            #[cfg(debug_assertions)]
+            eprintln!(
+                "sync finish: marks={} deps={} gen={} current={}",
+                marks.len(),
+                dep_count,
+                selection_gen,
+                st.selection_gen
+            );
+            if st.selection_gen != selection_gen {
+                return;
+            }
+            st.dep_paths = marks;
+            st.page
+        };
+        self.ui.set_sync_deps(dep_count as i32);
+        if page == 1 {
+            self.rebuild_cards();
+        }
+    }
+
+    /// 勾选变了：粉框立即失效，等下次同步再重新算。
+    fn selection_changed(self: &Rc<Self>, st: &mut State) {
+        st.selection_gen = st.selection_gen.wrapping_add(1);
+        if st.dep_paths.is_empty() {
+            return;
+        }
+        st.dep_paths.clear();
+        for i in 0..st.cards.row_count() {
+            if let Some(mut card) = st.cards.row_data(i)
+                && card.dependency
+            {
+                card.dependency = false;
+                st.cards.set_row_data(i, card);
+            }
+        }
     }
 
     fn save_sidebar_width(self: &Rc<Self>, width: f32) {
@@ -577,6 +700,7 @@ impl App {
         let dropped_selection = st.selection.len() != before;
 
         if dropped_selection {
+            self.selection_changed(&mut st);
             remember_selection(&mut st);
         }
         let selected = st.selection.len() as i32;
@@ -658,6 +782,24 @@ impl App {
 
     fn poll(self: &Rc<Self>) {
         self.poll_watch();
+
+        let mut finished = None;
+        {
+            let mut st = self.st.borrow_mut();
+            if let Some(rx) = st.sync_rx.take() {
+                match rx.try_recv() {
+                    Ok(v) => finished = Some(v),
+                    Err(TryRecvError::Empty) => st.sync_rx = Some(rx),
+                    Err(TryRecvError::Disconnected) => {
+                        SYNCING.store(false, Ordering::SeqCst);
+                    }
+                }
+            }
+        }
+        if let Some(v) = finished {
+            SYNCING.store(false, Ordering::SeqCst);
+            self.finish_sync(v.outcome, v.marks, v.dep_count, v.selection_gen);
+        }
 
         let mut scanned = None;
         let mut dead_scan = false;
@@ -767,6 +909,7 @@ impl App {
                 }
             }
             if dropped || cleared_dir {
+                self.selection_changed(&mut st);
                 remember_selection(&mut st);
             }
         }
@@ -907,10 +1050,11 @@ impl App {
                 kind: p.kind.index(),
                 badge_color: slint::Color::from_rgb_u8(r, g, b),
                 selected: st.selection.contains(&p.path),
+                dependency: st.dep_paths.contains(&crate::deps::path_key(&p.path)),
                 has_preview: has,
                 image: cached.unwrap_or_default(),
                 size_text: var_pkg::human_size(p.size).into(),
-                deps: p.deps as i32,
+                deps: p.dependencies.len() as i32,
             });
             st.key_index.insert(p.key, idx);
 
@@ -976,6 +1120,7 @@ impl App {
             st.selection.insert(path);
             true
         };
+        self.selection_changed(&mut st);
         if let Some(mut card) = st.cards.row_data(idx) {
             card.selected = selected;
             st.cards.set_row_data(idx, card);
@@ -987,6 +1132,7 @@ impl App {
     fn clear_selection(self: &Rc<Self>) {
         let mut st = self.st.borrow_mut();
         st.selection.clear();
+        self.selection_changed(&mut st);
         for i in 0..st.cards.row_count() {
             if let Some(mut card) = st.cards.row_data(i)
                 && card.selected {
@@ -1166,6 +1312,7 @@ impl App {
             st.settings.game_index = i.max(0) as usize;
             st.settings.normalize();
             st.selection = load_selection(&st.settings);
+            self.selection_changed(&mut st);
             count = st.selection.len();
             crate::settings::save(&st.settings);
         }
@@ -1221,6 +1368,7 @@ impl App {
                         st.settings.game_index = st.settings.games.len() - 1;
                         // 切到新游戏后要显示它自己的勾选，不能沿用上一个游戏的。
                         st.selection = load_selection(&st.settings);
+                        self.selection_changed(&mut st);
                         selection_count = Some(st.selection.len());
                     }
                     DialogKind::EditGame(i) => {
@@ -1332,6 +1480,7 @@ impl App {
                     }
                     st.settings.normalize();
                     st.selection = load_selection(&st.settings);
+                    self.selection_changed(&mut st);
                     count = st.selection.len();
                     crate::settings::save(&st.settings);
                 } else {

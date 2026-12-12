@@ -387,6 +387,7 @@ fn fit_window(ui: &MainWindow) {
         GetClientRect, GetWindowRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER,
     };
 
+    let mut min_logical: Option<(f32, f32)> = None;
     ui.window().with_winit_window(|w: &winit::window::Window| unsafe {
         let Ok(handle) = w.window_handle() else { return };
         let RawWindowHandle::Win32(h) = handle.as_raw() else {
@@ -424,6 +425,7 @@ fn fit_window(ui: &MainWindow) {
         let min_w = (screen_w * 0.75 - frame_w).max(1.0);
         let min_h = (screen_h * 0.75 - frame_h).max(1.0);
         w.set_min_inner_size(Some(winit::dpi::LogicalSize::new(min_w, min_h)));
+        min_logical = Some((min_w, min_h));
 
         // 启动时外框占屏幕 75%，然后按真实外框居中。
         let want_w = (screen_w * 0.75 * scale).min(aw);
@@ -456,6 +458,12 @@ fn fit_window(ui: &MainWindow) {
             SWP_NOZORDER | SWP_NOACTIVATE,
         );
     });
+    // 同步到 Slint 的 Window.min-width/min-height：winit 的 min inner size
+    // 会在页面布局重建时被重新写入，Window 属性则一直有效。
+    if let Some((min_w, min_h)) = min_logical {
+        ui.set_window_min_w(min_w);
+        ui.set_window_min_h(min_h);
+    }
 }
 
 #[cfg(not(windows))]

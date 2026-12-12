@@ -1,0 +1,579 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme, TreeRow, RuleConditionRow } from "theme.slint";
+import { I18n } from "i18n.slint";
+import { TreeRowView } from "tree_row.slint";
+import { SingleLineEdit } from "single_line_edit.slint";
+
+component CloseButton inherits Rectangle {
+    callback clicked();
+
+    width: 24px;
+    height: 24px;
+    border-radius: 4px;
+    background: ta.has-hover ? Theme.close-hover : transparent;
+
+    Path {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 9px;
+        height: 9px;
+        viewbox-width: 10;
+        viewbox-height: 10;
+        stroke: ta.has-hover ? #ffffff : Theme.text-dim;
+        stroke-width: 1.1px;
+        stroke-line-cap: round;
+        commands: "M 1.2 1.2 L 8.8 8.8 M 8.8 1.2 L 1.2 8.8";
+    }
+
+    ta := TouchArea {
+        width: 100%;
+        height: 100%;
+        clicked => { root.clicked(); }
+    }
+}
+
+component DialogButton inherits Rectangle {
+    in property <string> text: "";
+    in property <bool> primary: false;
+    callback clicked();
+
+    width: 84px;
+    height: 34px;
+    border-radius: 6px;
+    border-width: primary ? 0px : 1px;
+    border-color: Theme.card-border;
+    background: primary
+        ? (ta.has-hover ? Theme.accent-hover : Theme.accent)
+        : (ta.has-hover ? Theme.hover-bg : transparent);
+
+    Text {
+        width: 100%;
+        height: 100%;
+        text: root.text;
+        color: primary ? Theme.accent-text : Theme.text;
+        font-size: 12.5px;
+        font-weight: primary ? 600 : 400;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    ta := TouchArea {
+        width: 100%;
+        height: 100%;
+        clicked => { root.clicked(); }
+    }
+}
+
+component KindRadio inherits Rectangle {
+    in property <int> current: 0;
+    in property <int> value: 0;
+    in property <string> text: "";
+    callback picked();
+
+    width: radio-text.preferred-width + 28px;
+    height: 26px;
+    background: transparent;
+
+    HorizontalLayout {
+        spacing: 6px;
+        cross-axis-alignment: center;
+
+        Rectangle {
+            width: 16px;
+            height: 16px;
+            border-radius: 8px;
+            border-width: 1.5px;
+            border-color: root.current == root.value ? Theme.accent : Theme.text-disabled;
+
+            if (root.current == root.value) : Rectangle {
+                width: 8px;
+                height: 8px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                border-radius: 4px;
+                background: Theme.accent;
+            }
+        }
+
+        radio-text := Text {
+            text: root.text;
+            color: Theme.text;
+            font-size: 12.5px;
+            vertical-alignment: center;
+        }
+    }
+
+    TouchArea {
+        width: 100%;
+        height: 100%;
+        clicked => { root.picked(); }
+    }
+}
+
+export component RuleDialog inherits Rectangle {
+    in property <bool> edit-mode: false;
+    in-out property <string> rule-name: "";
+    in property <[RuleConditionRow]> conditions: [];
+    in-out property <int> new-kind: 0;
+    /// 0 无 / 1 名称为空 / 2 没有条件 / 3 条件为空 / 4 重名 / 5 路径无效
+    in property <int> error-code: 0;
+    in property <int> path-open: -1;
+    in property <[TreeRow]> path-tree: [];
+    /// 每次新增条件后 +1，用于把条件列表滚到底部。
+    in property <int> scroll-token: 0;
+    private property <bool> scroll-pending: false;
+    private property <length> list-scroll-y: 0px;
+    private property <length> anchor-x: type-box.absolute-position.x - root.absolute-position.x
+        + 60px + match-path-probe.preferred-width;
+    private property <length> anchor-w: max(
+        120px,
+        type-box.width - 152px - match-path-probe.preferred-width
+    );
+    private property <length> anchor-top: type-box.absolute-position.y - root.absolute-position.y
+        + type-box.height + 12px + root.list-scroll-y + max(0, root.path-open) * 48px + 3px;
+    private property <length> anchor-bottom: self.anchor-top + 34px + 4px;
+    private property <length> dropdown-h: max(
+        46px,
+        Math.min(220px, 14px + root.path-tree.length * 33px)
+    );
+    /// 鼠标左键按下状态（由主窗口从 winit 回填），供单行输入框拖选贴边滚动。
+    in property <bool> mouse-pressed: false;
+
+    callback condition-add();
+    callback condition-remove(index: int);
+    callback kind-changed(kind: int);
+    callback name-changed(text: string);
+    callback condition-text(index: int, text: string);
+    callback path-open-requested(index: int);
+    callback path-toggle(path: string);
+    callback path-picked(path: string);
+    callback save();
+    callback cancel();
+
+    x: 0px;
+    y: 0px;
+    width: 100%;
+    height: 100%;
+    background: transparent;
+
+    changed scroll-token => { root.scroll-pending = true; }
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        background: #000000;
+        opacity: 0.45;
+
+        TouchArea {
+            width: 100%;
+            height: 100%;
+        }
+    }
+
+    card := Rectangle {
+        width: min(700px, parent.width - 32px);
+        height: card-layout.preferred-height;
+        x: (parent.width - self.width) / 2;
+        y: max(16px, (parent.height - self.height) / 2);
+        background: Theme.input-bg;
+        border-radius: 10px;
+        border-width: 1px;
+        border-color: Theme.card-border;
+
+        match-path-probe := Text {
+            visible: false;
+            text: I18n.rule_match_path;
+            font-size: 12px;
+        }
+
+        card-layout := VerticalLayout {
+            padding-left: 22px;
+            padding-right: 22px;
+            padding-top: 18px;
+            padding-bottom: 18px;
+            spacing: 12px;
+            alignment: start;
+
+            HorizontalLayout {
+                height: 32px;
+                spacing: 14px;
+                cross-axis-alignment: center;
+
+                Text {
+                    text: edit-mode ? I18n.rule_dialog_edit : I18n.rule_dialog_new;
+                    color: Theme.text;
+                    font-size: 16px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    height: 32px;
+                    border-radius: 6px;
+                    background: Theme.bg;
+                    border-width: 1px;
+                    border-color: name-input.has-focus ? Theme.accent : Theme.card-border;
+
+                    if (root.rule-name == "") : Text {
+                        x: 10px;
+                        width: parent.width - 20px;
+                        height: 100%;
+                        text: I18n.rule_name;
+                        color: Theme.text-dim;
+                        font-size: 12.5px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    name-input := SingleLineEdit {
+                        x: 10px;
+                        y: 0px;
+                        width: parent.width - 20px;
+                        height: 100%;
+                        text <=> root.rule-name;
+                        font-size: 12.5px;
+                        text-color: Theme.text;
+                        selection-background: Theme.accent;
+                        selection-foreground: Theme.accent-text;
+                        mouse-pressed: root.mouse-pressed;
+                        text-changed(text) => { root.name-changed(text); }
+                    }
+                }
+
+                CloseButton {
+                    clicked => { root.cancel(); }
+                }
+            }
+
+            type-box := Rectangle {
+                height: type-layout.preferred-height;
+                border-radius: 7px;
+                background: #1d2a36;
+                border-width: 1px;
+                border-color: #2d4356;
+
+                type-layout := VerticalLayout {
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    padding-top: 10px;
+                    padding-bottom: 10px;
+                    spacing: 5px;
+
+                    Text {
+                        text: I18n.rule_type_title;
+                        color: Theme.text;
+                        font-size: 14px;
+                        font-weight: 600;
+                    }
+
+                    type-text := Text {
+                        text: I18n.rule_type_name_line + "\n" + I18n.rule_type_path_line;
+                        color: Theme.text;
+                        font-size: 12.5px;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            if (root.conditions.length == 0) : Text {
+                height: 28px;
+                text: I18n.rule_no_conditions;
+                color: Theme.text-dim;
+                font-size: 12px;
+                vertical-alignment: center;
+            }
+
+            if (root.conditions.length > 0) : conditions-scroll := ScrollView {
+                height: Math.min(240px, root.conditions.length * 48px - 8px);
+                width: parent.width - 28px;
+                content-width: self.visible-width;
+
+                init => { root.list-scroll-y = 0px; }
+                changed content-y => { root.list-scroll-y = self.content-y; }
+
+                VerticalLayout {
+                    width: 100%;
+                    padding-right: 16px;
+                    spacing: 8px;
+
+                    for cond in root.conditions : Rectangle {
+                        height: 40px;
+
+                        HorizontalLayout {
+                            width: 100%;
+                            height: 40px;
+                            spacing: 8px;
+                            cross-axis-alignment: center;
+
+                            Rectangle {
+                                width: 44px;
+                                height: 24px;
+                                border-radius: 4px;
+                                background: cond.kind == 0 ? #273747 : #22372d;
+
+                                Text {
+                                    width: 100%;
+                                    height: 100%;
+                                    text: cond.kind == 0 ? I18n.rule_kind_name : I18n.rule_kind_path;
+                                    color: cond.kind == 0 ? #79b8e8 : #79c78d;
+                                    font-size: 12px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            Text {
+                                text: cond.kind == 0 ? I18n.rule_match_text : I18n.rule_match_path;
+                                color: Theme.text-dim;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                            }
+
+                            if (cond.kind == 0) : Rectangle {
+                                horizontal-stretch: 1;
+                                height: 34px;
+                                border-radius: 6px;
+                                background: Theme.bg;
+                                border-width: 1px;
+                                border-color: cond-input.has-focus ? Theme.accent : Theme.card-border;
+
+                                cond-input := SingleLineEdit {
+                                    x: 10px;
+                                    y: 0px;
+                                    width: parent.width - 20px;
+                                    height: 100%;
+                                    text: cond.value;
+                                    font-size: 12.5px;
+                                    text-color: Theme.text;
+                                    selection-background: Theme.accent;
+                                    selection-foreground: Theme.accent-text;
+                                    mouse-pressed: root.mouse-pressed;
+                                    text-changed(text) => { root.condition-text(cond.index, text); }
+                                }
+                            }
+
+                            if (cond.kind == 1) : Rectangle {
+                                horizontal-stretch: 1;
+                                height: 34px;
+                                border-radius: 6px;
+                                background: root.path-open == cond.index ? Theme.input-bg : Theme.bg;
+                                border-width: 1px;
+                                border-color: root.path-open == cond.index ? Theme.accent : Theme.card-border;
+
+                                Text {
+                                    x: 10px;
+                                    width: parent.width - 38px;
+                                    height: 100%;
+                                    text: cond.value == "" ? I18n.rule_pick_path : cond.value;
+                                    color: cond.value == "" ? Theme.text-dim : Theme.text;
+                                    font-size: 12.5px;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+
+                                Text {
+                                    x: parent.width - 22px;
+                                    width: 14px;
+                                    height: 100%;
+                                    text: root.path-open == cond.index ? "▼" : "▶";
+                                    color: root.path-open == cond.index ? Theme.accent : Theme.text-dim;
+                                    font-size: 9px;
+                                    font-family: Theme.symbol-font-family;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+
+                                TouchArea {
+                                    width: 100%;
+                                    height: 100%;
+                                    clicked => { root.path-open-requested(cond.index); }
+                                }
+                            }
+
+                            Rectangle {
+                                width: 84px;
+                                height: 30px;
+                                border-radius: 5px;
+                                border-width: 1px;
+                                border-color: remove-ta.has-hover ? Theme.close-hover : Theme.card-border;
+                                background: remove-ta.has-hover ? Theme.close-hover : transparent;
+
+                                Text {
+                                    width: 100%;
+                                    height: 100%;
+                                    text: I18n.rule_remove;
+                                    color: remove-ta.has-hover ? #ffffff : Theme.text;
+                                    font-size: 12px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+
+                                remove-ta := TouchArea {
+                                    width: 100%;
+                                    height: 100%;
+                                    clicked => { root.condition-remove(cond.index); }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Timer {
+                    interval: 30ms;
+                    running: root.scroll-pending;
+                    triggered => {
+                        root.scroll-pending = false;
+                        conditions-scroll.content-y =
+                            -max(0px, conditions-scroll.content-height - conditions-scroll.height);
+                        root.list-scroll-y = conditions-scroll.content-y;
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                height: 32px;
+                spacing: 10px;
+                cross-axis-alignment: center;
+
+                Rectangle {
+                    width: 116px;
+                    height: 30px;
+                    border-radius: 5px;
+                    border-width: 1px;
+                    border-color: add-ta.has-hover ? Theme.accent : Theme.card-border;
+                    background: add-ta.has-hover ? Theme.hover-bg : transparent;
+
+                    Text {
+                        width: 100%;
+                        height: 100%;
+                        text: "+  " + I18n.rule_add;
+                        color: Theme.text;
+                        font-size: 12.5px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    add-ta := TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        clicked => { root.condition-add(); }
+                    }
+                }
+
+                Text {
+                    text: I18n.rule_choose_kind;
+                    color: Theme.text-dim;
+                    font-size: 12.5px;
+                    vertical-alignment: center;
+                }
+
+                KindRadio {
+                    current: root.new-kind;
+                    value: 0;
+                    text: I18n.rule_type_name;
+                    picked => { root.kind-changed(0); }
+                }
+
+                KindRadio {
+                    current: root.new-kind;
+                    value: 1;
+                    text: I18n.rule_type_path;
+                    picked => { root.kind-changed(1); }
+                }
+            }
+
+            if (root.error-code != 0) : Text {
+                text: root.error-code == 1
+                    ? I18n.rule_err_name
+                    : (root.error-code == 2
+                        ? I18n.rule_err_empty
+                        : (root.error-code == 3
+                            ? I18n.rule_err_condition
+                            : (root.error-code == 4
+                                ? I18n.rule_err_dup
+                                : I18n.rule_err_path)));
+                color: Theme.danger;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+
+            HorizontalLayout {
+                height: 34px;
+                spacing: 12px;
+                alignment: end;
+
+                DialogButton {
+                    text: I18n.cancel;
+                    clicked => { root.cancel(); }
+                }
+
+                DialogButton {
+                    text: I18n.save;
+                    primary: true;
+                    clicked => { root.save(); }
+                }
+            }
+        }
+    }
+
+    if (root.path-open >= 0 && root.conditions.length > 0) : Rectangle {
+        width: 100%;
+        height: 100%;
+        background: transparent;
+
+        TouchArea {
+            width: 100%;
+            height: 100%;
+            clicked => { root.path-open-requested(root.path-open); }
+        }
+
+        Rectangle {
+            x: root.anchor-x;
+            y: (root.anchor-bottom + root.dropdown-h <= root.height - 16px)
+                ? root.anchor-bottom
+                : max(16px, root.anchor-top - root.dropdown-h - 4px);
+            width: root.anchor-w;
+            height: root.dropdown-h;
+            border-radius: 7px;
+            background: Theme.bg;
+            border-width: 1px;
+            border-color: Theme.accent;
+            drop-shadow-blur: 14px;
+            drop-shadow-offset-y: 4px;
+            drop-shadow-color: #00000080;
+
+            TouchArea {
+                width: 100%;
+                height: 100%;
+            }
+
+            Rectangle {
+                width: 100%;
+                height: 100%;
+                border-radius: 7px;
+                clip: true;
+
+                ScrollView {
+                    width: 100%;
+                    height: 100%;
+                    content-width: self.visible-width;
+
+                    VerticalLayout {
+                        padding: 6px;
+                        spacing: 2px;
+
+                        for row[j] in root.path-tree : TreeRowView {
+                            item: root.path-tree[j];
+                            row-index: j;
+                            show-checkbox: false;
+                            show-zero-count: false;
+                            selected => { root.path-picked(root.path-tree[j].path); }
+                            toggled => { root.path-toggle(root.path-tree[j].path); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

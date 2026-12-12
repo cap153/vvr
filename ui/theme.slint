@@ -67,10 +67,12 @@ export struct TreeRow {
     has-children: bool,
     expanded: bool,
     selected: bool,
-    /// 侧栏分区标题（库目录 / 预设），不参与目录选择和勾选。
+    /// 侧栏分区标题（库目录 / 预设 / 规则），不参与目录选择和勾选。
     header: bool,
     /// 预设分类行（皮肤/发型/…），勾选框控制该分类下全部预设。
     preset: bool,
+    /// 规则行：左键预览、右键编辑、右侧关闭按钮删除。
+    rule: bool,
     /// 是当前选中目录的上级路径：画虚线框提示层级。
     ancestor: bool,
     count: int,
@@ -78,6 +80,14 @@ export struct TreeRow {
     selected-count: int,
     /// 0 未选 / 1 全选 / 2 部分选择
     check-state: int,
+}
+
+/// 规则编辑弹窗里的一条条件。
+export struct RuleConditionRow {
+    index: int,
+    /// 0 名称 / 1 路径
+    kind: int,
+    value: string,
 }
 
 export struct LibraryRow {

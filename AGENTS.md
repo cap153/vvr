@@ -50,6 +50,18 @@ Notes for agents working in this repo.
   and Slint.
 - UI strings live in `ui/i18n.slint`; add ZH and EN together.
 
+## Single-line text inputs (hard rule)
+
+- Any single-line input you add or modify must use `SingleLineEdit`; never add a raw `TextInput` or a local reimplementation. Migrate legacy raw inputs when touching that component.
+- Always bind `mouse-pressed` to the winit-backed left-button state; dialogs must forward it.
+- Keep `preferred-width: 0px`, `min-width: 0px`, `height: 100%`, and the inner input width
+  `max(root.width + root.scroll-x + 2px, root.content-w + 2px)`.
+  Simplifying the width creates an unclickable right-side strip and breaks left drag-select.
+- Keep the focus `TouchArea` below `ContextMenuArea`/`TextInput`; do not add another one above.
+- Model-backed rows must write edits back through `text-changed` into the draft/model.
+- Verify: long-text caret follow, drag-select from the right blank area, both-edge auto-scroll,
+  neighboring controls not pushed out, vertically centered text.
+
 ## Headless UI checks
 
 Use the Slint testing backend with the software renderer; it renders the real UI

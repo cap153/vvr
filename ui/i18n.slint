@@ -83,6 +83,52 @@ export global I18n {
         ? "在设置页添加游戏路径后即可浏览预设"
         : "Add a game path in Settings to browse presets";
 
+    out property <string> preview_section_rules: zh ? "规则" : "Rules";
+    out property <string> rule_empty: zh ? "该规则没有命中的包" : "No packages match this rule";
+    out property <string> rule_empty_hint: zh
+        ? "右键规则可以修改条件"
+        : "Right-click the rule to edit its conditions";
+    out property <string> rule_dialog_new: zh ? "新建规则" : "New rule";
+    out property <string> rule_dialog_edit: zh ? "编辑规则" : "Edit rule";
+    out property <string> rule_name: zh ? "规则名称" : "Rule name";
+    out property <string> rule_type_title: zh ? "规则类型说明" : "Rule types";
+    out property <string> rule_type_name_line: zh
+        ? "名称规则：自动选择所有名称中包含 [你输入的文本] 的 .var 包"
+        : "Name rule: selects every .var whose name contains the text you enter";
+    out property <string> rule_type_path_line: zh
+        ? "路径规则：自动选择所有处于 [你选择的路径] 的 .var 包（路径需为库目录自身或子目录）"
+        : "Path rule: selects every .var under the chosen folder (a library folder or its subfolder)";
+    out property <string> rule_kind_name: zh ? "名称" : "Name";
+    out property <string> rule_kind_path: zh ? "路径" : "Path";
+    out property <string> rule_match_text: zh ? "匹配文本" : "Match text";
+    out property <string> rule_match_path: zh ? "匹配路径" : "Match path";
+    out property <string> rule_add: zh ? "添加规则" : "Add rule";
+    out property <string> rule_choose_kind: zh ? "选择规则类型" : "Rule type";
+    out property <string> rule_type_name: zh ? "名称规则" : "Name rule";
+    out property <string> rule_type_path: zh ? "路径规则" : "Path rule";
+    out property <string> rule_remove: zh ? "移除规则" : "Remove";
+    out property <string> rule_pick_path: zh ? "选择路径" : "Choose a folder";
+    out property <string> rule_no_conditions: zh
+        ? "还没有条件，点「添加规则」开始"
+        : "No conditions yet — click Add rule";
+    out property <string> rule_err_name: zh ? "请输入规则名称" : "Enter a rule name";
+    out property <string> rule_err_empty: zh
+        ? "至少添加一条规则条件"
+        : "Add at least one condition";
+    out property <string> rule_err_condition: zh
+        ? "规则条件不能为空"
+        : "A rule condition cannot be empty";
+    out property <string> rule_err_dup: zh
+        ? "规则名称不能重复"
+        : "Rule names must be unique";
+    out property <string> rule_err_path: zh
+        ? "路径规则必须选择库目录或子目录"
+        : "A path rule must use a library folder or its subfolder";
+    out property <string> delete_rule_title: zh ? "删除规则" : "Delete rule";
+    out property <string> delete_rule_note: zh
+        ? "只会删除规则本身，不会删除任何 .var 包。"
+        : "Only the rule is removed. No .var packages are deleted.";
+
     out property <string> cover_picker_hint: zh
         ? "可以从任意库挑图，点击立即设为封面"
         : "Pick an image from any library; click to set it as the cover";

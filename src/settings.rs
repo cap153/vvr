@@ -12,6 +12,27 @@ pub struct Game {
     pub path: String,
 }
 
+/// 规则里的一条条件。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RuleCondition {
+    /// 0 名称 / 1 路径
+    #[serde(default)]
+    pub kind: u8,
+    #[serde(default)]
+    pub value: String,
+}
+
+/// 用户配置的一条包规则；多条条件命中任一即可。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PackageRule {
+    #[serde(default)]
+    pub id: u64,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub conditions: Vec<RuleCondition>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Settings {
     /// "system" / "zh-CN" / "en"
@@ -56,7 +77,7 @@ pub struct Settings {
     /// 预览页上次展开的目录列表。
     #[serde(default)]
     pub expanded_dirs: Vec<String>,
-    /// 预览页侧栏分区顺序：libs / presets。
+    /// 预览页侧栏分区顺序：libs / presets / rules。
     #[serde(default = "default_preview_sections")]
     pub preview_sections: Vec<String>,
     /// 「库目录」分区是否展开。
@@ -65,6 +86,12 @@ pub struct Settings {
     /// 「预设」分区是否展开。
     #[serde(default = "default_true")]
     pub preview_presets_expanded: bool,
+    /// 「规则」分区是否展开。
+    #[serde(default = "default_true")]
+    pub preview_rules_expanded: bool,
+    /// 全局保存的包规则。
+    #[serde(default)]
+    pub rules: Vec<PackageRule>,
 }
 
 pub const PAGE_SIZES: [u32; 4] = [20, 50, 100, 200];
@@ -94,7 +121,7 @@ fn default_sidebar_width() -> f32 {
 }
 
 fn default_preview_sections() -> Vec<String> {
-    vec!["libs".into(), "presets".into()]
+    vec!["libs".into(), "presets".into(), "rules".into()]
 }
 
 fn default_true() -> bool {
@@ -121,6 +148,8 @@ impl Default for Settings {
             preview_sections: default_preview_sections(),
             preview_libs_expanded: true,
             preview_presets_expanded: true,
+            preview_rules_expanded: true,
+            rules: Vec::new(),
         }
     }
 }
@@ -266,6 +295,20 @@ mod tests {
         let cfg: Settings = serde_json::from_str("{\"language\":\"system\"}").unwrap();
         assert!(cfg.auto_dependencies);
         assert!(Settings::default().auto_dependencies);
+    }
+
+    #[test]
+    fn old_config_gets_rules_section() {
+        let mut cfg = Settings {
+            preview_sections: vec!["libs".into(), "presets".into()],
+            ..Settings::default()
+        };
+        cfg.normalize();
+        assert_eq!(
+            cfg.preview_sections,
+            vec!["libs".to_string(), "presets".to_string(), "rules".to_string()]
+        );
+        assert!(cfg.preview_rules_expanded);
     }
 
     #[test]

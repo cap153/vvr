@@ -121,7 +121,11 @@ export component SingleLineEdit inherits Rectangle {
     input := TextInput {
         x: -root.scroll-x;
         y: 0px;
-        width: max(root.width, root.content-w + 2px);
+        // 输入框按“文本宽度”撑开，绝不小于视口，否则光标定位会错位。
+        // 还要把 scroll-x 补进宽度：x 已经向左移了 scroll-x，如果宽度不补，
+        // 文本滚到最右时右侧会留下 caret-margin 宽的空白，点在那里只会命中
+        // 下面的聚焦层，无法开始拖选。
+        width: max(root.width + root.scroll-x + 2px, root.content-w + 2px);
         height: 100%;
         text <=> root.text;
         font-size: root.font-size;

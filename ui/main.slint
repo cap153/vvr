@@ -1,8 +1,9 @@
 import { ScrollView } from "std-widgets.slint";
-import { Theme, VarCard, TreeRow, LibraryRow, CoverOption, TipLine, ToolButton, TabButton } from "theme.slint";
+import { Theme, VarCard, TreeRow, LibraryRow, CoverOption, TipLine, RuleConditionRow, ToolButton, TabButton } from "theme.slint";
 import { VarCardView } from "var_card.slint";
 import { TreeRowView } from "tree_row.slint";
 import { LibDialog, DeleteDialog } from "dialog.slint";
+import { RuleDialog } from "rule_dialog.slint";
 import { SingleLineEdit } from "single_line_edit.slint";
 import { I18n } from "i18n.slint";
 export { I18n } from "i18n.slint";
@@ -565,6 +566,18 @@ export component MainWindow inherits Window {
     in property <int> cover-shown: 0;
     /// 预览页正在看人物预设（而不是库目录）。
     in property <bool> preset-mode: false;
+    /// 预览页正在看规则命中的包。
+    in property <bool> rule-mode: false;
+    /// 规则编辑弹窗。
+    in-out property <bool> rule-open: false;
+    in property <bool> rule-edit-mode: false;
+    in-out property <string> rule-name: "";
+    in property <[RuleConditionRow]> rule-conditions: [];
+    in-out property <int> rule-new-kind: 0;
+    in property <int> rule-error: 0;
+    in property <int> rule-path-open: -1;
+    in property <[TreeRow]> rule-path-tree: [];
+    in property <int> rule-scroll-token: 0;
     /// 预览页名称搜索：输入内容和是否有有效结果条件。
     in-out property <string> search-text: "";
     in property <bool> search-active: false;
@@ -676,6 +689,9 @@ export component MainWindow inherits Window {
     callback tree-toggle-all(path: string);
     callback tree-header-toggle(index: int);
     callback tree-header-context(index: int);
+    callback tree-header-add(index: int);
+    callback tree-rule-context(index: int);
+    callback tree-rule-delete(index: int);
     callback tree-row-pointer(index: int, phase: int, y: length);
 
     in property <int> tree-drag-row: -1;
@@ -687,6 +703,17 @@ export component MainWindow inherits Window {
     callback card-toggle(index: int);
     callback clear-selection();
     callback search-edited(text: string);
+
+    callback rule-add-condition();
+    callback rule-remove-condition(index: int);
+    callback rule-kind-changed(kind: int);
+    callback rule-name-changed(text: string);
+    callback rule-condition-text(index: int, text: string);
+    callback rule-path-request(index: int);
+    callback rule-path-toggle(path: string);
+    callback rule-path-picked(path: string);
+    callback rule-save();
+    callback rule-cancel();
 
     /// 卡片模型要重建时由 Rust 调用，避免悬停浮层停在旧内容上。
     public function clear-name-tip() {
@@ -1083,6 +1110,9 @@ export component MainWindow inherits Window {
                                     toggled_all => { root.tree-toggle-all(root.tree[i].path); }
                                     header-toggle(index) => { root.tree-header-toggle(index); }
                                     header-context(index) => { root.tree-header-context(index); }
+                                    header-add(index) => { root.tree-header-add(index); }
+                                    rule-context(index) => { root.tree-rule-context(index); }
+                                    rule-close(index) => { root.tree-rule-delete(index); }
                                     row-pointer(index, phase, y) => { root.tree-row-pointer(index, phase, y); }
                                 }
                             }
@@ -1108,13 +1138,15 @@ export component MainWindow inherits Window {
                             Text {
                                 text: root.search-active
                                     ? I18n.search_empty
+                                    : (root.rule-mode
+                                        ? I18n.rule_empty
                                     : (root.preset-mode
                                         ? (root.has-games ? I18n.preset_empty : I18n.game_none)
                                         : (root.libraries.length == 0
                                             ? I18n.no_libraries
                                             : (root.status-code == 1 ? I18n.scanning
                                             : (root.status-code == 2 ? I18n.folder_missing
-                                            : I18n.pick_library))));
+                                            : I18n.pick_library)))));
                                 color: Theme.text-dim;
                                 font-size: 14px;
                                 horizontal-alignment: center;
@@ -1123,11 +1155,13 @@ export component MainWindow inherits Window {
                             Text {
                                 text: root.search-active
                                     ? I18n.search_empty_hint
+                                    : (root.rule-mode
+                                        ? I18n.rule_empty_hint
                                     : (root.preset-mode
                                         ? (root.has-games ? I18n.preset_hint : I18n.preset_no_game_hint)
                                         : (root.libraries.length == 0
                                             ? I18n.to_library_hint
-                                            : I18n.pick_root_hint));
+                                            : I18n.pick_root_hint)));
                                 color: Theme.text-disabled;
                                 font-size: 12px;
                                 horizontal-alignment: center;
@@ -1390,6 +1424,28 @@ export component MainWindow inherits Window {
         confirm => { root.confirm-dialog(); }
         cancel => { root.cancel-dialog(); }
         browse => { root.browse-path(); }
+    }
+
+    if (root.rule-open) : RuleDialog {
+        edit-mode: root.rule-edit-mode;
+        rule-name <=> root.rule-name;
+        conditions: root.rule-conditions;
+        new-kind <=> root.rule-new-kind;
+        error-code: root.rule-error;
+        path-open: root.rule-path-open;
+        path-tree: root.rule-path-tree;
+        scroll-token: root.rule-scroll-token;
+        mouse-pressed: root.mouse-left-pressed;
+        condition-add => { root.rule-add-condition(); }
+        condition-remove(index) => { root.rule-remove-condition(index); }
+        kind-changed(kind) => { root.rule-kind-changed(kind); }
+        name-changed(text) => { root.rule-name-changed(text); }
+        condition-text(index, text) => { root.rule-condition-text(index, text); }
+        path-open-requested(index) => { root.rule-path-request(index); }
+        path-toggle(path) => { root.rule-path-toggle(path); }
+        path-picked(path) => { root.rule-path-picked(path); }
+        save => { root.rule-save(); }
+        cancel => { root.rule-cancel(); }
     }
 
     if (root.delete-open) : DeleteDialog {

@@ -35,6 +35,7 @@ enum DialogKind {
     AddGame,
     EditGame(usize),
     DeleteGame(usize),
+    DeleteRule(u64),
 }
 
 /// 一次增量刷新的结果：只包含变动过的包，不为一个文件重扫整个库。
@@ -54,6 +55,17 @@ enum DeltaResult {
 struct ScanOutput {
     parts: Vec<(usize, Vec<VarPackage>)>,
     usn: Option<HashMap<String, UsnCheckpoint>>,
+}
+
+/// 规则编辑弹窗的草稿；关闭弹窗后丢弃。
+#[derive(Clone)]
+struct RuleDraft {
+    id: Option<u64>,
+    name: String,
+    conditions: Vec<settings::RuleCondition>,
+    new_kind: u8,
+    path_open: Option<usize>,
+    path_expanded: HashSet<PathBuf>,
 }
 
 struct State {
@@ -115,6 +127,10 @@ struct State {
     dialog: DialogKind,
     /// 预览页当前选中的预设分类（None = 正在看库目录）。
     preset_cat: Option<String>,
+    /// 预览页当前选中的规则 id。
+    active_rule: Option<u64>,
+    /// 正在编辑的规则草稿。
+    rule_draft: Option<RuleDraft>,
     /// 已扫到的预设（按分类 key）；换游戏后整份作废。
     presets: HashMap<String, Vec<PresetItem>>,
     /// 已勾选的预设 `.vap` 路径。
@@ -238,9 +254,11 @@ pub fn run() {
         let ui_weak = ui.as_weak();
         ui.window().on_winit_window_event(move |_, event| {
             match event {
-                WindowEvent::MouseInput { state, button, .. }
-                    if *button == MouseButton::Left =>
-                {
+                WindowEvent::MouseInput {
+                    state,
+                    button,
+                    ..
+                } if *button == MouseButton::Left => {
                     if let Some(ui) = ui_weak.upgrade() {
                         ui.set_mouse_left_pressed(matches!(state, ElementState::Pressed));
                     }
@@ -311,6 +329,8 @@ pub fn run() {
             sync_rx: None,
             dialog: DialogKind::None,
             preset_cat: None,
+            active_rule: None,
+            rule_draft: None,
             presets: HashMap::new(),
             preset_selection: initial_preset_selection,
             preset_rx: HashMap::new(),
@@ -515,6 +535,44 @@ impl App {
         self.ui.on_cancel_dialog(move || a.cancel_dialog());
 
         let a = self.clone();
+        self.ui.on_rule_add_condition(move || a.add_rule_condition());
+
+        let a = self.clone();
+        self.ui
+            .on_rule_remove_condition(move |index| a.remove_rule_condition(index as usize));
+
+        let a = self.clone();
+        self.ui
+            .on_rule_kind_changed(move |kind| a.set_rule_new_kind(kind));
+
+        let a = self.clone();
+        self.ui
+            .on_rule_name_changed(move |text| a.set_rule_name(text.to_string()));
+
+        let a = self.clone();
+        self.ui.on_rule_condition_text(move |index, text| {
+            a.set_rule_condition_text(index as usize, text.to_string())
+        });
+
+        let a = self.clone();
+        self.ui
+            .on_rule_path_request(move |index| a.toggle_rule_path_tree(index as usize));
+
+        let a = self.clone();
+        self.ui
+            .on_rule_path_toggle(move |path| a.toggle_rule_path_node(path.to_string()));
+
+        let a = self.clone();
+        self.ui
+            .on_rule_path_picked(move |path| a.pick_rule_path(path.to_string()));
+
+        let a = self.clone();
+        self.ui.on_rule_save(move || a.save_rule());
+
+        let a = self.clone();
+        self.ui.on_rule_cancel(move || a.cancel_rule());
+
+        let a = self.clone();
         self.ui.on_browse_path(move || a.browse_path());
 
         let a = self.clone();
@@ -545,6 +603,18 @@ impl App {
         let a = self.clone();
         self.ui
             .on_tree_header_context(move |index| a.toggle_tree_section(index as usize));
+
+        let a = self.clone();
+        self.ui
+            .on_tree_header_add(move |index| a.add_rule_from_header(index as usize));
+
+        let a = self.clone();
+        self.ui
+            .on_tree_rule_context(move |index| a.edit_rule_at(index as usize));
+
+        let a = self.clone();
+        self.ui
+            .on_tree_rule_delete(move |index| a.delete_rule_at(index as usize));
 
         let a = self.clone();
         self.ui.on_tree_row_pointer(move |index, phase, y| {
@@ -949,6 +1019,7 @@ impl App {
                 selected: i == source,
                 header: false,
                 preset: false,
+                rule: false,
                 ancestor: false,
                 count: st
                     .all
@@ -1756,15 +1827,16 @@ impl App {
         let i18n = self.ui.global::<I18n>();
         let libs_label = i18n.get_library_folders().to_string();
         let presets_label = i18n.get_preview_section_presets().to_string();
+        let rules_label = i18n.get_preview_section_rules().to_string();
         let preset_labels = [
             ("skin", i18n.get_preset_skin().to_string()),
             ("hair", i18n.get_preset_hair().to_string()),
             ("clothing", i18n.get_preset_clothing().to_string()),
             ("appearance", i18n.get_preset_appearance().to_string()),
         ];
-        // 看预设时不要同时高亮库目录里上次选中的目录。
+        // 看预设/规则时不要同时高亮库目录里上次选中的目录。
         let empty = PathBuf::new();
-        let selected = if st.preset_cat.is_some() {
+        let selected = if st.preset_cat.is_some() || st.active_rule.is_some() {
             &empty
         } else {
             &st.selected_dir
@@ -1778,7 +1850,8 @@ impl App {
         for key in &st.settings.preview_sections {
             let (label, expanded) = match key.as_str() {
                 "libs" => (&libs_label, st.settings.preview_libs_expanded),
-                _ => (&presets_label, st.settings.preview_presets_expanded),
+                "presets" => (&presets_label, st.settings.preview_presets_expanded),
+                _ => (&rules_label, st.settings.preview_rules_expanded),
             };
             rows.push(TreeRow {
                 label: label.clone().into(),
@@ -1789,6 +1862,7 @@ impl App {
                 selected: false,
                 header: true,
                 preset: false,
+                rule: false,
                 ancestor: false,
                 count: 0,
                 selected_count: 0,
@@ -1804,7 +1878,7 @@ impl App {
                     }
                     flatten_tree(&lib.path, 0, &lib.name, &ctx, &mut rows);
                 }
-            } else {
+            } else if key == "presets" {
                 for (cat_key, cat_label) in &preset_labels {
                     let items = st.presets.get(*cat_key).cloned().unwrap_or_default();
                     let count = items.len() as i32;
@@ -1825,9 +1899,42 @@ impl App {
                         depth: 1,
                         has_children: false,
                         expanded: false,
-                        selected: st.preset_cat.as_deref() == Some(*cat_key),
+                        selected: st.active_rule.is_none()
+                            && st.preset_cat.as_deref() == Some(*cat_key),
                         header: false,
                         preset: true,
+                        rule: false,
+                        ancestor: false,
+                        count,
+                        selected_count,
+                        check_state,
+                    });
+                }
+            } else {
+                for rule in &st.settings.rules {
+                    let matched = rule_paths(&st, rule);
+                    let count = matched.len() as i32;
+                    let selected_count = matched
+                        .iter()
+                        .filter(|p| st.selection.contains(*p))
+                        .count() as i32;
+                    let check_state = if selected_count == 0 {
+                        0
+                    } else if selected_count >= count {
+                        1
+                    } else {
+                        2
+                    };
+                    rows.push(TreeRow {
+                        label: rule.name.clone().into(),
+                        path: format!("rule:{}", rule.id).into(),
+                        depth: 1,
+                        has_children: false,
+                        expanded: false,
+                        selected: st.active_rule == Some(rule.id),
+                        header: false,
+                        preset: false,
+                        rule: true,
                         ancestor: false,
                         count,
                         selected_count,
@@ -1841,24 +1948,47 @@ impl App {
 
     fn rebuild_cards(self: &Rc<Self>) {
         self.ui.invoke_clear_name_tip();
-        if self.st.borrow().search_active {
+        let search_active = self.st.borrow().search_active;
+        if search_active {
             self.rebuild_search_cards();
             return;
         }
-        if self.st.borrow().preset_cat.is_some() {
+        let active_rule = self.st.borrow().active_rule;
+        if let Some(id) = active_rule {
+            if self.rebuild_rule_cards(id) {
+                return;
+            }
+            self.st.borrow_mut().active_rule = None;
+        }
+        let preset_mode = self.st.borrow().preset_cat.is_some();
+        if preset_mode {
             self.rebuild_preset_cards();
             return;
         }
+        let dir = self.st.borrow().selected_dir.clone();
+        self.rebuild_package_cards(|p| under(&p.path, &dir));
+    }
+
+    /// 规则卡片：命中的库包按和库目录一样的顺序、卡片和勾选逻辑展示。
+    fn rebuild_rule_cards(self: &Rc<Self>, id: u64) -> bool {
+        let rule = {
+            let st = self.st.borrow();
+            let Some(rule) = st.settings.rules.iter().find(|r| r.id == id) else {
+                return false;
+            };
+            rule.clone()
+        };
+        self.rebuild_package_cards(move |p| rule_matches(&rule, p));
+        self.ui.set_rule_mode(true);
+        true
+    }
+
+    fn rebuild_package_cards(self: &Rc<Self>, filter: impl Fn(&VarPackage) -> bool) {
         let mut st = self.st.borrow_mut();
         st.key_index.clear();
 
-        let dir = st.selected_dir.clone();
         let all = std::mem::take(&mut st.all);
-        let mut list: Vec<&VarPackage> = if dir.as_os_str().is_empty() {
-            Vec::new()
-        } else {
-            all.iter().filter(|p| under(&p.path, &dir)).collect()
-        };
+        let mut list: Vec<&VarPackage> = all.iter().filter(|p| filter(p)).collect();
         list.sort_by(|a, b| card_order(a, b));
 
         st.visible = list.iter().map(|p| p.path.clone()).collect();
@@ -1912,7 +2042,7 @@ impl App {
                 }
         }
 
-        let total = count_in(&all, &dir);
+        let total = list.len();
         st.cards.set_vec(cards);
         st.all = all;
         let shown = end.saturating_sub(start);
@@ -1935,6 +2065,7 @@ impl App {
             page_count,
         )))));
         self.ui.set_preset_mode(false);
+        self.ui.set_rule_mode(false);
     }
 
     /// 预设卡片：复用库卡片的尺寸与排版，只显示名字和依赖数。
@@ -2022,6 +2153,30 @@ impl App {
             page_count,
         )))));
         self.ui.set_preset_mode(true);
+        self.ui.set_rule_mode(false);
+    }
+
+    /// 进入库目录/预设/规则时统一清空搜索框，避免旧搜索覆盖新视图。
+    fn clear_search(self: &Rc<Self>, st: &mut State) {
+        let had_search =
+            !st.search_text.is_empty() || st.search_active || !st.search_hits.is_empty();
+        st.search_return_page = None;
+        if !had_search {
+            return;
+        }
+        st.search_text.clear();
+        st.search_active = false;
+        st.search_hits.clear();
+    }
+
+    /// 搜索状态改完后同步到输入框；必须在释放 `st` 借用之后再调用。
+    fn sync_search_box(&self) {
+        let (text, active) = {
+            let st = self.st.borrow();
+            (st.search_text.clone(), st.search_active)
+        };
+        self.ui.set_search_text(text.into());
+        self.ui.set_search_active(active);
     }
 
     fn search_edited(self: &Rc<Self>, text: String) {
@@ -2288,6 +2443,7 @@ impl App {
             page_count,
         )))));
         self.ui.set_preset_mode(preset_mode);
+        self.ui.set_rule_mode(false);
     }
 
     fn go_page(self: &Rc<Self>, page: i32) {
@@ -2355,25 +2511,37 @@ impl App {
                 return;
             }
         }
+        if let Some(id) = dir
+            .to_str()
+            .and_then(|s| s.strip_prefix("rule:"))
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            self.select_rule(id);
+            return;
+        }
         if let Some(key) = dir.to_str().and_then(|s| s.strip_prefix("preset:")) {
             self.select_preset_category(key.to_string());
             return;
         }
         {
             let mut st = self.st.borrow_mut();
-            if st.selected_dir == dir && st.preset_cat.is_none() {
+            if st.selected_dir == dir
+                && st.preset_cat.is_none()
+                && st.active_rule.is_none()
+                && !st.search_active
+            {
                 return;
             }
             save_cards_scroll(&self.ui, &mut st);
+            self.clear_search(&mut st);
             st.selected_dir = dir;
             st.preset_cat = None;
-            if st.search_active {
-                st.search_return_page = None;
-            }
+            st.active_rule = None;
             st.card_page = 0;
             self.refresh_search(&mut st);
             remember_nav(&mut st);
         }
+        self.sync_search_box();
         self.rebuild_tree();
         self.rebuild_cards();
         let key = {
@@ -2391,28 +2559,58 @@ impl App {
         let rescan;
         {
             let mut st = self.st.borrow_mut();
-            rescan = st.preset_cat.as_deref() == Some(key.as_str());
+            rescan = st.preset_cat.as_deref() == Some(key.as_str())
+                && !st.search_active
+                && st.active_rule.is_none();
             // 切换或重扫都可能让 ScrollView 跳顶，先记下当前位置。
             save_cards_scroll(&self.ui, &mut st);
+            self.clear_search(&mut st);
+            st.active_rule = None;
             if rescan {
                 if st.page == 1 {
                     restore = cards_view_key(&st).map(|k| (k, st.card_page));
                 }
             } else {
                 st.preset_cat = Some(key.clone());
-                if st.search_active {
-                    st.search_return_page = None;
-                }
                 st.card_page = 0;
                 self.refresh_search(&mut st);
                 restore = cards_view_key(&st).map(|k| (k, st.card_page));
             }
         }
+        self.sync_search_box();
         self.ensure_presets(&key, rescan);
         self.rebuild_tree();
         self.rebuild_cards();
         if let Some((key, page)) = restore {
             self.schedule_cards_scroll(key, page);
+        }
+    }
+
+    /// 选中一条规则：清空搜索，按规则条件预览命中的库包。
+    fn select_rule(self: &Rc<Self>, id: u64) {
+        {
+            let mut st = self.st.borrow_mut();
+            if !st.settings.rules.iter().any(|r| r.id == id) {
+                return;
+            }
+            if st.active_rule == Some(id) && st.preset_cat.is_none() && !st.search_active {
+                return;
+            }
+            save_cards_scroll(&self.ui, &mut st);
+            self.clear_search(&mut st);
+            st.active_rule = Some(id);
+            st.preset_cat = None;
+            st.card_page = 0;
+        }
+        self.sync_search_box();
+        self.rebuild_tree();
+        self.rebuild_cards();
+        let key = {
+            let st = self.st.borrow();
+            cards_view_key(&st)
+        };
+        if let Some(key) = key {
+            self.schedule_cards_scroll(key, 0);
         }
     }
 
@@ -2531,6 +2729,33 @@ impl App {
     }
 
     fn toggle_path(self: &Rc<Self>, dir: PathBuf) {
+        if let Some(id) = dir
+            .to_str()
+            .and_then(|s| s.strip_prefix("rule:"))
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            let paths = {
+                let st = self.st.borrow();
+                let Some(rule) = st.settings.rules.iter().find(|r| r.id == id) else {
+                    return;
+                };
+                rule_paths(&st, rule)
+            };
+            if paths.is_empty() {
+                return;
+            }
+            let count = {
+                let mut st = self.st.borrow_mut();
+                toggle_all_paths(&mut st.selection, &paths);
+                self.selection_changed(&mut st);
+                forget_dep_paths(&mut st);
+                remember_selection(&mut st);
+                refresh_selected_cards(&mut st);
+                st.selection.len() + st.preset_selection.len()
+            };
+            self.ui.set_selected_count(count as i32);
+            return;
+        }
         if let Some(key) = dir.to_str().and_then(|s| s.strip_prefix("preset:")) {
             let count = {
                 let mut st = self.st.borrow_mut();
@@ -2605,6 +2830,9 @@ impl App {
                 "header:presets" => {
                     st.settings.preview_presets_expanded = !st.settings.preview_presets_expanded;
                 }
+                "header:rules" => {
+                    st.settings.preview_rules_expanded = !st.settings.preview_rules_expanded;
+                }
                 _ => return,
             }
             settings::save(&st.settings);
@@ -2612,10 +2840,347 @@ impl App {
         self.rebuild_tree();
     }
 
-    /// 分区标题右键：库目录 = 所有库的包，预设 = 所有分类的预设。
-    /// 已全选则取消，否则全选；不弹菜单。
+    /// 规则分区标题右侧的加号：新建规则。
+    fn add_rule_from_header(self: &Rc<Self>, index: usize) {
+        let ok = self
+            .st
+            .borrow()
+            .tree
+            .row_data(index)
+            .is_some_and(|row| row.header && row.path == "header:rules");
+        if ok {
+            self.open_rule_dialog(None);
+        }
+    }
+
+    /// 规则行右键：打开编辑弹窗。
+    fn edit_rule_at(self: &Rc<Self>, index: usize) {
+        let id = {
+            let st = self.st.borrow();
+            let Some(row) = st.tree.row_data(index) else {
+                return;
+            };
+            if !row.rule {
+                return;
+            }
+            row.path
+                .strip_prefix("rule:")
+                .and_then(|s| s.parse::<u64>().ok())
+        };
+        if let Some(id) = id {
+            self.open_rule_dialog(Some(id));
+        }
+    }
+
+    /// 规则行关闭按钮：弹出确认框。
+    fn delete_rule_at(self: &Rc<Self>, index: usize) {
+        let target = {
+            let st = self.st.borrow();
+            let Some(row) = st.tree.row_data(index) else {
+                return;
+            };
+            if !row.rule {
+                return;
+            }
+            let Some(id) = row.path.strip_prefix("rule:").and_then(|s| s.parse::<u64>().ok())
+            else {
+                return;
+            };
+            let Some(rule) = st.settings.rules.iter().find(|r| r.id == id) else {
+                return;
+            };
+            (id, rule.name.clone())
+        };
+        self.st.borrow_mut().dialog = DialogKind::DeleteRule(target.0);
+        self.ui.set_delete_kind(2);
+        self.ui.set_delete_target(target.1.into());
+        self.ui.set_delete_open(true);
+    }
+
+    fn open_rule_dialog(self: &Rc<Self>, id: Option<u64>) {
+        let draft = {
+            let st = self.st.borrow();
+            match id {
+                Some(id) => {
+                    let Some(rule) = st.settings.rules.iter().find(|r| r.id == id) else {
+                        return;
+                    };
+                    RuleDraft {
+                        id: Some(id),
+                        name: rule.name.clone(),
+                        conditions: rule.conditions.clone(),
+                        new_kind: 0,
+                        path_open: None,
+                        path_expanded: HashSet::new(),
+                    }
+                }
+                None => RuleDraft {
+                    id: None,
+                    name: String::new(),
+                    conditions: Vec::new(),
+                    new_kind: 0,
+                    path_open: None,
+                    path_expanded: HashSet::new(),
+                },
+            }
+        };
+        let editing = id.is_some();
+        self.st.borrow_mut().rule_draft = Some(draft);
+        self.ui.set_rule_edit_mode(editing);
+        self.ui.set_rule_error(0);
+        self.ui.set_rule_open(true);
+        self.sync_rule_dialog();
+    }
+
+    fn sync_rule_dialog(self: &Rc<Self>) {
+        let data = {
+            let st = self.st.borrow();
+            st.rule_draft.as_ref().map(|draft| {
+                let conditions: Vec<RuleConditionRow> = draft
+                    .conditions
+                    .iter()
+                    .enumerate()
+                    .map(|(i, cond)| RuleConditionRow {
+                        index: i as i32,
+                        kind: cond.kind as i32,
+                        value: cond.value.clone().into(),
+                    })
+                    .collect();
+                (
+                    draft.name.clone(),
+                    draft.new_kind,
+                    conditions,
+                    draft.path_open,
+                    rule_path_rows(&st, draft),
+                )
+            })
+        };
+        let Some((name, new_kind, conditions, path_open, path_tree)) = data else {
+            self.ui.set_rule_open(false);
+            return;
+        };
+        self.ui.set_rule_name(name.into());
+        self.ui.set_rule_new_kind(new_kind as i32);
+        self.ui
+            .set_rule_conditions(ModelRc::from(Rc::new(VecModel::from(conditions))));
+        self.ui
+            .set_rule_path_open(path_open.map_or(-1, |i| i as i32));
+        self.ui
+            .set_rule_path_tree(ModelRc::from(Rc::new(VecModel::from(path_tree))));
+    }
+
+    fn add_rule_condition(self: &Rc<Self>) {
+        let mut st = self.st.borrow_mut();
+        let Some(draft) = st.rule_draft.as_mut() else {
+            return;
+        };
+        let kind = draft.new_kind.min(1);
+        draft.conditions.push(settings::RuleCondition {
+            kind,
+            value: String::new(),
+        });
+        if kind == 1 {
+            draft.path_open = Some(draft.conditions.len() - 1);
+        }
+        drop(st);
+        self.ui.set_rule_error(0);
+        self.sync_rule_dialog();
+        let token = self.ui.get_rule_scroll_token() + 1;
+        self.ui.set_rule_scroll_token(token);
+    }
+
+    fn remove_rule_condition(self: &Rc<Self>, index: usize) {
+        let mut st = self.st.borrow_mut();
+        let Some(draft) = st.rule_draft.as_mut() else {
+            return;
+        };
+        if index >= draft.conditions.len() {
+            return;
+        }
+        draft.conditions.remove(index);
+        draft.path_open = match draft.path_open {
+            Some(open) if open == index => None,
+            Some(open) if open > index => Some(open - 1),
+            other => other,
+        };
+        drop(st);
+        self.ui.set_rule_error(0);
+        self.sync_rule_dialog();
+    }
+
+    fn set_rule_new_kind(self: &Rc<Self>, kind: i32) {
+        let mut st = self.st.borrow_mut();
+        let Some(draft) = st.rule_draft.as_mut() else {
+            return;
+        };
+        draft.new_kind = kind.clamp(0, 1) as u8;
+        self.ui.set_rule_new_kind(draft.new_kind as i32);
+    }
+
+    fn set_rule_name(self: &Rc<Self>, text: String) {
+        let mut st = self.st.borrow_mut();
+        let Some(draft) = st.rule_draft.as_mut() else {
+            return;
+        };
+        draft.name = text;
+        self.ui.set_rule_error(0);
+    }
+
+    fn set_rule_condition_text(self: &Rc<Self>, index: usize, text: String) {
+        let mut st = self.st.borrow_mut();
+        let Some(draft) = st.rule_draft.as_mut() else {
+            return;
+        };
+        let Some(cond) = draft.conditions.get_mut(index) else {
+            return;
+        };
+        cond.value = text;
+        self.ui.set_rule_error(0);
+    }
+
+    fn toggle_rule_path_tree(self: &Rc<Self>, index: usize) {
+        let mut st = self.st.borrow_mut();
+        let Some(draft) = st.rule_draft.as_mut() else {
+            return;
+        };
+        if index >= draft.conditions.len() || draft.conditions[index].kind != 1 {
+            return;
+        }
+        draft.path_open = if draft.path_open == Some(index) {
+            None
+        } else {
+            Some(index)
+        };
+        drop(st);
+        self.sync_rule_dialog();
+    }
+
+    fn toggle_rule_path_node(self: &Rc<Self>, path: String) {
+        let mut st = self.st.borrow_mut();
+        let Some(draft) = st.rule_draft.as_mut() else {
+            return;
+        };
+        let path = PathBuf::from(path);
+        if !draft.path_expanded.remove(&path) {
+            draft.path_expanded.insert(path);
+        }
+        drop(st);
+        self.sync_rule_dialog();
+    }
+
+    fn pick_rule_path(self: &Rc<Self>, path: String) {
+        let mut st = self.st.borrow_mut();
+        let Some(draft) = st.rule_draft.as_mut() else {
+            return;
+        };
+        let Some(index) = draft.path_open else {
+            return;
+        };
+        let Some(cond) = draft.conditions.get_mut(index) else {
+            return;
+        };
+        if cond.kind != 1 {
+            return;
+        }
+        cond.value = path;
+        draft.path_open = None;
+        drop(st);
+        self.ui.set_rule_error(0);
+        self.sync_rule_dialog();
+    }
+
+    fn save_rule(self: &Rc<Self>) {
+        let mut st = self.st.borrow_mut();
+        let Some(draft) = st.rule_draft.clone() else {
+            return;
+        };
+        let name = draft.name.trim().to_string();
+        if name.is_empty() {
+            self.ui.set_rule_error(1);
+            return;
+        }
+        if draft.conditions.is_empty() {
+            self.ui.set_rule_error(2);
+            return;
+        }
+        if draft
+            .conditions
+            .iter()
+            .any(|cond| cond.value.trim().is_empty())
+        {
+            self.ui.set_rule_error(3);
+            return;
+        }
+        let lower = name.to_lowercase();
+        if st.settings.rules.iter().any(|r| {
+            Some(r.id) != draft.id && r.name.trim().to_lowercase() == lower
+        }) {
+            self.ui.set_rule_error(4);
+            return;
+        }
+        let mut conditions = draft.conditions.clone();
+        for cond in &mut conditions {
+            cond.value = cond.value.trim().to_string();
+        }
+        if conditions.iter().any(|cond| {
+            cond.kind == 1
+                && (!Path::new(&cond.value).is_dir()
+                    || !st.libs.iter().any(|lib| under(Path::new(&cond.value), &lib.path)))
+        }) {
+            self.ui.set_rule_error(5);
+            return;
+        }
+        match draft.id {
+            Some(id) => {
+                if let Some(rule) = st.settings.rules.iter_mut().find(|r| r.id == id) {
+                    rule.name = name;
+                    rule.conditions = conditions;
+                }
+            }
+            None => {
+                let id = st.settings.rules.iter().map(|r| r.id).max().unwrap_or(0) + 1;
+                st.settings.rules.push(settings::PackageRule {
+                    id,
+                    name,
+                    conditions,
+                });
+                st.settings.preview_rules_expanded = true;
+            }
+        }
+        settings::save(&st.settings);
+        st.rule_draft = None;
+        let refresh_rule = st.active_rule == draft.id && draft.id.is_some();
+        if refresh_rule {
+            st.card_page = 0;
+        }
+        drop(st);
+        self.ui.set_rule_open(false);
+        self.ui.set_rule_path_open(-1);
+        self.ui.set_rule_error(0);
+        self.rebuild_tree();
+        if refresh_rule && self.st.borrow().page == 1 {
+            self.rebuild_cards();
+        }
+    }
+
+    fn cancel_rule(self: &Rc<Self>) {
+        self.st.borrow_mut().rule_draft = None;
+        self.ui.set_rule_open(false);
+        self.ui.set_rule_path_open(-1);
+        self.ui.set_rule_error(0);
+    }
+
+    /// 分区标题右键：库目录 = 所有库的包，预设 = 所有分类的预设，
+    /// 规则 = 所有规则命中包的并集。已全选则取消，否则全选；不弹菜单。
     fn toggle_tree_section(self: &Rc<Self>, index: usize) {
-        let libs = {
+        #[derive(Clone, Copy)]
+        enum Section {
+            Libs,
+            Presets,
+            Rules,
+        }
+
+        let section = {
             let st = self.st.borrow();
             let Some(row) = st.tree.row_data(index) else {
                 return;
@@ -2624,36 +3189,50 @@ impl App {
                 return;
             }
             match row.path.as_str() {
-                "header:libs" => true,
-                "header:presets" => false,
+                "header:libs" => Section::Libs,
+                "header:presets" => Section::Presets,
+                "header:rules" => Section::Rules,
                 _ => return,
             }
         };
         let count = {
             let mut st = self.st.borrow_mut();
-            if libs {
-                let paths: Vec<PathBuf> =
-                    st.all.iter().map(|p| p.path.clone()).collect();
-                if paths.is_empty() {
-                    return;
+            match section {
+                Section::Libs => {
+                    let paths: Vec<PathBuf> =
+                        st.all.iter().map(|p| p.path.clone()).collect();
+                    if paths.is_empty() {
+                        return;
+                    }
+                    toggle_all_paths(&mut st.selection, &paths);
+                    self.selection_changed(&mut st);
+                    forget_dep_paths(&mut st);
+                    remember_selection(&mut st);
                 }
-                toggle_all_paths(&mut st.selection, &paths);
-                self.selection_changed(&mut st);
-                forget_dep_paths(&mut st);
-                remember_selection(&mut st);
-            } else {
-                let paths: Vec<PathBuf> = st
-                    .presets
-                    .values()
-                    .flat_map(|items| items.iter().map(|p| p.vap.clone()))
-                    .collect();
-                if paths.is_empty() {
-                    return;
+                Section::Presets => {
+                    let paths: Vec<PathBuf> = st
+                        .presets
+                        .values()
+                        .flat_map(|items| items.iter().map(|p| p.vap.clone()))
+                        .collect();
+                    if paths.is_empty() {
+                        return;
+                    }
+                    toggle_all_paths(&mut st.preset_selection, &paths);
+                    self.selection_changed(&mut st);
+                    forget_dep_paths(&mut st);
+                    remember_preset_selection(&mut st);
                 }
-                toggle_all_paths(&mut st.preset_selection, &paths);
-                self.selection_changed(&mut st);
-                forget_dep_paths(&mut st);
-                remember_preset_selection(&mut st);
+                Section::Rules => {
+                    let paths = rules_union_paths(&st);
+                    if paths.is_empty() {
+                        return;
+                    }
+                    toggle_all_paths(&mut st.selection, &paths);
+                    self.selection_changed(&mut st);
+                    forget_dep_paths(&mut st);
+                    remember_selection(&mut st);
+                }
             }
             refresh_selected_cards(&mut st);
             st.selection.len() + st.preset_selection.len()
@@ -3180,6 +3759,30 @@ impl App {
 
     fn confirm_delete(self: &Rc<Self>) {
         let kind = self.st.borrow().dialog;
+
+        if let DialogKind::DeleteRule(id) = kind {
+            let refresh;
+            {
+                let mut st = self.st.borrow_mut();
+                st.settings.rules.retain(|r| r.id != id);
+                settings::save(&st.settings);
+                if st.active_rule == Some(id) {
+                    st.active_rule = None;
+                    st.card_page = 0;
+                    st.search_return_page = None;
+                    refresh = true;
+                } else {
+                    refresh = false;
+                }
+                st.dialog = DialogKind::None;
+            }
+            self.ui.set_delete_open(false);
+            self.rebuild_tree();
+            if refresh && self.st.borrow().page == 1 {
+                self.rebuild_cards();
+            }
+            return;
+        }
 
         if let DialogKind::DeleteGame(i) = kind {
             let count;
@@ -3841,6 +4444,41 @@ fn mark_dot_hits(parts: &[(String, bool)], query: &str) -> Vec<(String, bool)> {
     out
 }
 
+/// 规则命中：多条条件取并集；名称条件复用搜索框的匹配（作者 + 包名，忽略大小写）。
+fn rule_matches(rule: &settings::PackageRule, p: &VarPackage) -> bool {
+    rule.conditions.iter().any(|cond| match cond.kind {
+        0 => {
+            let terms = search_terms(&cond.value);
+            if package_search_score(p, &terms).is_some() {
+                return true;
+            }
+            // 名称规则也匹配“作者.包名”整串，包含跨作者/包名边界的情况。
+            format!("{}.{}", p.creator, p.package)
+                .to_lowercase()
+                .contains(&cond.value.to_lowercase())
+        }
+        _ => under(&p.path, Path::new(&cond.value)),
+    })
+}
+
+/// 一条规则命中的库包路径。
+fn rule_paths(st: &State, rule: &settings::PackageRule) -> Vec<PathBuf> {
+    st.all
+        .iter()
+        .filter(|p| rule_matches(rule, p))
+        .map(|p| p.path.clone())
+        .collect()
+}
+
+/// 所有规则命中包的并集。
+fn rules_union_paths(st: &State) -> Vec<PathBuf> {
+    st.all
+        .iter()
+        .filter(|p| st.settings.rules.iter().any(|rule| rule_matches(rule, p)))
+        .map(|p| p.path.clone())
+        .collect()
+}
+
 /// 包的搜索分：名称和作者各自算分，取较高的一档（命中段都显示粉色）。
 fn package_search_score(p: &VarPackage, terms: &[String]) -> Option<u16> {
     let first = terms.first()?;
@@ -3866,6 +4504,9 @@ const SEARCH_VIEW_KEY: &str = "search";
 fn cards_view_key(st: &State) -> Option<String> {
     if st.search_active {
         return Some(SEARCH_VIEW_KEY.to_string());
+    }
+    if let Some(id) = st.active_rule {
+        return Some(format!("rule:{id}"));
     }
     if let Some(cat) = &st.preset_cat {
         return Some(format!("preset:{cat}"));
@@ -4032,6 +4673,7 @@ fn flatten_tree(
         selected: is_selected,
         header: false,
         preset: false,
+        rule: false,
         ancestor: !is_selected
             && !ctx.selected.as_os_str().is_empty()
             && under(ctx.selected, dir),
@@ -4069,6 +4711,76 @@ fn child_dirs(all: &[VarPackage], dir: &Path) -> Vec<PathBuf> {
             .unwrap_or_default()
     });
     v
+}
+
+fn rule_path_rows(st: &State, draft: &RuleDraft) -> Vec<TreeRow> {
+    let selected = draft
+        .path_open
+        .and_then(|index| draft.conditions.get(index))
+        .map(|cond| cond.value.clone())
+        .unwrap_or_default();
+    let mut rows = Vec::new();
+    for lib in &st.libs {
+        if lib.path.as_os_str().is_empty() {
+            continue;
+        }
+        push_rule_path_rows(
+            &mut rows,
+            &st.all,
+            &lib.path,
+            &lib.name,
+            0,
+            &draft.path_expanded,
+            &selected,
+        );
+    }
+    rows
+}
+
+fn push_rule_path_rows(
+    rows: &mut Vec<TreeRow>,
+    all: &[VarPackage],
+    dir: &Path,
+    label: &str,
+    depth: usize,
+    expanded: &HashSet<PathBuf>,
+    selected: &str,
+) {
+    let children = child_dirs(all, dir);
+    rows.push(TreeRow {
+        label: label.into(),
+        path: dir.display().to_string().into(),
+        depth: depth as i32,
+        has_children: !children.is_empty(),
+        expanded: expanded.contains(dir),
+        selected: !selected.is_empty()
+            && path_key(Path::new(selected)) == path_key(dir),
+        header: false,
+        preset: false,
+        rule: false,
+        ancestor: false,
+        count: 0,
+        selected_count: 0,
+        check_state: 0,
+    });
+    if !expanded.contains(dir) {
+        return;
+    }
+    for child in children {
+        let child_label = child
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        push_rule_path_rows(
+            rows,
+            all,
+            &child,
+            &child_label,
+            depth + 1,
+            expanded,
+            selected,
+        );
+    }
 }
 
 /// 页码列表：最多 7 个位置，-1 表示省略号。
@@ -4215,6 +4927,28 @@ fn refresh_tree_checks(st: &mut State) {
             if row.header {
                 return None;
             }
+            if row.rule {
+                let id = row
+                    .path
+                    .strip_prefix("rule:")
+                    .and_then(|s| s.parse::<u64>().ok())?;
+                let rule = st.settings.rules.iter().find(|r| r.id == id)?;
+                let matched = rule_paths(st, rule);
+                let total = matched.len();
+                let selected = matched
+                    .iter()
+                    .filter(|p| st.selection.contains(*p))
+                    .count();
+                let state = if selected == 0 {
+                    0
+                } else if selected >= total {
+                    1
+                } else {
+                    2
+                };
+                return (row.check_state != state || row.selected_count != selected as i32)
+                    .then_some((i, selected as i32, state));
+            }
             if row.preset {
                 let key = row.path.as_str().strip_prefix("preset:").unwrap_or("");
                 let items = st.presets.get(key)?;
@@ -4354,6 +5088,43 @@ mod tests {
     }
 
     #[test]
+    fn rule_matches_name_or_path() {
+        fn pkg(creator: &str, name: &str, path: &str) -> VarPackage {
+            VarPackage {
+                path: PathBuf::from(path),
+                creator: creator.to_string(),
+                package: name.to_string(),
+                version: "1".into(),
+                kind: var_pkg::VarKind::Other,
+                size: 0,
+                modified: None,
+                dependencies: Vec::new(),
+                pinyin: crate::search::pinyin_fields(name),
+                creator_pinyin: crate::search::pinyin_fields(creator),
+                preview: None,
+                key: 0,
+            }
+        }
+        let rule = settings::PackageRule {
+            id: 1,
+            name: "test".into(),
+            conditions: vec![
+                settings::RuleCondition {
+                    kind: 0,
+                    value: "shadow venom".into(),
+                },
+                settings::RuleCondition {
+                    kind: 1,
+                    value: r"C:\Lib\A".into(),
+                },
+            ],
+        };
+        assert!(rule_matches(&rule, &pkg("Shadow", "Venom", r"C:\Lib\B\x.var")));
+        assert!(rule_matches(&rule, &pkg("Other", "Pack", r"C:\Lib\A\sub\x.var")));
+        assert!(!rule_matches(&rule, &pkg("Other", "Pack", r"C:\Lib\B\x.var")));
+    }
+
+    #[test]
     fn thumbnail_cache_controls_align_with_row() {
         use i_slint_backend_testing::ElementHandle;
 
@@ -4469,6 +5240,7 @@ mod tests {
             selected: true,
             header: false,
             preset: false,
+            rule: false,
             ancestor: false,
             count: 3,
             selected_count: 0,
@@ -4519,6 +5291,77 @@ mod tests {
         let snap = ui.window().take_snapshot().expect("search card snapshot");
         assert!(snap.width() > 0 && snap.height() > 0);
         assert_eq!(ui.get_search_text().as_str(), "snow");
+
+        // 规则侧栏 + 规则编辑弹窗 + 路径下拉树能正常渲染。
+        ui.set_search_active(false);
+        ui.set_search_text("".into());
+        ui.set_tree(ModelRc::from(Rc::new(VecModel::from(vec![
+            TreeRow {
+                label: "规则".into(),
+                path: "header:rules".into(),
+                depth: 0,
+                has_children: true,
+                expanded: true,
+                selected: false,
+                header: true,
+                preset: false,
+                rule: false,
+                ancestor: false,
+                count: 0,
+                selected_count: 0,
+                check_state: 0,
+            },
+            TreeRow {
+                label: "Shadow Venom".into(),
+                path: "rule:1".into(),
+                depth: 1,
+                has_children: false,
+                expanded: false,
+                selected: true,
+                header: false,
+                preset: false,
+                rule: true,
+                ancestor: false,
+                count: 0,
+                selected_count: 0,
+                check_state: 0,
+            },
+        ]))));
+        ui.set_rule_edit_mode(true);
+        ui.set_rule_name("Shadow Venom".into());
+        ui.set_rule_conditions(ModelRc::from(Rc::new(VecModel::from(vec![
+            RuleConditionRow {
+                index: 0,
+                kind: 0,
+                value: "shadow".into(),
+            },
+            RuleConditionRow {
+                index: 1,
+                kind: 1,
+                value: r"C:\Lib".into(),
+            },
+        ]))));
+        ui.set_rule_new_kind(0);
+        ui.set_rule_error(0);
+        ui.set_rule_path_open(1);
+        ui.set_rule_path_tree(ModelRc::from(Rc::new(VecModel::from(vec![TreeRow {
+            label: "Lib".into(),
+            path: r"C:\Lib".into(),
+            depth: 0,
+            has_children: false,
+            expanded: true,
+            selected: true,
+            header: false,
+            preset: false,
+            rule: false,
+            ancestor: false,
+            count: 0,
+            selected_count: 0,
+            check_state: 0,
+        }]))));
+        ui.set_rule_open(true);
+        let snap = ui.window().take_snapshot().expect("rule dialog snapshot");
+        assert!(snap.width() > 0 && snap.height() > 0);
     }
 
     #[test]

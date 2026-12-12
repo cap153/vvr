@@ -675,6 +675,7 @@ export component MainWindow inherits Window {
     callback tree-toggle(path: string);
     callback tree-toggle-all(path: string);
     callback tree-header-toggle(index: int);
+    callback tree-header-context(index: int);
     callback tree-row-pointer(index: int, phase: int, y: length);
 
     in property <int> tree-drag-row: -1;
@@ -1081,6 +1082,7 @@ export component MainWindow inherits Window {
                                     toggled => { root.tree-toggle(root.tree[i].path); }
                                     toggled_all => { root.tree-toggle-all(root.tree[i].path); }
                                     header-toggle(index) => { root.tree-header-toggle(index); }
+                                    header-context(index) => { root.tree-header-context(index); }
                                     row-pointer(index, phase, y) => { root.tree-row-pointer(index, phase, y); }
                                 }
                             }

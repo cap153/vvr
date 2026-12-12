@@ -30,6 +30,8 @@ export component TreeRowView inherits Rectangle {
     callback toggled();
     callback toggled_all();
     callback header-toggle(int);
+    /// 分区标题右键：直接全选/取消全选该分区，不弹菜单。
+    callback header-context(int);
     callback row-pointer(int, int, length);
 
     height: 30px;
@@ -48,6 +50,12 @@ export component TreeRowView inherits Rectangle {
             }
         }
         pointer-event(event) => {
+            if (event.kind == PointerEventKind.down
+                && event.button == PointerEventButton.right
+                && root.item.header) {
+                root.header-context(root.row-index);
+                return EventResult.accept;
+            }
             if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
                 root.row-pointer(root.row-index, 0, self.mouse-y);
             } else if (event.kind == PointerEventKind.up && event.button == PointerEventButton.left) {

@@ -543,6 +543,10 @@ impl App {
             .on_tree_header_toggle(move |index| a.toggle_tree_header(index as usize));
 
         let a = self.clone();
+        self.ui
+            .on_tree_header_context(move |index| a.toggle_tree_section(index as usize));
+
+        let a = self.clone();
         self.ui.on_tree_row_pointer(move |index, phase, y| {
             a.tree_row_pointer(index as usize, phase, y)
         });
@@ -2608,6 +2612,55 @@ impl App {
         self.rebuild_tree();
     }
 
+    /// 分区标题右键：库目录 = 所有库的包，预设 = 所有分类的预设。
+    /// 已全选则取消，否则全选；不弹菜单。
+    fn toggle_tree_section(self: &Rc<Self>, index: usize) {
+        let libs = {
+            let st = self.st.borrow();
+            let Some(row) = st.tree.row_data(index) else {
+                return;
+            };
+            if !row.header {
+                return;
+            }
+            match row.path.as_str() {
+                "header:libs" => true,
+                "header:presets" => false,
+                _ => return,
+            }
+        };
+        let count = {
+            let mut st = self.st.borrow_mut();
+            if libs {
+                let paths: Vec<PathBuf> =
+                    st.all.iter().map(|p| p.path.clone()).collect();
+                if paths.is_empty() {
+                    return;
+                }
+                toggle_all_paths(&mut st.selection, &paths);
+                self.selection_changed(&mut st);
+                forget_dep_paths(&mut st);
+                remember_selection(&mut st);
+            } else {
+                let paths: Vec<PathBuf> = st
+                    .presets
+                    .values()
+                    .flat_map(|items| items.iter().map(|p| p.vap.clone()))
+                    .collect();
+                if paths.is_empty() {
+                    return;
+                }
+                toggle_all_paths(&mut st.preset_selection, &paths);
+                self.selection_changed(&mut st);
+                forget_dep_paths(&mut st);
+                remember_preset_selection(&mut st);
+            }
+            refresh_selected_cards(&mut st);
+            st.selection.len() + st.preset_selection.len()
+        };
+        self.ui.set_selected_count(count as i32);
+    }
+
     /// 侧栏分区标题拖拽（phase：0 按下 / 1 拖动 / 2 松开）。
     /// 行高固定为 30 + 3 间距，指针的内容坐标可以直接按行号算出来。
     fn tree_row_pointer(self: &Rc<Self>, index: usize, phase: i32, y_in_row: f32) {
@@ -4221,6 +4274,18 @@ fn remember_nav(st: &mut State) {
     crate::settings::save(&st.settings);
 }
 
+/// 已全选则全部取消，否则全部选中。
+fn toggle_all_paths(set: &mut HashSet<PathBuf>, paths: &[PathBuf]) {
+    let all_selected = paths.iter().all(|p| set.contains(p));
+    for p in paths {
+        if all_selected {
+            set.remove(p);
+        } else {
+            set.insert(p.clone());
+        }
+    }
+}
+
 /// 把当前勾选写进 settings（按游戏路径分开存），下次启动/切游戏时恢复。
 fn remember_selection(st: &mut State) {
     let Some(game) = st.settings.selected_game() else {
@@ -4271,6 +4336,21 @@ mod tests {
         assert_eq!(search_terms("Snow."), vec!["Snow"]);
         assert_eq!(search_terms("frk.snow"), vec!["frk", "snow"]);
         assert!(search_terms(".").is_empty());
+    }
+
+    #[test]
+    fn toggle_all_paths_selects_then_clears() {
+        let paths = vec![
+            PathBuf::from("a.var"),
+            PathBuf::from("b.var"),
+            PathBuf::from("c.var"),
+        ];
+        let mut set = HashSet::new();
+        set.insert(PathBuf::from("a.var"));
+        toggle_all_paths(&mut set, &paths);
+        assert_eq!(set.len(), 3);
+        toggle_all_paths(&mut set, &paths);
+        assert!(set.is_empty());
     }
 
     #[test]

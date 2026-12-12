@@ -85,8 +85,14 @@ struct State {
     failed: HashSet<u64>,
     pending: HashSet<u64>,
     key_index: HashMap<u64, usize>,
-    /// 每个库的封面图用的包 key -> 库下标。
-    cover_index: HashMap<u64, usize>,
+    /// 每个库的封面图用的包 key -> 库下标（多个库可以用同一张封面）。
+    cover_index: HashMap<u64, Vec<usize>>,
+    /// 封面选择器：目标库固定，左侧只切换候选来源库。
+    cover: CoverPickerState,
+    cover_tree: Rc<VecModel<TreeRow>>,
+    cover_options: Rc<VecModel<CoverOption>>,
+    /// 封面候选图 key -> 当前页下标。
+    cover_key_index: HashMap<u64, usize>,
     scan_rx: Option<Receiver<(u64, ScanOutput)>>,
     scan_gen: u64,
     usn: HashMap<String, UsnCheckpoint>,
@@ -146,6 +152,19 @@ struct PendingScroll {
     settle: bool,
 }
 
+/// 封面选择器的一次会话。
+struct CoverPickerState {
+    open: bool,
+    /// 要设置封面的库下标（打开后固定）。
+    target: usize,
+    /// 当前浏览候选图的库下标。
+    source: usize,
+    page: usize,
+    page_size: usize,
+    /// 来源库的全部候选包路径，已按修改时间排序。
+    paths: Vec<PathBuf>,
+}
+
 struct App {
     ui: MainWindow,
     st: RefCell<State>,
@@ -178,6 +197,8 @@ pub fn run() {
     let tree = Rc::new(VecModel::<TreeRow>::default());
     let lib_rows = Rc::new(VecModel::<LibraryRow>::default());
     let game_rows = Rc::new(VecModel::<slint::SharedString>::default());
+    let cover_tree = Rc::new(VecModel::<TreeRow>::default());
+    let cover_options = Rc::new(VecModel::<CoverOption>::default());
 
     let ui = MainWindow::new().expect("创建窗口失败");
     ui.global::<I18n>()
@@ -191,6 +212,9 @@ pub fn run() {
     ui.set_tree(ModelRc::from(tree.clone()));
     ui.set_libraries(ModelRc::from(lib_rows.clone()));
     ui.set_game_names(ModelRc::from(game_rows.clone()));
+    ui.set_cover_tree(ModelRc::from(cover_tree.clone()));
+    ui.set_cover_options(ModelRc::from(cover_options.clone()));
+    ui.set_cover_page_size(cfg.page_size as i32);
     ui.set_game_index(cfg.game_index as i32);
 
     let app = Rc::new(App {
@@ -218,6 +242,17 @@ pub fn run() {
             pending: HashSet::new(),
             key_index: HashMap::new(),
             cover_index: HashMap::new(),
+            cover: CoverPickerState {
+                open: false,
+                target: 0,
+                source: 0,
+                page: 0,
+                page_size: cfg.page_size.max(1) as usize,
+                paths: Vec::new(),
+            },
+            cover_tree,
+            cover_options,
+            cover_key_index: HashMap::new(),
             scan_rx: None,
             scan_gen: 0,
             pkg_cache,
@@ -398,6 +433,28 @@ impl App {
 
         let a = self.clone();
         self.ui.on_open_library(move |i| a.open_library(i as usize));
+
+        let a = self.clone();
+        self.ui.on_cover_click(move |i| a.open_cover_picker(i as usize));
+
+        let a = self.clone();
+        self.ui.on_cover_close(move || a.close_cover_picker());
+
+        let a = self.clone();
+        self.ui
+            .on_cover_source_selected(move |path| a.cover_source_selected(path.to_string()));
+
+        let a = self.clone();
+        self.ui
+            .on_cover_picked(move |index| a.cover_picked(index as usize));
+
+        let a = self.clone();
+        self.ui
+            .on_cover_page_selected(move |page| a.cover_page_selected(page));
+
+        let a = self.clone();
+        self.ui
+            .on_cover_page_size_changed(move |size| a.cover_page_size_changed(size));
 
         let a = self.clone();
         self.ui.on_confirm_dialog(move || a.confirm_dialog());
@@ -714,6 +771,210 @@ impl App {
         settings::save(&st.settings);
     }
 
+    // ── 封面选择器 ───────────────────────────────────────────
+
+    fn open_cover_picker(self: &Rc<Self>, index: usize) {
+        let name = {
+            let mut st = self.st.borrow_mut();
+            let Some(lib) = st.libs.get(index) else {
+                return;
+            };
+            let name = lib.name.clone();
+            st.cover.open = true;
+            st.cover.target = index;
+            st.cover.source = index;
+            st.cover.page = 0;
+            st.cover.page_size = st.settings.page_size.max(1) as usize;
+            name
+        };
+        self.rebuild_cover_tree();
+        self.rebuild_cover_options();
+        self.ui.set_cover_target_name(name.into());
+        self.ui.set_cover_open(true);
+    }
+
+    fn close_cover_picker(self: &Rc<Self>) {
+        {
+            let mut st = self.st.borrow_mut();
+            st.cover.open = false;
+            st.cover.paths.clear();
+            st.cover_key_index.clear();
+            st.cover_options.set_vec(Vec::new());
+        }
+        self.ui.set_cover_open(false);
+    }
+
+    fn cover_source_selected(self: &Rc<Self>, path: String) {
+        {
+            let mut st = self.st.borrow_mut();
+            let key = path_key(Path::new(&path));
+            let Some(index) = st.libs.iter().position(|l| path_key(&l.path) == key) else {
+                return;
+            };
+            if st.cover.source == index {
+                return;
+            }
+            st.cover.source = index;
+            st.cover.page = 0;
+        }
+        self.rebuild_cover_tree();
+        self.rebuild_cover_options();
+    }
+
+    fn cover_page_selected(self: &Rc<Self>, page: i32) {
+        let (page, current) = {
+            let st = self.st.borrow();
+            let page_size = st.cover.page_size.max(1);
+            let page_count = st.cover.paths.len().div_ceil(page_size).max(1);
+            (
+                (page.max(1) as usize - 1).min(page_count - 1),
+                st.cover.page,
+            )
+        };
+        if page == current {
+            return;
+        }
+        self.st.borrow_mut().cover.page = page;
+        self.rebuild_cover_options();
+    }
+
+    fn cover_page_size_changed(self: &Rc<Self>, size: i32) {
+        let size = settings::normalize_page_size(size.max(0) as u32) as usize;
+        {
+            let mut st = self.st.borrow_mut();
+            if st.cover.page_size == size {
+                return;
+            }
+            st.cover.page_size = size;
+            st.cover.page = 0;
+        }
+        self.rebuild_cover_options();
+    }
+
+    fn cover_picked(self: &Rc<Self>, index: usize) {
+        let Some(path) = ({
+            let st = self.st.borrow();
+            st.cover
+                .paths
+                .get(st.cover.page * st.cover.page_size + index)
+                .cloned()
+        }) else {
+            return;
+        };
+        {
+            let mut st = self.st.borrow_mut();
+            let target = st.cover.target;
+            if let Some(lib) = st.libs.get_mut(target) {
+                lib.cover = Some(path.to_string_lossy().into_owned());
+            }
+            library::save(&st.libs);
+        }
+        self.close_cover_picker();
+        self.rebuild_libraries();
+    }
+
+    fn rebuild_cover_tree(self: &Rc<Self>) {
+        let st = self.st.borrow();
+        let source = st.cover.source;
+        let rows: Vec<TreeRow> = st
+            .libs
+            .iter()
+            .enumerate()
+            .map(|(i, lib)| TreeRow {
+                label: lib.name.clone().into(),
+                path: lib.path.display().to_string().into(),
+                depth: 0,
+                has_children: false,
+                expanded: false,
+                selected: i == source,
+                header: false,
+                preset: false,
+                ancestor: false,
+                count: st
+                    .all
+                    .iter()
+                    .filter(|p| under(&p.path, &lib.path) && p.preview.is_some())
+                    .count() as i32,
+                selected_count: 0,
+                check_state: 0,
+            })
+            .collect();
+        st.cover_tree.set_vec(rows);
+    }
+
+    fn rebuild_cover_options(self: &Rc<Self>) {
+        let mut jobs = Vec::new();
+        let page_info;
+        {
+            let mut st = self.st.borrow_mut();
+            st.cover_key_index.clear();
+            let source = st.libs.get(st.cover.source).map(|l| l.path.clone());
+            let all = std::mem::take(&mut st.all);
+            let mut refs: Vec<&VarPackage> = match &source {
+                Some(dir) if dir.is_dir() => all
+                    .iter()
+                    .filter(|p| under(&p.path, dir) && p.preview.is_some())
+                    .collect(),
+                _ => Vec::new(),
+            };
+            refs.sort_by(|a, b| card_order(a, b));
+
+            let total = refs.len();
+            let page_size = st.cover.page_size.max(1);
+            let page_count = total.div_ceil(page_size).max(1);
+            if st.cover.page >= page_count {
+                st.cover.page = page_count - 1;
+            }
+            let start = st.cover.page * page_size;
+            let end = (start + page_size).min(total);
+            let mut options = Vec::with_capacity(end.saturating_sub(start));
+            for (i, p) in refs[start..end].iter().enumerate() {
+                let cached = st.cache.get(&p.key).cloned();
+                let has = cached.is_some();
+                options.push(CoverOption {
+                    name: p.package.clone().into(),
+                    image: cached.unwrap_or_default(),
+                    has_preview: has,
+                });
+                st.cover_key_index.insert(p.key, i);
+                if !has
+                    && !st.failed.contains(&p.key)
+                    && !st.pending.contains(&p.key)
+                    && let Some(preview) = &p.preview
+                {
+                    st.pending.insert(p.key);
+                    jobs.push(Job {
+                        key: p.key,
+                        var: p.path.clone(),
+                        preview: preview.clone(),
+                    });
+                }
+            }
+            st.cover.paths = refs.iter().map(|p| p.path.clone()).collect();
+            st.cover_options.set_vec(options);
+            st.all = all;
+            page_info = (
+                total,
+                end.saturating_sub(start),
+                page_count,
+                st.cover.page + 1,
+                page_size,
+            );
+        }
+        let (total, shown, page_count, page_index, page_size) = page_info;
+        self.ui.set_cover_total(total as i32);
+        self.ui.set_cover_shown(shown as i32);
+        self.ui.set_cover_page_count(page_count as i32);
+        self.ui.set_cover_page_index(page_index as i32);
+        self.ui.set_cover_page_size(page_size as i32);
+        self.ui.set_cover_page_tokens(ModelRc::from(Rc::new(VecModel::from(
+            page_tokens(page_index, page_count),
+        ))));
+        for job in jobs {
+            self.pool.submit(job);
+        }
+    }
+
     /// 记下目标视图/页码的滚动位置，等下一拍布局完成后再推给 ScrollView。
     fn schedule_cards_scroll(self: &Rc<Self>, key: String, page: usize) {
         let y = self
@@ -1021,6 +1282,10 @@ impl App {
         if self.st.borrow().page == 1 {
             self.rebuild_cards();
         }
+        if self.st.borrow().cover.open {
+            self.rebuild_cover_tree();
+            self.rebuild_cover_options();
+        }
     }
 
     // ── 扫描 ─────────────────────────────────────────────────
@@ -1231,13 +1496,15 @@ impl App {
             }
 
             // 库封面
-            if let Some(&idx) = st.cover_index.get(&r.key) {
+            if let Some(idxs) = st.cover_index.get(&r.key).cloned() {
                 match &decoded {
                     Some(img) => {
-                        if let Some(mut row) = st.libs_model.row_data(idx) {
-                            row.cover = img.clone();
-                            row.has_cover = true;
-                            st.libs_model.set_row_data(idx, row);
+                        for idx in idxs {
+                            if let Some(mut row) = st.libs_model.row_data(idx) {
+                                row.cover = img.clone();
+                                row.has_cover = true;
+                                st.libs_model.set_row_data(idx, row);
+                            }
                         }
                     }
                     None => retry_cover = true,
@@ -1250,6 +1517,14 @@ impl App {
                     card.image = img.clone();
                     card.has_preview = true;
                     st.cards.set_row_data(idx, card);
+                }
+
+            // 封面选择器候选图
+            if let (Some(img), Some(&idx)) = (&decoded, st.cover_key_index.get(&r.key))
+                && let Some(mut option) = st.cover_options.row_data(idx) {
+                    option.image = img.clone();
+                    option.has_preview = true;
+                    st.cover_options.set_row_data(idx, option);
                 }
         }
         drop(st);
@@ -1319,6 +1594,10 @@ impl App {
         if self.st.borrow().page == 1 {
             self.rebuild_cards();
         }
+        if self.st.borrow().cover.open {
+            self.rebuild_cover_tree();
+            self.rebuild_cover_options();
+        }
     }
 
     // ── 模型重建 ─────────────────────────────────────────────
@@ -1330,24 +1609,37 @@ impl App {
             st.cover_index.clear();
             let all = std::mem::take(&mut st.all);
             let mut rows = Vec::with_capacity(st.libs.len());
-            let libs: Vec<(String, PathBuf)> = st
+            let libs: Vec<(String, PathBuf, Option<String>)> = st
                 .libs
                 .iter()
-                .map(|l| (l.name.clone(), l.path.clone()))
+                .map(|l| (l.name.clone(), l.path.clone(), l.cover.clone()))
                 .collect();
 
-            for (idx, (name, path)) in libs.iter().enumerate() {
+            for (idx, (name, path, custom)) in libs.iter().enumerate() {
                 let missing = !path.is_dir();
                 let mut cover_key = None;
                 let mut cover_img = None;
 
                 if !missing {
-                    // 第一个有有效预览图的包作为封面。
-                    for p in all.iter().filter(|p| under(&p.path, path)) {
-                        let Some(preview) = &p.preview else { continue };
-                        if st.failed.contains(&p.key) {
-                            continue;
-                        }
+                    // 自定义封面优先；包不在了就退回第一个有有效预览图的包。
+                    let custom = custom.as_deref().and_then(|cover| {
+                        let key = path_key(Path::new(cover));
+                        all.iter().find(|p| {
+                            path_key(&p.path) == key
+                                && p.preview.is_some()
+                                && !st.failed.contains(&p.key)
+                        })
+                    });
+                    let chosen = custom.or_else(|| {
+                        all.iter().find(|p| {
+                            under(&p.path, path)
+                                && p.preview.is_some()
+                                && !st.failed.contains(&p.key)
+                        })
+                    });
+                    if let Some(p) = chosen
+                        && let Some(preview) = &p.preview
+                    {
                         cover_key = Some(p.key);
                         if let Some(img) = st.cache.get(&p.key) {
                             cover_img = Some(img.clone());
@@ -1359,12 +1651,11 @@ impl App {
                                 preview: preview.clone(),
                             });
                         }
-                        break;
                     }
                 }
 
                 if let Some(key) = cover_key {
-                    st.cover_index.insert(key, idx);
+                    st.cover_index.entry(key).or_default().push(idx);
                 }
 
                 rows.push(LibraryRow {
@@ -2421,6 +2712,7 @@ impl App {
                         id,
                         name,
                         path: path.clone(),
+                        cover: None,
                     });
                     st.expanded.insert(path.clone());
                     st.selected_dir = path;
@@ -2432,6 +2724,10 @@ impl App {
                         let old = l.path.clone();
                         l.name = name;
                         l.path = path.clone();
+                        // 改名保留封面；换路径后旧封面没有意义，退回自动封面。
+                        if path_key(&old) != path_key(&path) {
+                            l.cover = None;
+                        }
                         if let Some(rel) = strip_prefix_ci(&st.selected_dir, &old) {
                             st.selected_dir = path.join(rel);
                         }
@@ -3483,6 +3779,37 @@ mod tests {
         let _ = ui.window().take_snapshot();
         let y = ui.get_cards_scroll_pos();
         assert!((y - 300.0).abs() < 1.0, "scroll pos = {y}");
+
+        // 封面选择器：库列表 + 候选图 + 分页能正常渲染。
+        ui.set_cover_target_name("Lib A".into());
+        ui.set_cover_tree(ModelRc::from(Rc::new(VecModel::from(vec![TreeRow {
+            label: "Lib A".into(),
+            path: r"C:\LibA".into(),
+            depth: 0,
+            has_children: false,
+            expanded: false,
+            selected: true,
+            header: false,
+            preset: false,
+            ancestor: false,
+            count: 3,
+            selected_count: 0,
+            check_state: 0,
+        }]))));
+        ui.set_cover_options(ModelRc::from(Rc::new(VecModel::from(vec![CoverOption {
+            name: "PackA".into(),
+            image: slint::Image::default(),
+            has_preview: false,
+        }]))));
+        ui.set_cover_page_index(1);
+        ui.set_cover_page_count(1);
+        ui.set_cover_page_tokens(ModelRc::from(Rc::new(VecModel::from(vec![1]))));
+        ui.set_cover_page_size(50);
+        ui.set_cover_total(1);
+        ui.set_cover_shown(1);
+        ui.set_cover_open(true);
+        let snap = ui.window().take_snapshot().expect("cover picker snapshot");
+        assert!(snap.width() > 0 && snap.height() > 0);
     }
 
     #[test]

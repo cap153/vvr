@@ -11,6 +11,9 @@ pub struct Library {
     pub id: u64,
     pub name: String,
     pub path: PathBuf,
+    /// 自定义封面：包（`.var`）路径；None = 自动取第一个有预览的包。
+    #[serde(default)]
+    pub cover: Option<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]

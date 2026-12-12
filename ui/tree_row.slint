@@ -7,6 +7,10 @@ export component TreeRowView inherits Rectangle {
     in property <length> tree-drag-dy: 0px;
     in property <[bool]> tree-row-follow: [];
     in property <[length]> tree-row-slides: [];
+    /// 封面选择器等只读场景可以关掉勾选框。
+    in property <bool> show-checkbox: true;
+    /// 数量为 0 时也显示 "0"（封面选择器要和底部的预览总数对齐）。
+    in property <bool> show-zero-count: false;
     private property <bool> hover: false;
     /// 拖动中的行：卡片跟着指针走，命中区留在原位。
     private property <bool> dragging: root.tree-drag-row == root.row-index;
@@ -141,7 +145,7 @@ export component TreeRowView inherits Rectangle {
 
             // 路径勾选：勾上 = 该目录下所有 .var 全选；小方块 = 只选了一部分。
             // 预设分类勾选的是该分类下所有预设。
-            Rectangle {
+            if (root.show-checkbox) : Rectangle {
                 width: 16px;
                 height: 100%;
                 background: transparent;
@@ -232,7 +236,7 @@ export component TreeRowView inherits Rectangle {
                 width: self.preferred-width;
                 text: root.item.check-state == 2
                     ? root.item.selected-count + "/" + root.item.count
-                    : (root.item.count > 0 ? root.item.count : "");
+                    : ((root.item.count > 0 || root.show-zero-count) ? root.item.count : "");
                 color: root.item.selected ? Theme.text : Theme.text-dim;
                 font-size: 11px;
                 horizontal-alignment: right;

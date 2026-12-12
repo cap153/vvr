@@ -1,5 +1,5 @@
 import { ScrollView } from "std-widgets.slint";
-import { Theme, VarCard, TreeRow, LibraryRow, ToolButton, TabButton } from "theme.slint";
+import { Theme, VarCard, TreeRow, LibraryRow, CoverOption, ToolButton, TabButton } from "theme.slint";
 import { VarCardView } from "var_card.slint";
 import { TreeRowView } from "tree_row.slint";
 import { LibDialog, DeleteDialog } from "dialog.slint";
@@ -277,6 +277,261 @@ component Pagination inherits Rectangle {
     }
 }
 
+// 封面候选：一张图 + 包名，点一下即设为封面。
+component CoverCell inherits Rectangle {
+    in property <CoverOption> option;
+    in property <length> cell-w: 150px;
+    callback clicked();
+    private property <bool> hover: false;
+
+    width: root.cell-w;
+    height: root.cell-w + 25px;
+    border-radius: 8px;
+    border-width: root.hover ? 1.5px : 1px;
+    border-color: root.hover ? Theme.accent : Theme.card-border;
+    background: Theme.card-bg;
+    clip: true;
+
+    VerticalLayout {
+        spacing: 0px;
+
+        Rectangle {
+            width: 100%;
+            height: root.cell-w;
+            background: Theme.input-bg;
+            clip: true;
+
+            Image {
+                width: 100%;
+                height: 100%;
+                source: root.option.image;
+                image-fit: cover;
+            }
+
+            if (!root.option.has-preview) : Text {
+                width: 100%;
+                height: 100%;
+                text: I18n.no_preview;
+                color: Theme.text-disabled;
+                font-size: 12px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        // 名称放在独立的底部条里，不压住图片。
+        Rectangle {
+            width: 100%;
+            height: 25px;
+            background: Theme.card-bg;
+
+            Text {
+                x: 10px;
+                width: parent.width - 20px;
+                height: 100%;
+                text: root.option.name;
+                color: Theme.text;
+                font-size: 12px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+    }
+
+    TouchArea {
+        width: 100%;
+        height: 100%;
+        changed has-hover => { root.hover = self.has-hover; }
+        clicked => { root.clicked(); }
+    }
+}
+
+// 封面选择器：左侧库列表（只到库根）、右侧候选图、底部复用分页。
+component CoverPicker inherits Rectangle {
+    in property <bool> open: false;
+    in property <string> target-name: "";
+    in property <[TreeRow]> tree: [];
+    in property <[CoverOption]> options: [];
+    in property <int> page-index: 1;
+    in property <int> page-count: 1;
+    in property <[int]> page-tokens: [];
+    in property <int> page-size: 50;
+    in property <int> total-count: 0;
+    in property <int> shown-count: 0;
+
+    callback closed();
+    callback source-selected(string);
+    callback picked(int);
+    callback page-selected(int);
+    callback page-size-changed(int);
+
+    visible: root.open;
+    background: rgba(0, 0, 0, 0.55);
+
+    // 挡住下面的页面；点选择器外面关闭。
+    TouchArea {
+        width: 100%;
+        height: 100%;
+        clicked => { root.closed(); }
+    }
+
+    Rectangle {
+        x: 60px;
+        y: 40px;
+        width: parent.width - 120px;
+        height: parent.height - 80px;
+        border-radius: 10px;
+        border-width: 1px;
+        border-color: Theme.card-border;
+        background: Theme.bg;
+        clip: true;
+
+        // 面板自身吃掉点击，避免点空白处冒泡到遮罩把选择器关掉。
+        TouchArea {
+            width: 100%;
+            height: 100%;
+            clicked => { }
+        }
+
+        VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+
+            HorizontalLayout {
+                height: 30px;
+                spacing: 10px;
+
+                Text {
+                    text: I18n.cover_picker_title(root.target-name);
+                    color: Theme.text;
+                    font-size: 16px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+
+                Text {
+                    text: I18n.cover_picker_hint;
+                    color: Theme.text-dim;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                }
+
+                Rectangle { horizontal-stretch: 1; background: transparent; }
+
+                ToolButton {
+                    text: I18n.cancel;
+                    clicked => { root.closed(); }
+                }
+            }
+
+            HorizontalLayout {
+                vertical-stretch: 1;
+                min-height: 0px;
+                spacing: 12px;
+
+                Rectangle {
+                    width: 220px;
+                    border-radius: 8px;
+                    background: Theme.sidebar-bg;
+                    clip: true;
+
+                    ScrollView {
+                        width: 100%;
+                        height: 100%;
+                        content-width: self.visible-width;
+
+                        VerticalLayout {
+                            padding: 8px;
+                            spacing: 3px;
+
+                            for row[i] in root.tree : TreeRowView {
+                                item: root.tree[i];
+                                row-index: i;
+                                show-checkbox: false;
+                                show-zero-count: true;
+                                selected => { root.source-selected(root.tree[i].path); }
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    background: Theme.bg;
+                    clip: true;
+
+                    if (root.options.length == 0) : VerticalLayout {
+                        alignment: center;
+                        spacing: 6px;
+
+                        Text {
+                            text: I18n.cover_picker_empty;
+                            color: Theme.text-dim;
+                            font-size: 14px;
+                            horizontal-alignment: center;
+                        }
+
+                        Text {
+                            text: I18n.cover_picker_empty_hint;
+                            color: Theme.text-disabled;
+                            font-size: 11px;
+                            horizontal-alignment: center;
+                        }
+                    }
+
+                    cover-scroll := ScrollView {
+                        width: 100%;
+                        height: 100%;
+                        content-width: self.visible-width;
+
+                        property <int> cols: Math.max(1, Math.floor((self.width - 4px) / 170px));
+                        property <length> cell-w: Math.max(130px, (self.visible-width - (self.cols - 1) * 12px) / self.cols);
+
+                        GridLayout {
+                            spacing: 12px;
+
+                            for opt[i] in root.options : CoverCell {
+                                row: i / cover-scroll.cols;
+                                col: Math.mod(i, cover-scroll.cols);
+                                cell-w: cover-scroll.cell-w;
+                                option: root.options[i];
+                                clicked => { root.picked(i); }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                height: 28px;
+                background: transparent;
+
+                HorizontalLayout {
+                    spacing: 10px;
+
+                    Text {
+                        text: I18n.cover_picker_total(root.total-count, root.shown-count);
+                        color: Theme.text-dim;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                    }
+
+                    Rectangle { horizontal-stretch: 1; background: transparent; }
+
+                    Pagination {
+                        current: root.page-index;
+                        page-count: root.page-count;
+                        tokens: root.page-tokens;
+                        page-size: root.page-size;
+                        page-selected(page) => { root.page-selected(page); }
+                        page-size-changed(size) => { root.page-size-changed(size); }
+                    }
+                }
+            }
+        }
+    }
+}
+
 export component MainWindow inherits Window {
     title: I18n.app_title;
     background: Theme.bg;
@@ -290,6 +545,17 @@ export component MainWindow inherits Window {
     in property <[VarCard]> cards: [];
     in property <[TreeRow]> tree: [];
     in property <[LibraryRow]> libraries: [];
+    /// 封面选择器：目标库名、左侧库列表、右侧候选图、分页状态。
+    in property <bool> cover-open: false;
+    in property <string> cover-target-name: "";
+    in property <[CoverOption]> cover-options: [];
+    in property <[TreeRow]> cover-tree: [];
+    in property <int> cover-page-index: 1;
+    in property <int> cover-page-count: 1;
+    in property <[int]> cover-page-tokens: [];
+    in property <int> cover-page-size: 50;
+    in property <int> cover-total: 0;
+    in property <int> cover-shown: 0;
     /// 预览页正在看人物预设（而不是库目录）。
     in property <bool> preset-mode: false;
     /// 卡片列表当前纵向滚动偏移（正数向下），Rust 切换视图时读取。
@@ -372,6 +638,13 @@ export component MainWindow inherits Window {
     callback card-click(index: int);
     callback card-toggle(index: int);
     callback clear-selection();
+
+    callback cover-click(index: int);
+    callback cover-close();
+    callback cover-source-selected(path: string);
+    callback cover-picked(index: int);
+    callback cover-page-selected(page: int);
+    callback cover-page-size-changed(size: int);
 
     VerticalLayout {
         spacing: 0px;
@@ -526,6 +799,13 @@ export component MainWindow inherits Window {
                                 fill: rgba(255, 255, 255, 0.09);
                             }
 
+                            TouchArea {
+                                width: 100%;
+                                height: 100%;
+                                mouse-cursor: pointer;
+                                clicked => { root.cover-click(i); }
+                            }
+
                             VerticalLayout {
                                 padding: 12px;
                                 spacing: 4px;
@@ -593,8 +873,8 @@ export component MainWindow inherits Window {
             min-height: 0px;
             background: Theme.bg;
 
-            // 每格目标宽度约 250px，随窗口宽度自适应列数。
-            property <int> cols: Math.max(1, Math.floor((self.width - root.sidebar-width - 32px - 16px) / 250px));
+            // 每格目标宽度约 200px（原 250px 的 80%），随窗口宽度自适应列数。
+            property <int> cols: Math.max(1, Math.floor((self.width - root.sidebar-width - 32px - 16px) / 200px));
             property <length> card-w: Math.max(140px, (self.width - root.sidebar-width - 32px - (self.cols - 1) * 14px) / self.cols);
             property <int> page-now: root.page-index;
             changed page-now => { cards-scroll.content-y = 0px; }
@@ -720,7 +1000,7 @@ export component MainWindow inherits Window {
                                     col: Math.mod(i, preview.cols);
                                     min-width: preview.card-w;
                                     max-width: preview.card-w;
-                                    height: preview.card-w + 60px;
+                                    height: preview.card-w + 52px;
                                     card: root.cards[i];
                                     clicked => { root.card-click(i); }
                                     toggled => { root.card-toggle(i); }
@@ -901,5 +1181,23 @@ export component MainWindow inherits Window {
         target: root.delete-target;
         confirm => { root.confirm-delete(); }
         cancel => { root.cancel-delete(); }
+    }
+
+    if (root.cover-open) : CoverPicker {
+        open: true;
+        target-name: root.cover-target-name;
+        tree: root.cover-tree;
+        options: root.cover-options;
+        page-index: root.cover-page-index;
+        page-count: root.cover-page-count;
+        page-tokens: root.cover-page-tokens;
+        page-size: root.cover-page-size;
+        total-count: root.cover-total;
+        shown-count: root.cover-shown;
+        closed => { root.cover-close(); }
+        source-selected(path) => { root.cover-source-selected(path); }
+        picked(index) => { root.cover-picked(index); }
+        page-selected(page) => { root.cover-page-selected(page); }
+        page-size-changed(size) => { root.cover-page-size-changed(size); }
     }
 }

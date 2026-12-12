@@ -83,6 +83,16 @@ export global I18n {
         ? "在设置页添加游戏路径后即可浏览预设"
         : "Add a game path in Settings to browse presets";
 
+    out property <string> cover_picker_hint: zh
+        ? "可以从任意库挑图，点击立即设为封面"
+        : "Pick an image from any library; click to set it as the cover";
+    out property <string> cover_picker_empty: zh
+        ? "这个库没有可用的预览图"
+        : "No previews available in this library";
+    out property <string> cover_picker_empty_hint: zh
+        ? "换一个库看看"
+        : "Try another library";
+
     out property <string> game_body: zh ? "游戏路径" : "Game path";
     out property <string> game_none: zh ? "尚未添加游戏路径" : "No game path yet";
     out property <string> auto_deps: zh ? "自动带上依赖" : "Include dependencies";
@@ -150,6 +160,16 @@ export global I18n {
         return zh
             ? "共 " + total + " 个预设 · 当前显示 " + shown
             : (total == 1 ? "1 preset total" : total + " presets total") + " · showing " + shown;
+    }
+
+    public pure function cover_picker_title(name: string) -> string {
+        return zh ? "为「" + name + "」选择封面" : "Choose a cover for \"" + name + "\"";
+    }
+
+    public pure function cover_picker_total(total: int, shown: int) -> string {
+        return zh
+            ? "共 " + total + " 张预览 · 当前显示 " + shown
+            : (total == 1 ? "1 preview" : total + " previews") + " · showing " + shown;
     }
 
     public pure function page_size_text(size: int) -> string {

@@ -72,6 +72,13 @@ export struct LibraryRow {
     cover: image,
 }
 
+/// 封面选择器里的一个候选图。
+export struct CoverOption {
+    name: string,
+    image: image,
+    has-preview: bool,
+}
+
 export component ToolButton inherits Rectangle {
     in property <string> text: "";
     in property <bool> primary: false;

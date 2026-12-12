@@ -1,0 +1,229 @@
+// 单行文本输入（统一封装，带“光标跟随横向滚动”）。
+//
+// Slint 的 TextInput 内容超长时只会被裁掉，不会跟着光标横向移动；
+// 这里按 Rove 的实现：外层裁切，内部输入框按文本自然宽度撑开，
+// 光标靠近边缘时把文本推过去；左键拖选贴边时用 Timer 持续滚动。
+//
+// mouse-pressed 必须由调用方绑定（Slint 的 TextInput 拖选时会抓住鼠标，
+// 组件内部拿不到按下状态）。
+import { Theme } from "theme.slint";
+import { I18n } from "i18n.slint";
+
+export component SingleLineEdit inherits Rectangle {
+    /// 文本。必须双向绑定到外部可写属性。
+    in-out property <string> text;
+    in property <length> font-size: 12px;
+    in property <int> font-weight: 400;
+    in property <color> text-color: Theme.text;
+    in property <color> selection-background: Theme.accent;
+    in property <color> selection-foreground: Theme.accent-text;
+    in property <bool> enabled: true;
+    /// 光标离右边界多近时开始推动文本。
+    in property <length> caret-margin: 10px;
+    /// 鼠标左键是否按住（由 Rust 从 winit 事件回填）。
+    in property <bool> mouse-pressed: false;
+
+    out property <bool> has-focus: input.has-focus;
+    out property <int> caret-byte: input.cursor-position-byte-offset;
+    out property <int> anchor-byte: input.anchor-position-byte-offset;
+
+    callback edited(text: string);
+    callback accepted(text: string);
+    callback key-pressed(event: KeyEvent) -> EventResult;
+    callback text-changed(text: string);
+    callback focus-changed(has-focus: bool);
+
+    public function focus-input() {
+        input.focus();
+    }
+    public function blur-input() {
+        input.clear-focus();
+    }
+    public function select-all-text() {
+        input.select-all();
+    }
+    public function select-range(anchor: int, focus: int) {
+        input.set-selection-offsets(anchor, focus);
+    }
+    public function clear-text-selection() {
+        input.clear-selection();
+    }
+    public function put-caret(byte-offset: int) {
+        input.set-selection-offsets(byte-offset, byte-offset);
+    }
+
+    clip: true;
+    background: transparent;
+    // 必须为 0：内部按文本自然宽度撑开的输入框会把组件报成很大的首选宽度，
+    // 父级布局据此分配空间，邻居（清空按钮）就会被挤出去。
+    preferred-width: 0px;
+    min-width: 0px;
+
+    TouchArea {
+        width: 100%;
+        height: 100%;
+        mouse-cursor: MouseCursor.text;
+        clicked => {
+            input.focus();
+        }
+    }
+
+    measure := Text {
+        visible: false;
+        text: root.text;
+        font-size: root.font-size;
+        font-weight: root.font-weight;
+        wrap: no-wrap;
+    }
+    private property <length> content-w: measure.preferred-width;
+    private property <bool> overflows: root.content-w > root.width + 2px;
+    private property <length> scroll-x: 0px;
+    private property <bool> user-touched: false;
+
+    private property <bool> auto-left: false;
+    private property <bool> auto-right: false;
+    private property <bool> at-limit: false;
+    private property <int> drag-ticks: 0;
+    private property <int> hold-ticks: 0;
+
+    ctx-area := ContextMenuArea {
+        Menu {
+            MenuItem {
+                title: I18n.undo;
+                activated => { input.undo(); }
+            }
+            MenuItem {
+                title: I18n.redo;
+                activated => { input.redo(); }
+            }
+            MenuSeparator { }
+            MenuItem {
+                title: I18n.cut;
+                enabled: root.enabled;
+                activated => { input.cut(); }
+            }
+            MenuItem {
+                title: I18n.copy;
+                activated => { input.copy(); }
+            }
+            MenuItem {
+                title: I18n.paste;
+                enabled: root.enabled;
+                activated => { input.paste(); }
+            }
+            MenuSeparator { }
+            MenuItem {
+                title: I18n.select_all;
+                activated => { input.select-all(); }
+            }
+        }
+
+    input := TextInput {
+        x: -root.scroll-x;
+        y: 0px;
+        width: max(root.width, root.content-w + 2px);
+        height: 100%;
+        text <=> root.text;
+        font-size: root.font-size;
+        font-weight: root.font-weight;
+        color: root.text-color;
+        enabled: root.enabled;
+        single-line: true;
+        vertical-alignment: center;
+        selection-background-color: root.selection-background;
+        selection-foreground-color: root.selection-foreground;
+
+        edited => {
+            root.user-touched = true;
+            root.edited(self.text);
+        }
+
+        accepted => {
+            root.accepted(self.text);
+        }
+
+        key-pressed(event) => {
+            root.user-touched = true;
+            return root.key-pressed(event);
+        }
+
+        cursor-position-changed(pos) => {
+            if (root.mouse-pressed) {
+                root.drag-ticks = root.drag-ticks + 1;
+                root.user-touched = true;
+            }
+            if (root.user-touched && root.overflows) {
+                let visible-x = pos.x - root.scroll-x;
+                if (visible-x < 0px) {
+                    root.scroll-x = max(0px, pos.x);
+                } else if (visible-x > root.width - root.caret-margin) {
+                    root.scroll-x = pos.x - root.width + root.caret-margin;
+                }
+            }
+            let visible-x = pos.x - root.scroll-x;
+            root.auto-left = visible-x <= 0px;
+            root.auto-right = visible-x >= root.width - root.caret-margin;
+            if (!root.auto-left && !root.auto-right) {
+                root.at-limit = false;
+                root.hold-ticks = 0;
+            }
+        }
+
+        auto-scroll-l := Timer {
+            interval: 16ms;
+            running: root.auto-left && root.mouse-pressed
+                && root.drag-ticks > 1 && !root.at-limit;
+            triggered => {
+                let before = input.cursor-position-byte-offset;
+                let anchor = input.anchor-position-byte-offset;
+                input.set-selection-offsets(anchor, before - root.step-bytes());
+                if (input.cursor-position-byte-offset == before) {
+                    root.at-limit = true;
+                }
+                root.hold-ticks = root.hold-ticks + 1;
+            }
+        }
+
+        auto-scroll-r := Timer {
+            interval: 16ms;
+            running: root.auto-right && root.mouse-pressed
+                && root.drag-ticks > 1 && !root.at-limit;
+            triggered => {
+                let before = input.cursor-position-byte-offset;
+                let anchor = input.anchor-position-byte-offset;
+                input.set-selection-offsets(anchor, before + root.step-bytes());
+                if (input.cursor-position-byte-offset == before) {
+                    root.at-limit = true;
+                }
+                root.hold-ticks = root.hold-ticks + 1;
+            }
+        }
+    }
+    }
+
+    changed text => {
+        root.clamp-scroll();
+        root.text-changed(root.text);
+    }
+    changed width => {
+        root.clamp-scroll();
+    }
+    changed has-focus => {
+        root.focus-changed(root.has-focus);
+    }
+    changed mouse-pressed => {
+        if (!root.mouse-pressed) {
+            root.drag-ticks = 0;
+            root.at-limit = false;
+            root.hold-ticks = 0;
+        }
+    }
+    function step-bytes() -> int {
+        return min(24, 4 + (root.hold-ticks / 4) * 4);
+    }
+    function clamp-scroll() {
+        root.scroll-x = !root.overflows
+            ? 0px
+            : max(0px, min(root.scroll-x, root.content-w - root.width + root.caret-margin));
+    }
+}

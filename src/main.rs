@@ -7,6 +7,7 @@ mod i18n;
 mod link_sync;
 mod paths;
 mod presets;
+mod search;
 mod service;
 mod settings;
 mod sort;

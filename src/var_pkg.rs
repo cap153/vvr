@@ -64,6 +64,11 @@ pub struct VarPackage {
     pub modified: Option<SystemTime>,
     /// meta.json 里声明的依赖（作者.包名.版本 / .latest / .min.N）。
     pub dependencies: Vec<String>,
+    /// 名称 / 作者的预计算拼音，搜索用；旧缓存会自动补齐。
+    #[serde(default)]
+    pub pinyin: crate::search::PinyinFields,
+    #[serde(default)]
+    pub creator_pinyin: crate::search::PinyinFields,
     pub preview: Option<Preview>,
     /// 缩略图缓存键：路径 + 大小 + 修改时间。
     pub key: u64,
@@ -90,8 +95,12 @@ pub fn scan_cached(root: &Path, cache: &std::collections::HashMap<u64, VarPackag
         .map(|path| {
             let key = cache_key(&path);
             match cache.get(&key) {
-                // 旧缓存没有修改时间：重新读一次，保证升级后第一次排序正确。
-                Some(pkg) if pkg.modified.is_some() => pkg.clone(),
+                // 旧缓存没有修改时间 / 拼音：重新补齐后再用。
+                Some(pkg) if pkg.modified.is_some() => {
+                    let mut pkg = pkg.clone();
+                    pkg.ensure_pinyin();
+                    pkg
+                }
                 _ => inspect_file(&path),
             }
         })
@@ -195,6 +204,8 @@ pub fn inspect_file(path: &Path) -> VarPackage {
         }
     }
 
+    let pinyin = crate::search::pinyin_fields(&package);
+    let creator_pinyin = crate::search::pinyin_fields(&creator);
     VarPackage {
         path: path.to_path_buf(),
         creator,
@@ -204,8 +215,22 @@ pub fn inspect_file(path: &Path) -> VarPackage {
         size,
         modified,
         dependencies,
+        pinyin,
+        creator_pinyin,
         preview,
         key,
+    }
+}
+
+impl VarPackage {
+    /// 补齐旧缓存里缺失的拼音字段（不重新打开 zip）。
+    pub fn ensure_pinyin(&mut self) {
+        if self.pinyin.full.is_empty() && !self.package.is_empty() {
+            self.pinyin = crate::search::pinyin_fields(&self.package);
+        }
+        if self.creator_pinyin.full.is_empty() && !self.creator.is_empty() {
+            self.creator_pinyin = crate::search::pinyin_fields(&self.creator);
+        }
     }
 }
 

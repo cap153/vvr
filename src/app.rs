@@ -70,6 +70,12 @@ struct State {
     scroll_memo: HashMap<(String, usize), f32>,
     /// 等卡片布局稳定后再应用到 ScrollView 的滚动位置。
     pending_scroll: Option<PendingScroll>,
+    /// 预览页搜索词 / 是否有有效搜索 / 当前完整命中。
+    search_text: String,
+    search_active: bool,
+    search_hits: Vec<SearchHit>,
+    /// 进入搜索前的普通页页码；清空搜索后回到原页。
+    search_return_page: Option<usize>,
     /// 勾选每变一次 +1：同步回来晚了也不要把旧粉框贴上去。
     selection_gen: u64,
     /// 设置页缩略图占用量的上次刷新时间。
@@ -152,6 +158,13 @@ struct PendingScroll {
     settle: bool,
 }
 
+/// 一条搜索命中：包或预设。
+#[derive(Clone)]
+struct SearchHit {
+    path: PathBuf,
+    preset: bool,
+}
+
 /// 封面选择器的一次会话。
 struct CoverPickerState {
     open: bool,
@@ -217,6 +230,33 @@ pub fn run() {
     ui.set_cover_page_size(cfg.page_size as i32);
     ui.set_game_index(cfg.game_index as i32);
 
+    // 鼠标左键按下状态：Slint 的 TextInput 拖选时会抓住鼠标，单行输入框的
+    // “拖选贴边持续滚动”只能靠外部回填这个状态。
+    {
+        use slint::winit_030::winit::event::{ElementState, MouseButton, WindowEvent};
+        use slint::winit_030::{EventResult, WinitWindowAccessor};
+        let ui_weak = ui.as_weak();
+        ui.window().on_winit_window_event(move |_, event| {
+            match event {
+                WindowEvent::MouseInput { state, button, .. }
+                    if *button == MouseButton::Left =>
+                {
+                    if let Some(ui) = ui_weak.upgrade() {
+                        ui.set_mouse_left_pressed(matches!(state, ElementState::Pressed));
+                    }
+                }
+                WindowEvent::Focused(false) => {
+                    if let Some(ui) = ui_weak.upgrade() {
+                        ui.set_mouse_left_pressed(false);
+                        ui.invoke_clear_name_tip();
+                    }
+                }
+                _ => {}
+            }
+            EventResult::Propagate
+        });
+    }
+
     let app = Rc::new(App {
         ui,
         st: RefCell::new(State {
@@ -229,6 +269,10 @@ pub fn run() {
             dep_paths: initial_dep_paths,
             scroll_memo: HashMap::new(),
             pending_scroll: None,
+            search_text: String::new(),
+            search_active: false,
+            search_hits: Vec::new(),
+            search_return_page: None,
             selection_gen: 0,
             thumb_usage_at: None,
             card_page: 0,
@@ -500,6 +544,10 @@ impl App {
 
         let a = self.clone();
         self.ui.on_card_toggle(move |i| a.toggle_card(i as usize));
+
+        let a = self.clone();
+        self.ui
+            .on_search_edited(move |text| a.search_edited(text.to_string()));
 
         let a = self.clone();
         self.ui.on_clear_selection(move || a.clear_selection());
@@ -1271,6 +1319,9 @@ impl App {
         } else if dropped_deps {
             remember_dep_paths(&mut st);
         }
+        if st.search_active {
+            self.refresh_search(&mut st);
+        }
         let selected = (st.selection.len() + st.preset_selection.len()) as i32;
         let cache = st.pkg_cache.clone();
         drop(st);
@@ -1451,6 +1502,9 @@ impl App {
                 }
                 // 重扫后的卡片重建会把 ScrollView 夹回顶部，先记下当前位置再恢复。
                 // 已有待恢复位置时不要读：那一刻 content-y 可能正是被夹出来的假 0。
+                if st.search_active {
+                    self.refresh_search(&mut st);
+                }
                 if updated && st.page == 1 && st.pending_scroll.is_none() {
                     save_cards_scroll(&self.ui, &mut st);
                     scroll_restore = cards_view_key(&st).map(|k| (k, st.card_page));
@@ -1575,6 +1629,9 @@ impl App {
                 remember_selection(&mut st);
             } else if dropped_deps {
                 remember_dep_paths(&mut st);
+            }
+            if st.search_active {
+                self.refresh_search(&mut st);
             }
         }
         {
@@ -1771,6 +1828,11 @@ impl App {
     }
 
     fn rebuild_cards(self: &Rc<Self>) {
+        self.ui.invoke_clear_name_tip();
+        if self.st.borrow().search_active {
+            self.rebuild_search_cards();
+            return;
+        }
         if self.st.borrow().preset_cat.is_some() {
             self.rebuild_preset_cards();
             return;
@@ -1802,6 +1864,10 @@ impl App {
             let cached = st.cache.get(&p.key).cloned();
             let has = cached.is_some();
             let (r, g, b) = p.kind.rgb();
+            let (tip_lines, tip_measure) =
+                build_tip_lines(&p.creator, &p.package, &[], &[], false, false);
+            let name_parts = text_parts(&[(p.package.clone(), false)]);
+            let creator_parts = text_parts(&[(format!("{}.", p.creator), false)]);
             cards.push(VarCard {
                 key: p.key.to_string().into(),
                 creator: p.creator.clone().into(),
@@ -1816,6 +1882,10 @@ impl App {
                 size_text: var_pkg::human_size(p.size).into(),
                 deps: p.dependencies.len() as i32,
                 preset: false,
+                name_parts,
+                creator_parts,
+                tip_lines,
+                tip_measure: tip_measure.into(),
             });
             st.key_index.insert(p.key, idx);
 
@@ -1880,6 +1950,9 @@ impl App {
         for (idx, p) in items[start..end].iter().enumerate() {
             let cached = st.cache.get(&p.key).cloned();
             let has = cached.is_some();
+            let (tip_lines, tip_measure) =
+                build_tip_lines("", &p.name, &[], &[], true, false);
+            let name_parts = text_parts(&[(p.name.clone(), false)]);
             cards.push(VarCard {
                 key: p.key.to_string().into(),
                 creator: "".into(),
@@ -1894,6 +1967,10 @@ impl App {
                 size_text: "".into(),
                 deps: p.deps.len() as i32,
                 preset: true,
+                name_parts,
+                creator_parts: Default::default(),
+                tip_lines,
+                tip_measure: tip_measure.into(),
             });
             st.key_index.insert(p.key, idx);
 
@@ -1935,12 +2012,282 @@ impl App {
         self.ui.set_preset_mode(true);
     }
 
+    fn search_edited(self: &Rc<Self>, text: String) {
+        {
+            let mut st = self.st.borrow_mut();
+            if st.search_text == text {
+                return;
+            }
+            // 进入/退出搜索都会换一整套卡片，先把当前视图的滚动位置和页码存下来。
+            save_cards_scroll(&self.ui, &mut st);
+            let was_active = st.search_active;
+            let old_page = st.card_page;
+            st.search_text = text;
+            self.refresh_search(&mut st);
+            if !was_active && st.search_active {
+                st.search_return_page = Some(old_page);
+                st.card_page = 0;
+            } else if was_active && !st.search_active {
+                st.card_page = st.search_return_page.take().unwrap_or(0);
+            } else if st.search_active {
+                st.card_page = 0;
+            } else {
+                // 搜索本来就是关闭状态（例如只输入了 “.”）：不要动普通页的页码。
+                st.card_page = old_page;
+            }
+        }
+        let search_active = self.st.borrow().search_active;
+        if search_active {
+            // 新查询从顶部开始，不要把上一次查询的滚动位置带过来。
+            self.st
+                .borrow_mut()
+                .scroll_memo
+                .insert((SEARCH_VIEW_KEY.to_string(), 0), 0.0);
+            self.scan_all_presets();
+        }
+        self.rebuild_cards();
+        let key = {
+            let st = self.st.borrow();
+            cards_view_key(&st)
+        };
+        if let Some(key) = key {
+            let page = self.st.borrow().card_page;
+            self.schedule_cards_scroll(key, page);
+        }
+    }
+
+    /// 重算命中：所有库的包 + 当前游戏全部预设；正在预览的文件夹 / 分类优先。
+    fn refresh_search(&self, st: &mut State) {
+        let terms = search_terms(&st.search_text);
+        st.search_active = !terms.is_empty();
+        st.search_hits.clear();
+        self.ui.set_search_active(st.search_active);
+        if !st.search_active {
+            return;
+        }
+        let mut hits: Vec<(bool, u16, String, PathBuf, bool)> = Vec::new();
+
+        // 包：当前正在看库目录时，本目录下的命中优先。
+        let package_context = st.preset_cat.is_none();
+        let current_dir = st.selected_dir.clone();
+        for p in &st.all {
+            if let Some(score) = package_search_score(p, &terms) {
+                let context = package_context
+                    && !current_dir.as_os_str().is_empty()
+                    && under(&p.path, &current_dir);
+                hits.push((
+                    context,
+                    score,
+                    p.package.clone(),
+                    p.path.clone(),
+                    false,
+                ));
+            }
+        }
+
+        // 预设：当前正在看某个分类时，本分类的命中优先。
+        let current_cat = st.preset_cat.clone();
+        let joined = terms.join(" ");
+        for (cat, items) in &st.presets {
+            let context = current_cat.as_deref() == Some(cat.as_str());
+            for item in items {
+                if let Some(score) =
+                    crate::search::score_ranked(&item.name, &item.pinyin, &joined, false)
+                {
+                    hits.push((
+                        context,
+                        score,
+                        item.name.clone(),
+                        item.vap.clone(),
+                        true,
+                    ));
+                }
+            }
+        }
+
+        hits.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| crate::sort::natural_cmp(&a.2, &b.2))
+                .then_with(|| a.3.cmp(&b.3))
+        });
+        st.search_hits = hits
+            .into_iter()
+            .map(|h| SearchHit {
+                path: h.3,
+                preset: h.4,
+            })
+            .collect();
+    }
+
+    fn rebuild_search_cards(self: &Rc<Self>) {
+        let mut st = self.st.borrow_mut();
+        st.key_index.clear();
+        let preset_mode = st.preset_cat.is_some();
+        let hl_query = search_terms(&st.search_text).join(" ");
+        let dot_hit = st.search_text.contains('.');
+        let page_size = st.settings.page_size.max(1) as usize;
+        let total = st.search_hits.len();
+        let page_count = total.div_ceil(page_size).max(1);
+        if st.card_page >= page_count {
+            st.card_page = page_count - 1;
+        }
+        let start = st.card_page * page_size;
+        let end = (start + page_size).min(total);
+        let page_hits: Vec<SearchHit> = st.search_hits[start..end].to_vec();
+        let mut cards = Vec::with_capacity(page_hits.len());
+        let mut jobs = Vec::new();
+
+        for (idx, hit) in page_hits.iter().enumerate() {
+            if hit.preset {
+                let Some(item) = st
+                    .presets
+                    .values()
+                    .flatten()
+                    .find(|p| p.vap == hit.path)
+                    .cloned()
+                else {
+                    continue;
+                };
+                let cached = st.cache.get(&item.key).cloned();
+                let has = cached.is_some();
+                let name_hl = mark_dot_hits(
+                    &crate::search::highlight_parts(&item.name, &item.pinyin, &hl_query),
+                    &st.search_text,
+                );
+                let name_parts = text_parts(&name_hl);
+                let (tip_lines, tip_measure) =
+                    build_tip_lines("", &item.name, &[], &name_hl, true, dot_hit);
+                cards.push(VarCard {
+                    key: item.key.to_string().into(),
+                    creator: "".into(),
+                    name: item.name.clone().into(),
+                    version: "".into(),
+                    kind: 0,
+                    badge_color: slint::Color::from_rgb_u8(0, 0, 0),
+                    selected: st.preset_selection.contains(&item.vap),
+                    dependency: false,
+                    has_preview: has,
+                    image: cached.unwrap_or_default(),
+                    size_text: "".into(),
+                    deps: item.deps.len() as i32,
+                    preset: true,
+                    name_parts,
+                    creator_parts: Default::default(),
+                    tip_lines,
+                    tip_measure: tip_measure.into(),
+                });
+                st.key_index.insert(item.key, idx);
+                if !has
+                    && !st.failed.contains(&item.key)
+                    && !st.pending.contains(&item.key)
+                    && let Some(image) = &item.image
+                {
+                    st.pending.insert(item.key);
+                    jobs.push(Job {
+                        key: item.key,
+                        var: item.vap.clone(),
+                        preview: Preview::File(image.clone()),
+                    });
+                }
+            } else {
+                let Some(p) = st.all.iter().find(|p| p.path == hit.path).cloned() else {
+                    continue;
+                };
+                let cached = st.cache.get(&p.key).cloned();
+                let has = cached.is_some();
+                let (r, g, b) = p.kind.rgb();
+                let name_hl = mark_dot_hits(
+                    &crate::search::highlight_parts(&p.package, &p.pinyin, &hl_query),
+                    &st.search_text,
+                );
+                let name_parts = text_parts(&name_hl);
+                let creator_hl = mark_dot_hits(
+                    &crate::search::highlight_parts(
+                        &p.creator,
+                        &p.creator_pinyin,
+                        &hl_query,
+                    ),
+                    &st.search_text,
+                );
+                let (tip_lines, tip_measure) = build_tip_lines(
+                    &p.creator,
+                    &p.package,
+                    &creator_hl,
+                    &name_hl,
+                    false,
+                    dot_hit,
+                );
+                let mut creator = creator_hl;
+                creator.push((".".to_string(), dot_hit));
+                cards.push(VarCard {
+                    key: p.key.to_string().into(),
+                    creator: p.creator.clone().into(),
+                    name: p.package.clone().into(),
+                    version: version_text(&p.version).into(),
+                    kind: p.kind.index(),
+                    badge_color: slint::Color::from_rgb_u8(r, g, b),
+                    selected: st.selection.contains(&p.path),
+                    dependency: st.dep_paths.contains(&crate::deps::path_key(&p.path)),
+                    has_preview: has,
+                    image: cached.unwrap_or_default(),
+                    size_text: var_pkg::human_size(p.size).into(),
+                    deps: p.dependencies.len() as i32,
+                    preset: false,
+                    name_parts,
+                    creator_parts: text_parts(&creator),
+                    tip_lines,
+                    tip_measure: tip_measure.into(),
+                });
+                st.key_index.insert(p.key, idx);
+                if !has
+                    && !st.failed.contains(&p.key)
+                    && !st.pending.contains(&p.key)
+                    && let Some(preview) = &p.preview
+                {
+                    st.pending.insert(p.key);
+                    jobs.push(Job {
+                        key: p.key,
+                        var: p.path.clone(),
+                        preview: preview.clone(),
+                    });
+                }
+            }
+        }
+
+        let shown = cards.len();
+        let selected = st.selection.len() + st.preset_selection.len();
+        let page_index = st.card_page + 1;
+        st.visible = st.search_hits.iter().map(|h| h.path.clone()).collect();
+        st.cards.set_vec(cards);
+        drop(st);
+
+        for job in jobs {
+            self.pool.submit(job);
+        }
+        self.ui.set_shown_count(shown as i32);
+        self.ui.set_total_count(total as i32);
+        self.ui.set_selected_count(selected as i32);
+        self.ui.set_page_size(page_size as i32);
+        self.ui.set_page_index(page_index as i32);
+        self.ui.set_page_count(page_count as i32);
+        self.ui.set_page_tokens(ModelRc::from(Rc::new(VecModel::from(page_tokens(
+            page_index,
+            page_count,
+        )))));
+        self.ui.set_preset_mode(preset_mode);
+    }
+
     fn go_page(self: &Rc<Self>, page: i32) {
         let (page, current, key) = {
             let st = self.st.borrow();
-            let total = match &st.preset_cat {
-                Some(key) => st.presets.get(key).map_or(0, |v| v.len()),
-                None => st.visible.len(),
+            let total = if st.search_active {
+                st.search_hits.len()
+            } else {
+                match &st.preset_cat {
+                    Some(key) => st.presets.get(key).map_or(0, |v| v.len()),
+                    None => st.visible.len(),
+                }
             };
             let page_size = st.settings.page_size.max(1) as usize;
             let page_count = total.div_ceil(page_size).max(1);
@@ -2008,7 +2355,11 @@ impl App {
             save_cards_scroll(&self.ui, &mut st);
             st.selected_dir = dir;
             st.preset_cat = None;
+            if st.search_active {
+                st.search_return_page = None;
+            }
             st.card_page = 0;
+            self.refresh_search(&mut st);
             remember_nav(&mut st);
         }
         self.rebuild_tree();
@@ -2033,12 +2384,16 @@ impl App {
             save_cards_scroll(&self.ui, &mut st);
             if rescan {
                 if st.page == 1 {
-                    restore = Some((format!("preset:{key}"), st.card_page));
+                    restore = cards_view_key(&st).map(|k| (k, st.card_page));
                 }
             } else {
                 st.preset_cat = Some(key.clone());
+                if st.search_active {
+                    st.search_return_page = None;
+                }
                 st.card_page = 0;
-                restore = Some((format!("preset:{key}"), 0));
+                self.refresh_search(&mut st);
+                restore = cards_view_key(&st).map(|k| (k, st.card_page));
             }
         }
         self.ensure_presets(&key, rescan);
@@ -2102,6 +2457,10 @@ impl App {
             st.preset_gen = st.preset_gen.wrapping_add(1);
             st.scroll_memo.clear();
             st.pending_scroll = None;
+            st.search_return_page = None;
+            if st.search_active {
+                self.refresh_search(&mut st);
+            }
         }
         self.scan_all_presets();
     }
@@ -2126,7 +2485,11 @@ impl App {
         let Some(path) = st.visible.get(offset + idx).cloned() else {
             return;
         };
-        let preset = st.preset_cat.is_some();
+        let preset = st
+            .cards
+            .row_data(idx)
+            .map(|card| card.preset)
+            .unwrap_or_else(|| st.preset_cat.is_some());
         let selected = if preset {
             if st.preset_selection.remove(&path) {
                 false
@@ -2894,12 +3257,13 @@ fn scan_roots(
         .values()
         .filter(|p| roots.iter().any(|(_, r)| under(&p.path, r)))
         .map(|p| {
-            // 旧版本缓存没有修改时间：这里补读一次，否则升级后按时间排序全失效。
-            let pkg = if p.modified.is_none() {
+            // 旧版本缓存没有修改时间 / 拼音：这里补齐，避免按时间排序或搜索失效。
+            let mut pkg = if p.modified.is_none() {
                 var_pkg::inspect_file(&p.path)
             } else {
                 p.clone()
             };
+            pkg.ensure_pinyin();
             (pkg.path.clone(), pkg)
         })
         .collect();
@@ -2988,11 +3352,12 @@ fn apply_usn_changes(
             }
         } else if is_var(&path) && path.is_file() {
             let key = var_pkg::cache_key(&path);
-            let pkg = cache
+            let mut pkg = cache
                 .get(&key)
                 .filter(|p| p.modified.is_some())
                 .cloned()
                 .unwrap_or_else(|| var_pkg::inspect_file(&path));
+            pkg.ensure_pinyin();
             // 同一个文件可能因为大小写差异以另一个 key 留在缓存里。
             remove_paths(map, std::slice::from_ref(&pkg.path), &[]);
             map.insert(pkg.path.clone(), pkg);
@@ -3225,8 +3590,222 @@ fn card_order(a: &VarPackage, b: &VarPackage) -> std::cmp::Ordering {
         .then_with(|| a.path.cmp(&b.path))
 }
 
-/// 当前卡片视图的稳定键：预设分类或库目录。
+/// 搜索命中片段 → Slint 文本段；命中段统一显示粉色。
+fn text_parts(parts: &[(String, bool)]) -> ModelRc<TextPart> {
+    let rows: Vec<TextPart> = parts
+        .iter()
+        .map(|(text, hit)| TextPart {
+            text: text.clone().into(),
+            hl: if *hit { 1 } else { 0 },
+        })
+        .collect();
+    ModelRc::from(Rc::new(VecModel::from(rows)))
+}
+
+/// 名称条浮层的逐行分段：作者普通紫、名称普通白、搜索命中粉。
+fn build_tip_lines(
+    creator: &str,
+    name: &str,
+    creator_parts: &[(String, bool)],
+    name_parts: &[(String, bool)],
+    preset: bool,
+    dot_hit: bool,
+) -> (ModelRc<TipLine>, String) {
+    let mut parts: Vec<(String, u8)> = Vec::new();
+    if !preset {
+        if creator_parts.is_empty() {
+            if !creator.is_empty() {
+                parts.push((creator.to_string(), 2));
+            }
+        } else {
+            for (text, hit) in creator_parts {
+                parts.push((text.clone(), if *hit { 1 } else { 2 }));
+            }
+        }
+        parts.push((".".to_string(), if dot_hit { 1 } else { 2 }));
+    }
+    if name_parts.is_empty() {
+        if !name.is_empty() {
+            parts.push((name.to_string(), 0));
+        }
+    } else {
+        for (text, hit) in name_parts {
+            parts.push((text.clone(), if *hit { 1 } else { 0 }));
+        }
+    }
+
+    const BUDGET: f32 = 300.0;
+    let chars: Vec<(char, u8)> = parts
+        .iter()
+        .flat_map(|(text, hl)| text.chars().map(move |c| (c, *hl)))
+        .collect();
+    if chars.is_empty() {
+        return (Default::default(), String::new());
+    }
+
+    let breakable = |c: char| -> bool {
+        if c.is_ascii() {
+            matches!(
+                c,
+                ' ' | '\t'
+                    | '-'
+                    | '_'
+                    | '/'
+                    | '\\'
+                    | ','
+                    | ';'
+                    | ')'
+                    | ']'
+                    | '}'
+                    | '+'
+                    | '&'
+                    | '='
+                    | '~'
+                    | '|'
+            )
+        } else {
+            true
+        }
+    };
+    let char_w = |c: char| -> f32 {
+        if c.is_ascii() {
+            if c == ' ' { 3.2 } else { 6.8 }
+        } else {
+            12.0
+        }
+    };
+
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let mut used = 0.0f32;
+        let mut j = 0usize;
+        let mut last_break = 0usize;
+        while i + j < chars.len() {
+            let c = chars[i + j].0;
+            if j > 0 && used + char_w(c) > BUDGET {
+                break;
+            }
+            used += char_w(c);
+            j += 1;
+            if breakable(c) {
+                last_break = j;
+            }
+        }
+        let rest_fits = i + j >= chars.len();
+        let take = if rest_fits {
+            j
+        } else if last_break > 0 {
+            last_break
+        } else {
+            j.max(1)
+        };
+        let mut end = (i + take).min(chars.len());
+        while end > i && chars[end - 1].0.is_whitespace() {
+            end -= 1;
+        }
+        if end > i {
+            ranges.push((i, end));
+        }
+        i += take;
+        while i < chars.len() && chars[i].0.is_whitespace() {
+            i += 1;
+        }
+    }
+
+    let mut lines = Vec::new();
+    let mut measure = String::new();
+    let mut max_w = 0.0f32;
+    for (start, end) in ranges {
+        let mut grouped: Vec<(String, i32)> = Vec::new();
+        let mut width = 0.0f32;
+        for &(c, hl) in &chars[start..end] {
+            width += char_w(c);
+            match grouped.last_mut() {
+                Some((text, part_hl)) if *part_hl == hl as i32 => text.push(c),
+                _ => grouped.push((c.to_string(), hl as i32)),
+            }
+        }
+        if width > max_w {
+            max_w = width;
+            measure = chars[start..end].iter().map(|(c, _)| *c).collect();
+        }
+        let row: Vec<TextPart> = grouped
+            .into_iter()
+            .map(|(text, hl)| TextPart {
+                text: text.into(),
+                hl,
+            })
+            .collect();
+        lines.push(TipLine {
+            parts: ModelRc::from(Rc::new(VecModel::from(row))),
+        });
+    }
+    (
+        ModelRc::from(Rc::new(VecModel::from(lines))),
+        measure,
+    )
+}
+
+/// 搜索词：空格和 `.` 都当分隔符；`作者.包名` 或末尾多打的点都能正常搜。
+fn search_terms(text: &str) -> Vec<String> {
+    text.split(|c: char| c.is_whitespace() || c == '.')
+        .filter(|part| !part.is_empty())
+        .map(|part| part.to_string())
+        .collect()
+}
+
+/// 查询里带 `.` 时，把文本里的点也标成命中（和分隔符点保持一致）。
+fn mark_dot_hits(parts: &[(String, bool)], query: &str) -> Vec<(String, bool)> {
+    if !query.contains('.') {
+        return parts.to_vec();
+    }
+    let mut out = Vec::new();
+    for (text, hit) in parts {
+        let mut cur = String::new();
+        for ch in text.chars() {
+            if ch == '.' {
+                if !cur.is_empty() {
+                    out.push((std::mem::take(&mut cur), *hit));
+                }
+                out.push((".".to_string(), true));
+            } else {
+                cur.push(ch);
+            }
+        }
+        if !cur.is_empty() {
+            out.push((cur, *hit));
+        }
+    }
+    out
+}
+
+/// 包的搜索分：名称和作者各自算分，取较高的一档（命中段都显示粉色）。
+fn package_search_score(p: &VarPackage, terms: &[String]) -> Option<u16> {
+    let first = terms.first()?;
+    if terms.len() == 1 {
+        let name = crate::search::score_ranked(&p.package, &p.pinyin, first, false);
+        let creator =
+            crate::search::score_ranked(&p.creator, &p.creator_pinyin, first, false);
+        return name.max(creator);
+    }
+    let mut worst = u16::MAX;
+    for word in terms {
+        let name = crate::search::score_ranked(&p.package, &p.pinyin, word, false);
+        let creator = crate::search::score_ranked(&p.creator, &p.creator_pinyin, word, false);
+        let tier = name.max(creator)?;
+        worst = worst.min(tier);
+    }
+    Some(worst)
+}
+
+const SEARCH_VIEW_KEY: &str = "search";
+
+/// 当前卡片视图的稳定键：搜索、预设分类或库目录。
 fn cards_view_key(st: &State) -> Option<String> {
+    if st.search_active {
+        return Some(SEARCH_VIEW_KEY.to_string());
+    }
     if let Some(cat) = &st.preset_cat {
         return Some(format!("preset:{cat}"));
     }
@@ -3547,20 +4126,20 @@ fn forget_dep_paths(st: &mut State) {
 
 /// 把当前页卡片的勾选状态从 selection 同步回来，不重建模型、不影响滚动位置。
 fn refresh_selected_cards(st: &mut State) {
-    let preset = st.preset_cat.is_some();
     let offset = st.card_page * st.settings.page_size as usize;
     for i in 0..st.cards.row_count() {
         let Some(path) = st.visible.get(offset + i).cloned() else {
             break;
         };
-        let selected = if preset {
+        let Some(mut card) = st.cards.row_data(i) else {
+            continue;
+        };
+        let selected = if card.preset {
             st.preset_selection.contains(&path)
         } else {
             st.selection.contains(&path)
         };
-        if let Some(mut card) = st.cards.row_data(i)
-            && card.selected != selected
-        {
+        if card.selected != selected {
             card.selected = selected;
             st.cards.set_row_data(i, card);
         }
@@ -3680,6 +4259,13 @@ mod tests {
     }
 
     #[test]
+    fn search_terms_split_creator_dots_and_trailing_dot() {
+        assert_eq!(search_terms("Snow."), vec!["Snow"]);
+        assert_eq!(search_terms("frk.snow"), vec!["frk", "snow"]);
+        assert!(search_terms(".").is_empty());
+    }
+
+    #[test]
     fn thumbnail_cache_controls_align_with_row() {
         use i_slint_backend_testing::ElementHandle;
 
@@ -3764,6 +4350,10 @@ mod tests {
                 size_text: "".into(),
                 deps: 0,
                 preset: false,
+                name_parts: Default::default(),
+                creator_parts: Default::default(),
+                tip_lines: Default::default(),
+                tip_measure: String::new().into(),
             })
             .collect();
         ui.set_cards(ModelRc::from(Rc::new(VecModel::from(cards))));
@@ -3810,6 +4400,37 @@ mod tests {
         ui.set_cover_open(true);
         let snap = ui.window().take_snapshot().expect("cover picker snapshot");
         assert!(snap.width() > 0 && snap.height() > 0);
+
+        // 搜索态卡片：名称粉色命中 + 作者紫色命中都能渲染。
+        ui.set_cover_open(false);
+        ui.set_search_text("snow".into());
+        ui.set_search_active(true);
+        ui.set_cards(ModelRc::from(Rc::new(VecModel::from(vec![VarCard {
+            key: "search".into(),
+            creator: "FRK".into(),
+            name: "Snow".into(),
+            version: "v1".into(),
+            kind: 5,
+            badge_color: slint::Color::from_rgb_u8(0, 0, 0),
+            selected: false,
+            dependency: false,
+            has_preview: false,
+            image: slint::Image::default(),
+            size_text: "1 MB".into(),
+            deps: 1,
+            preset: false,
+            name_parts: text_parts(&[("Snow".to_string(), true)]),
+            creator_parts: text_parts(
+                &[("FRK".to_string(), true), (".".to_string(), false)],
+            ),
+            tip_lines: Default::default(),
+            tip_measure: String::new().into(),
+        }]))));
+        ui.set_total_count(1);
+        ui.set_shown_count(1);
+        let snap = ui.window().take_snapshot().expect("search card snapshot");
+        assert!(snap.width() > 0 && snap.height() > 0);
+        assert_eq!(ui.get_search_text().as_str(), "snow");
     }
 
     #[test]

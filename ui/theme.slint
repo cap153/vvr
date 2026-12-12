@@ -26,6 +26,17 @@ export global Theme {
     out property <string> symbol-font-family: "Segoe UI Symbol";
 }
 
+/// 一段带搜索命中的文本：hl 0=普通 / 1=搜索命中（粉）/ 2=作者普通（紫）。
+export struct TextPart {
+    text: string,
+    hl: int,
+}
+
+/// 文件名浮层的一行。
+export struct TipLine {
+    parts: [TextPart],
+}
+
 export struct VarCard {
     key: string,
     creator: string,
@@ -41,6 +52,12 @@ export struct VarCard {
     deps: int,
     /// 人物预设：只显示名字和依赖数，不显示作者/版本/大小；可勾选后同步其引用的包。
     preset: bool,
+    /// 搜索高亮分段；普通视图也填单段，统一用于截断测量。
+    name-parts: [TextPart],
+    creator-parts: [TextPart],
+    /// 名称条悬停浮层的逐行内容与最长一行原文（给 Slint 实测宽度）。
+    tip-lines: [TipLine],
+    tip-measure: string,
 }
 
 export struct TreeRow {

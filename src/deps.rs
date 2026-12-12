@@ -310,6 +310,8 @@ mod tests {
             size: 0,
             modified: None,
             dependencies: deps.iter().map(|s| s.to_string()).collect(),
+            pinyin: Default::default(),
+            creator_pinyin: Default::default(),
             preview: None,
             key: 0,
         }

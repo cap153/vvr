@@ -26,6 +26,7 @@ image = { version = "0.25", default-features = false, features = [
 ] }
 rfd = "0.15"
 raw-window-handle = "0.6"
+pinyin = { version = "0.10", features = ["plain", "heteronym"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [

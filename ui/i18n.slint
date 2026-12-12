@@ -93,6 +93,21 @@ export global I18n {
         ? "换一个库看看"
         : "Try another library";
 
+    out property <string> search_placeholder: zh
+        ? "搜索名称 / 拼音"
+        : "Search name / pinyin";
+    out property <string> search_empty: zh ? "没有匹配的结果" : "No matching results";
+    out property <string> search_empty_hint: zh
+        ? "试试包名、作者或拼音"
+        : "Try a package name, creator, or pinyin";
+
+    out property <string> undo: zh ? "撤销" : "Undo";
+    out property <string> redo: zh ? "重做" : "Redo";
+    out property <string> cut: zh ? "剪切" : "Cut";
+    out property <string> copy: zh ? "复制" : "Copy";
+    out property <string> paste: zh ? "粘贴" : "Paste";
+    out property <string> select_all: zh ? "全选" : "Select all";
+
     out property <string> game_body: zh ? "游戏路径" : "Game path";
     out property <string> game_none: zh ? "尚未添加游戏路径" : "No game path yet";
     out property <string> auto_deps: zh ? "自动带上依赖" : "Include dependencies";
@@ -170,6 +185,12 @@ export global I18n {
         return zh
             ? "共 " + total + " 张预览 · 当前显示 " + shown
             : (total == 1 ? "1 preview" : total + " previews") + " · showing " + shown;
+    }
+
+    public pure function search_total_shown(total: int, shown: int) -> string {
+        return zh
+            ? "共 " + total + " 个结果 · 当前显示 " + shown
+            : (total == 1 ? "1 result" : total + " results") + " · showing " + shown;
     }
 
     public pure function page_size_text(size: int) -> string {

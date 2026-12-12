@@ -3,10 +3,15 @@ import { I18n } from "i18n.slint";
 
 export component VarCardView inherits Rectangle {
     in property <VarCard> card;
+    /// 卡片在当前页模型里的下标，供窗口层读取 tip-lines。
+    in property <int> card-index;
     private property <bool> hover: false;
+    private property <bool> name-overflow: name-measure.preferred-width > name-layout.width + 1px;
 
     callback clicked();
     callback toggled();
+    /// 悬停名称条：index 用于窗口层取该卡片的浮层内容。
+    callback name-hover(index: int, x: length, y: length, w: length, h: length, show: bool);
 
     background: hover ? Theme.card-bg-hover : Theme.card-bg;
     border-radius: Theme.radius;
@@ -94,7 +99,7 @@ export component VarCardView inherits Rectangle {
             }
         }
 
-        Rectangle {
+        name-area := Rectangle {
             background: transparent;
 
             VerticalLayout {
@@ -104,27 +109,40 @@ export component VarCardView inherits Rectangle {
                 padding-right: 11px;
                 spacing: 3px;
 
-                HorizontalLayout {
+                name-row := HorizontalLayout {
                     min-width: 0px;
                     spacing: 1px;
 
-                    if (!card.preset) : Text {
-                        min-width: 0px;
-                        text: card.creator + ".";
-                        color: Theme.creator;
-                        font-size: 13px;
-                        font-weight: 700;
-                        vertical-alignment: center;
+                    if (!card.preset && card.creator-parts.length > 0) : HorizontalLayout {
+                        spacing: 0px;
+
+                        for part[i] in card.creator-parts : Text {
+                            min-width: self.preferred-width;
+                            max-width: self.preferred-width;
+                            height: 100%;
+                            text: part.text;
+                            color: part.hl == 1 ? Theme.dependency : Theme.creator;
+                            font-size: 13px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
                     }
 
-                    Text {
+                    name-layout := HorizontalLayout {
                         min-width: 0px;
                         horizontal-stretch: 1;
-                        text: card.name;
-                        color: Theme.text;
-                        font-size: 13px;
-                        overflow: elide;
-                        vertical-alignment: center;
+                        spacing: 0px;
+
+                        for part[i] in card.name-parts : Text {
+                            min-width: i == card.name-parts.length - 1 ? 0px : self.preferred-width;
+                            max-width: self.preferred-width;
+                            height: 100%;
+                            text: part.text;
+                            color: part.hl == 1 ? Theme.dependency : Theme.text;
+                            font-size: 13px;
+                            overflow: elide;
+                            vertical-alignment: center;
+                        }
                     }
                 }
 
@@ -165,6 +183,36 @@ export component VarCardView inherits Rectangle {
                 changed has-hover => { root.hover = self.has-hover; }
                 clicked => { root.clicked(); }
             }
+
+            // 只有名称行本身悬停才弹完整名称；下面的版本/大小行不触发。
+            name-hover-ta := TouchArea {
+                x: 11px;
+                y: 4px;
+                width: parent.width - 22px;
+                height: name-row.height;
+
+                changed has-hover => {
+                    root.hover = self.has-hover;
+                    let show = self.has-hover && root.name-overflow;
+                    root.name-hover(
+                        root.card-index,
+                        name-area.absolute-position.x,
+                        name-area.absolute-position.y,
+                        name-area.width,
+                        name-area.height,
+                        show
+                    );
+                }
+                clicked => { root.clicked(); }
+            }
         }
+    }
+
+    // 隐藏测量：高亮分段名称的完整自然宽度。
+    name-measure := Text {
+        visible: false;
+        text: card.name;
+        font-size: 13px;
+        wrap: no-wrap;
     }
 }

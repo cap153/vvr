@@ -47,6 +47,8 @@ pub struct PresetItem {
     pub key: u64,
     /// 预设文件的修改时间；卡片按它最新在前排序。
     pub modified: Option<SystemTime>,
+    /// 名称的预计算拼音，搜索用。
+    pub pinyin: crate::search::PinyinFields,
     /// `.vap` 里引用的包（作者.包名.版本），已去重排序。
     pub deps: Vec<String>,
 }
@@ -86,13 +88,16 @@ pub fn scan(dir: &Path) -> Vec<PresetItem> {
             let image = images.get(&asset_key(&vap)).map(|(_, path)| path.clone());
             let key = crate::var_pkg::cache_key(image.as_deref().unwrap_or(&vap));
             let modified = std::fs::metadata(&vap).ok().and_then(|m| m.modified().ok());
+            let name = preset_name(&stem);
+            let pinyin = crate::search::pinyin_fields(&name);
             let deps = read_dependencies(&vap);
             PresetItem {
-                name: preset_name(&stem),
+                name,
                 vap,
                 image,
                 key,
                 modified,
+                pinyin,
                 deps,
             }
         })

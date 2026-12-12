@@ -1,8 +1,9 @@
 import { ScrollView } from "std-widgets.slint";
-import { Theme, VarCard, TreeRow, LibraryRow, CoverOption, ToolButton, TabButton } from "theme.slint";
+import { Theme, VarCard, TreeRow, LibraryRow, CoverOption, TipLine, ToolButton, TabButton } from "theme.slint";
 import { VarCardView } from "var_card.slint";
 import { TreeRowView } from "tree_row.slint";
 import { LibDialog, DeleteDialog } from "dialog.slint";
+import { SingleLineEdit } from "single_line_edit.slint";
 import { I18n } from "i18n.slint";
 export { I18n } from "i18n.slint";
 import { SettingsPage } from "settings_page.slint";
@@ -558,6 +559,46 @@ export component MainWindow inherits Window {
     in property <int> cover-shown: 0;
     /// 预览页正在看人物预设（而不是库目录）。
     in property <bool> preset-mode: false;
+    /// 预览页名称搜索：输入内容和是否有有效结果条件。
+    in-out property <string> search-text: "";
+    in property <bool> search-active: false;
+    /// 鼠标左键按下状态（Rust 从 winit 回填），供单行输入框做拖选贴边滚动。
+    in-out property <bool> mouse-left-pressed: false;
+    /// 名称条完整名称浮层（窗口层绘制，避免被卡片裁切）。
+    private property <string> name-tip-owner: "";
+    private property <[TipLine]> name-tip-lines: [];
+    private property <string> name-tip-measure: "";
+    private property <length> name-tip-ax: 0px;
+    private property <length> name-tip-ay: 0px;
+    private property <length> name-tip-aw: 0px;
+    private property <length> name-tip-ah: 0px;
+    private property <length> name-tip-w: Math.min(
+        Math.max(name-tip-measure-text.preferred-width + 18px, 160px),
+        root.width - 16px
+    );
+    private property <length> name-tip-h: root.name-tip-lines.length * 18px + 12px;
+    private property <length> name-tip-x: Math.max(
+        8px,
+        Math.min(
+            root.width - root.name-tip-w - 8px,
+            root.name-tip-ax + root.name-tip-aw / 2 - root.name-tip-w / 2
+        )
+    );
+    /// 文件名浮层从名称条位置向下展开；底部放不下时整体上移，顶边至少留 56px。
+    private property <length> name-tip-y: Math.max(
+        56px,
+        Math.min(root.name-tip-ay, root.height - root.name-tip-h - 8px)
+    );
+    changed page => {
+        if (root.page != 1) {
+            root.name-tip-lines = [];
+            root.name-tip-owner = "";
+        }
+    }
+    changed cards => {
+        root.name-tip-lines = [];
+        root.name-tip-owner = "";
+    }
     /// 卡片列表当前纵向滚动偏移（正数向下），Rust 切换视图时读取。
     out property <length> cards-scroll-pos: 0px;
     /// 要给卡片列表恢复的滚动位置；Rust 改一次 token 触发一次应用。
@@ -638,6 +679,13 @@ export component MainWindow inherits Window {
     callback card-click(index: int);
     callback card-toggle(index: int);
     callback clear-selection();
+    callback search-edited(text: string);
+
+    /// 卡片模型要重建时由 Rust 调用，避免悬停浮层停在旧内容上。
+    public function clear-name-tip() {
+        root.name-tip-lines = [];
+        root.name-tip-owner = "";
+    }
 
     callback cover-click(index: int);
     callback cover-close();
@@ -690,6 +738,97 @@ export component MainWindow inherits Window {
                     color: #c9a227;
                     font-size: 12px;
                     vertical-alignment: center;
+                }
+
+                if (root.page == 1) : Rectangle {
+                    width: 230px;
+                    height: 28px;
+                    border-radius: 7px;
+                    background: Theme.input-bg;
+                    border-width: 1px;
+                    border-color: search-input.has-focus ? Theme.accent : Theme.card-border;
+
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 6px;
+                        spacing: 4px;
+
+                        Text {
+                            text: "⌕";
+                            color: Theme.text-dim;
+                            font-family: Theme.symbol-font-family;
+                            font-size: 13px;
+                            vertical-alignment: center;
+                        }
+
+                        search-input := SingleLineEdit {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            height: 100%;
+                            text <=> root.search-text;
+                            font-size: 12px;
+                            text-color: Theme.text;
+                            selection-background: Theme.accent;
+                            selection-foreground: Theme.accent-text;
+                            mouse-pressed: root.mouse-left-pressed;
+                            text-changed(t) => { root.search-edited(t); }
+                            key-pressed(event) => {
+                                if (event.text == Key.Escape) {
+                                    root.search-text = "";
+                                    root.search-edited("");
+                                    return accept;
+                                }
+                                return reject;
+                            }
+                        }
+
+                        if (root.search-text != "") : Rectangle {
+                            width: 16px;
+                            height: 100%;
+                            background: transparent;
+
+                            clear-box := Rectangle {
+                                width: 16px;
+                                height: 16px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 4px;
+                                background: clear-search.has-hover ? Theme.close-hover : transparent;
+
+                                Path {
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    width: 8px;
+                                    height: 8px;
+                                    viewbox-width: 10;
+                                    viewbox-height: 10;
+                                    stroke: clear-search.has-hover ? #ffffff : Theme.text-dim;
+                                    stroke-width: 1.15px;
+                                    stroke-line-cap: round;
+                                    commands: "M 1.2 1.2 L 8.8 8.8 M 8.8 1.2 L 1.2 8.8";
+                                }
+
+                                clear-search := TouchArea {
+                                    width: 100%;
+                                    height: 100%;
+                                    clicked => {
+                                        root.search-text = "";
+                                        root.search-edited("");
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (root.search-text == "") : Text {
+                        x: 30px;
+                        width: parent.width - 38px;
+                        height: 100%;
+                        text: I18n.search_placeholder;
+                        color: Theme.text-disabled;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
                 }
             }
         }
@@ -959,24 +1098,28 @@ export component MainWindow inherits Window {
                             spacing: 8px;
 
                             Text {
-                                text: root.preset-mode
-                                    ? (root.has-games ? I18n.preset_empty : I18n.game_none)
-                                    : (root.libraries.length == 0
-                                        ? I18n.no_libraries
-                                        : (root.status-code == 1 ? I18n.scanning
-                                        : (root.status-code == 2 ? I18n.folder_missing
-                                        : I18n.pick_library)));
+                                text: root.search-active
+                                    ? I18n.search_empty
+                                    : (root.preset-mode
+                                        ? (root.has-games ? I18n.preset_empty : I18n.game_none)
+                                        : (root.libraries.length == 0
+                                            ? I18n.no_libraries
+                                            : (root.status-code == 1 ? I18n.scanning
+                                            : (root.status-code == 2 ? I18n.folder_missing
+                                            : I18n.pick_library))));
                                 color: Theme.text-dim;
                                 font-size: 14px;
                                 horizontal-alignment: center;
                             }
 
                             Text {
-                                text: root.preset-mode
-                                    ? (root.has-games ? I18n.preset_hint : I18n.preset_no_game_hint)
-                                    : (root.libraries.length == 0
-                                        ? I18n.to_library_hint
-                                        : I18n.pick_root_hint);
+                                text: root.search-active
+                                    ? I18n.search_empty_hint
+                                    : (root.preset-mode
+                                        ? (root.has-games ? I18n.preset_hint : I18n.preset_no_game_hint)
+                                        : (root.libraries.length == 0
+                                            ? I18n.to_library_hint
+                                            : I18n.pick_root_hint));
                                 color: Theme.text-disabled;
                                 font-size: 12px;
                                 horizontal-alignment: center;
@@ -1002,8 +1145,28 @@ export component MainWindow inherits Window {
                                     max-width: preview.card-w;
                                     height: preview.card-w + 52px;
                                     card: root.cards[i];
+                                    card-index: i;
                                     clicked => { root.card-click(i); }
                                     toggled => { root.card-toggle(i); }
+                                    name-hover(idx, x, y, w, h, show) => {
+                                        if (idx >= 0 && idx < root.cards.length) {
+                                            if (show) {
+                                                root.name-tip-owner = root.cards[idx].key;
+                                                root.name-tip-lines = root.cards[idx].tip-lines;
+                                                root.name-tip-measure = root.cards[idx].tip-measure;
+                                                root.name-tip-ax = x;
+                                                root.name-tip-ay = y;
+                                                root.name-tip-aw = w;
+                                                root.name-tip-ah = h;
+                                            } else if (root.name-tip-owner == root.cards[idx].key) {
+                                                root.name-tip-lines = [];
+                                                root.name-tip-owner = "";
+                                            }
+                                        } else {
+                                            root.name-tip-lines = [];
+                                            root.name-tip-owner = "";
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1068,9 +1231,11 @@ export component MainWindow inherits Window {
                         spacing: 8px;
 
                         if (root.width > 760px) : Text {
-                            text: root.preset-mode
-                                ? I18n.preset_total_shown(root.total-count, root.shown-count)
-                                : I18n.total_shown(root.total-count, root.shown-count);
+                            text: root.search-active
+                                ? I18n.search_total_shown(root.total-count, root.shown-count)
+                                : (root.preset-mode
+                                    ? I18n.preset_total_shown(root.total-count, root.shown-count)
+                                    : I18n.total_shown(root.total-count, root.shown-count));
                             color: Theme.text-dim;
                             font-size: 11px;
                             vertical-alignment: center;
@@ -1161,6 +1326,49 @@ export component MainWindow inherits Window {
             add_game => { root.add-game(); }
             edit_game(i) => { root.edit-game(i); }
             delete_game(i) => { root.delete-game(i); }
+        }
+    }
+
+    // 最长一行交给 Slint 实测（英文按字符估算会偏宽，导致右侧空白）。
+    name-tip-measure-text := Text {
+        visible: false;
+        text: root.name-tip-measure;
+        font-size: 12px;
+        wrap: no-wrap;
+    }
+
+    // 悬停名称条：按 Rove 中/大/超大图标视图的文件名浮层显示完整作者/名称。
+    if (root.page == 1 && root.name-tip-lines.length > 0) : Rectangle {
+        x: root.name-tip-x;
+        y: root.name-tip-y;
+        width: root.name-tip-w;
+        height: root.name-tip-h;
+        border-radius: 7px;
+        border-width: 1px;
+        border-color: Theme.card-border;
+        background: Theme.card-bg;
+        drop-shadow-blur: 12px;
+        drop-shadow-color: #00000066;
+        drop-shadow-offset-y: 3px;
+        z: 120;
+
+        for line[i] in root.name-tip-lines : HorizontalLayout {
+            x: 9px;
+            y: 6px + i * 18px;
+            width: parent.width - 18px;
+            height: 18px;
+            spacing: 0px;
+
+            for part in line.parts : Text {
+                width: self.preferred-width;
+                height: 100%;
+                text: part.text;
+                color: part.hl == 1
+                    ? Theme.dependency
+                    : (part.hl == 2 ? Theme.creator : Theme.text);
+                font-size: 12px;
+                vertical-alignment: center;
+            }
         }
     }
 

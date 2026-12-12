@@ -66,6 +66,10 @@ struct State {
     selection: HashSet<PathBuf>,
     /// 点击同步后算出来的依赖包（按大小写不敏感的路径去重），只用于画粉框。
     dep_paths: HashSet<String>,
+    /// 每个「视图 + 页码」的卡片滚动位置，切换目录/预设分类后各自恢复。
+    scroll_memo: HashMap<(String, usize), f32>,
+    /// 等卡片布局稳定后再应用到 ScrollView 的滚动位置。
+    pending_scroll: Option<PendingScroll>,
     /// 勾选每变一次 +1：同步回来晚了也不要把旧粉框贴上去。
     selection_gen: u64,
     /// 设置页缩略图占用量的上次刷新时间。
@@ -134,6 +138,14 @@ struct SyncFinish {
     selection_gen: u64,
 }
 
+/// 一次待执行的滚动位置恢复。`settle` 让它在卡片布局完成后的下一拍再生效。
+struct PendingScroll {
+    key: String,
+    page: usize,
+    y: f32,
+    settle: bool,
+}
+
 struct App {
     ui: MainWindow,
     st: RefCell<State>,
@@ -149,6 +161,7 @@ pub fn run() {
     crate::thumbs::set_budget_bytes(cfg.thumb_cache_mb as u64 * 1024 * 1024);
     let initial_selection = load_selection(&cfg);
     let initial_preset_selection = load_preset_selection(&cfg);
+    let initial_dep_paths = load_dep_paths(&cfg);
     let initial_page = cfg.last_page.min(2) as i32;
     let initial_dir = PathBuf::from(&cfg.last_dir);
     let initial_expanded: HashSet<PathBuf> = cfg
@@ -189,7 +202,9 @@ pub fn run() {
             selected_dir: initial_dir,
             visible: Vec::new(),
             selection: initial_selection,
-            dep_paths: HashSet::new(),
+            dep_paths: initial_dep_paths,
+            scroll_memo: HashMap::new(),
+            pending_scroll: None,
             selection_gen: 0,
             thumb_usage_at: None,
             card_page: 0,
@@ -651,6 +666,8 @@ impl App {
                 return;
             }
             st.dep_paths = marks;
+            // 链接已经写进 vvr-link，粉框也要跟着落盘，重启后不用再点一次同步。
+            remember_dep_paths(&mut st);
             st.page
         };
         self.ui.set_sync_deps(dep_count as i32);
@@ -697,6 +714,49 @@ impl App {
         settings::save(&st.settings);
     }
 
+    /// 记下目标视图/页码的滚动位置，等下一拍布局完成后再推给 ScrollView。
+    fn schedule_cards_scroll(self: &Rc<Self>, key: String, page: usize) {
+        let y = self
+            .st
+            .borrow()
+            .scroll_memo
+            .get(&(key.clone(), page))
+            .copied()
+            .unwrap_or(0.0);
+        self.st.borrow_mut().pending_scroll = Some(PendingScroll {
+            key,
+            page,
+            y,
+            settle: false,
+        });
+    }
+
+    fn poll_pending_scroll(self: &Rc<Self>) {
+        let y = {
+            let mut st = self.st.borrow_mut();
+            let Some(mut pending) = st.pending_scroll.take() else {
+                return;
+            };
+            let current = cards_view_key(&st);
+            if st.page != 1
+                || current.as_deref() != Some(pending.key.as_str())
+                || st.card_page != pending.page
+            {
+                return;
+            }
+            // 卡片模型刚换完，等布局一帧再设，否则会被旧的 content-height 夹回 0。
+            if !pending.settle {
+                pending.settle = true;
+                st.pending_scroll = Some(pending);
+                return;
+            }
+            pending.y
+        };
+        self.ui.set_cards_scroll_target(y);
+        let token = self.ui.get_cards_scroll_token().wrapping_add(1);
+        self.ui.set_cards_scroll_token(token);
+    }
+
     // ── 页面切换 ─────────────────────────────────────────────
 
     fn nav(self: &Rc<Self>, page: i32) {
@@ -704,6 +764,9 @@ impl App {
             let mut st = self.st.borrow_mut();
             if st.page == page {
                 return;
+            }
+            if st.page == 1 {
+                save_cards_scroll(&self.ui, &mut st);
             }
             st.page = page;
             remember_nav(&mut st);
@@ -717,6 +780,13 @@ impl App {
             self.ensure_selection();
             self.rebuild_tree();
             self.rebuild_cards();
+            let (key, page) = {
+                let st = self.st.borrow();
+                (cards_view_key(&st), st.card_page)
+            };
+            if let Some(key) = key {
+                self.schedule_cards_scroll(key, page);
+            }
         }
         if page == 2 {
             self.st.borrow_mut().thumb_usage_at = Some(Instant::now());
@@ -928,10 +998,17 @@ impl App {
         let before = st.selection.len();
         st.selection.retain(|p| known.contains(&path_key(p)));
         let dropped_selection = st.selection.len() != before;
+        // 包被删掉后，上次同步记下的粉框也要跟着失效。
+        let deps_before = st.dep_paths.len();
+        st.dep_paths.retain(|k| known.contains(k));
+        let dropped_deps = st.dep_paths.len() != deps_before;
 
         if dropped_selection {
             self.selection_changed(&mut st);
+            forget_dep_paths(&mut st);
             remember_selection(&mut st);
+        } else if dropped_deps {
+            remember_dep_paths(&mut st);
         }
         let selected = (st.selection.len() + st.preset_selection.len()) as i32;
         let cache = st.pkg_cache.clone();
@@ -1011,6 +1088,7 @@ impl App {
     }
 
     fn poll(self: &Rc<Self>) {
+        self.poll_pending_scroll();
         self.poll_watch();
 
         let refresh_usage = {
@@ -1081,6 +1159,7 @@ impl App {
         if !preset_done.is_empty() {
             let mut updated = false;
             let mut selected_count = None;
+            let mut scroll_restore = None;
             {
                 let mut st = self.st.borrow_mut();
                 for (generation, key, items) in preset_done {
@@ -1105,9 +1184,18 @@ impl App {
                     st.presets.insert(key, items);
                     updated = true;
                 }
+                // 重扫后的卡片重建会把 ScrollView 夹回顶部，先记下当前位置再恢复。
+                // 已有待恢复位置时不要读：那一刻 content-y 可能正是被夹出来的假 0。
+                if updated && st.page == 1 && st.pending_scroll.is_none() {
+                    save_cards_scroll(&self.ui, &mut st);
+                    scroll_restore = cards_view_key(&st).map(|k| (k, st.card_page));
+                }
             }
             if let Some(n) = selected_count {
                 self.ui.set_selected_count(n as i32);
+            }
+            if let Some((key, page)) = scroll_restore {
+                self.schedule_cards_scroll(key, page);
             }
             if updated {
                 self.rebuild_tree();
@@ -1192,6 +1280,10 @@ impl App {
             let before = st.selection.len();
             st.selection.retain(|p| known.contains(&path_key(p)));
             let dropped = st.selection.len() != before;
+            // 包被删掉后，上次同步记下的粉框也要跟着失效。
+            let deps_before = st.dep_paths.len();
+            st.dep_paths.retain(|k| known.contains(k));
+            let dropped_deps = st.dep_paths.len() != deps_before;
 
             let mut cleared_dir = false;
             if !st.selected_dir.as_os_str().is_empty() {
@@ -1204,7 +1296,10 @@ impl App {
             }
             if dropped || cleared_dir {
                 self.selection_changed(&mut st);
+                forget_dep_paths(&mut st);
                 remember_selection(&mut st);
+            } else if dropped_deps {
+                remember_dep_paths(&mut st);
             }
         }
         {
@@ -1399,12 +1494,7 @@ impl App {
         } else {
             all.iter().filter(|p| under(&p.path, &dir)).collect()
         };
-        list.sort_by(|a, b| {
-            a.package
-                .to_lowercase()
-                .cmp(&b.package.to_lowercase())
-                .then_with(|| a.version.cmp(&b.version))
-        });
+        list.sort_by(|a, b| card_order(a, b));
 
         st.visible = list.iter().map(|p| p.path.clone()).collect();
         let page_size = st.settings.page_size.max(1) as usize;
@@ -1555,7 +1645,7 @@ impl App {
     }
 
     fn go_page(self: &Rc<Self>, page: i32) {
-        let (page, current) = {
+        let (page, current, key) = {
             let st = self.st.borrow();
             let total = match &st.preset_cat {
                 Some(key) => st.presets.get(key).map_or(0, |v| v.len()),
@@ -1566,27 +1656,41 @@ impl App {
             (
                 (page.max(1) as usize - 1).min(page_count - 1),
                 st.card_page,
+                cards_view_key(&st),
             )
         };
         if page == current {
             return;
         }
-        self.st.borrow_mut().card_page = page;
+        {
+            let mut st = self.st.borrow_mut();
+            save_cards_scroll(&self.ui, &mut st);
+            st.card_page = page;
+        }
         self.rebuild_cards();
+        if let Some(key) = key {
+            self.schedule_cards_scroll(key, page);
+        }
     }
 
     fn set_page_size(self: &Rc<Self>, size: i32) {
         let size = settings::normalize_page_size(size.max(0) as u32);
+        let key;
         {
             let mut st = self.st.borrow_mut();
             if st.settings.page_size == size {
                 return;
             }
+            save_cards_scroll(&self.ui, &mut st);
             st.settings.page_size = size;
             st.card_page = 0;
             settings::save(&st.settings);
+            key = cards_view_key(&st);
         }
         self.rebuild_cards();
+        if let Some(key) = key {
+            self.schedule_cards_scroll(key, 0);
+        }
     }
 
     // ── 目录树 / 卡片交互 ─────────────────────────────────────
@@ -1610,6 +1714,7 @@ impl App {
             if st.selected_dir == dir && st.preset_cat.is_none() {
                 return;
             }
+            save_cards_scroll(&self.ui, &mut st);
             st.selected_dir = dir;
             st.preset_cat = None;
             st.card_page = 0;
@@ -1617,22 +1722,40 @@ impl App {
         }
         self.rebuild_tree();
         self.rebuild_cards();
+        let key = {
+            let st = self.st.borrow();
+            cards_view_key(&st)
+        };
+        if let Some(key) = key {
+            self.schedule_cards_scroll(key, 0);
+        }
     }
 
     /// 选中一个预设分类；再点一次当前分类就是重新扫描（不重启也能看到新预设）。
     fn select_preset_category(self: &Rc<Self>, key: String) {
-        let rescan = {
+        let mut restore = None;
+        let rescan;
+        {
             let mut st = self.st.borrow_mut();
-            let rescan = st.preset_cat.as_deref() == Some(key.as_str());
-            if !rescan {
+            rescan = st.preset_cat.as_deref() == Some(key.as_str());
+            // 切换或重扫都可能让 ScrollView 跳顶，先记下当前位置。
+            save_cards_scroll(&self.ui, &mut st);
+            if rescan {
+                if st.page == 1 {
+                    restore = Some((format!("preset:{key}"), st.card_page));
+                }
+            } else {
                 st.preset_cat = Some(key.clone());
                 st.card_page = 0;
+                restore = Some((format!("preset:{key}"), 0));
             }
-            rescan
-        };
+        }
         self.ensure_presets(&key, rescan);
         self.rebuild_tree();
         self.rebuild_cards();
+        if let Some((key, page)) = restore {
+            self.schedule_cards_scroll(key, page);
+        }
     }
 
     /// 需要时在后台扫一个预设分类。`force` 为真时即使有缓存也重扫。
@@ -1686,6 +1809,8 @@ impl App {
             st.presets.clear();
             st.preset_rx.clear();
             st.preset_gen = st.preset_gen.wrapping_add(1);
+            st.scroll_memo.clear();
+            st.pending_scroll = None;
         }
         self.scan_all_presets();
     }
@@ -1725,6 +1850,7 @@ impl App {
             true
         };
         self.selection_changed(&mut st);
+        forget_dep_paths(&mut st);
         if let Some(mut card) = st.cards.row_data(idx) {
             card.selected = selected;
             st.cards.set_row_data(idx, card);
@@ -1755,6 +1881,7 @@ impl App {
                     }
                 }
                 self.selection_changed(&mut st);
+                forget_dep_paths(&mut st);
                 remember_preset_selection(&mut st);
                 refresh_selected_cards(&mut st);
                 st.selection.len() + st.preset_selection.len()
@@ -1784,6 +1911,7 @@ impl App {
                 }
             }
             self.selection_changed(&mut st);
+            forget_dep_paths(&mut st);
             remember_selection(&mut st);
             refresh_selected_cards(&mut st);
             st.selection.len() + st.preset_selection.len()
@@ -1972,7 +2100,9 @@ impl App {
     fn clear_selection(self: &Rc<Self>) {
         let mut st = self.st.borrow_mut();
         st.selection.clear();
+        st.preset_selection.clear();
         self.selection_changed(&mut st);
+        forget_dep_paths(&mut st);
         for i in 0..st.cards.row_count() {
             if let Some(mut card) = st.cards.row_data(i)
                 && card.selected {
@@ -1982,6 +2112,7 @@ impl App {
         }
         self.ui.set_selected_count(0);
         remember_selection(&mut st);
+        remember_preset_selection(&mut st);
     }
 
     // ── 库管理 ───────────────────────────────────────────────
@@ -2155,6 +2286,7 @@ impl App {
             st.selection = load_selection(&st.settings);
             st.preset_selection = load_preset_selection(&st.settings);
             self.selection_changed(&mut st);
+            st.dep_paths = load_dep_paths(&st.settings);
             count = st.selection.len() + st.preset_selection.len();
             crate::settings::save(&st.settings);
         }
@@ -2214,6 +2346,7 @@ impl App {
                         st.selection = load_selection(&st.settings);
                         st.preset_selection = load_preset_selection(&st.settings);
                         self.selection_changed(&mut st);
+                        st.dep_paths = load_dep_paths(&st.settings);
                         selection_count = st.selection.len() + st.preset_selection.len();
                     }
                     DialogKind::EditGame(i) => {
@@ -2235,11 +2368,15 @@ impl App {
                                     .preset_selections
                                     .insert(path_text.clone(), list);
                             }
+                            if let Some(list) = st.settings.sync_deps.remove(&old) {
+                                st.settings.sync_deps.insert(path_text.clone(), list);
+                            }
                         }
                         // 路径变了以后旧勾选可能已不存在，按新路径重新过滤。
                         st.selection = load_selection(&st.settings);
                         st.preset_selection = load_preset_selection(&st.settings);
                         self.selection_changed(&mut st);
+                        st.dep_paths = load_dep_paths(&st.settings);
                         selection_count = st.selection.len() + st.preset_selection.len();
                     }
                     _ => return,
@@ -2334,6 +2471,7 @@ impl App {
                     let removed = st.settings.games.remove(i);
                     st.settings.selections.remove(&removed.path);
                     st.settings.preset_selections.remove(&removed.path);
+                    st.settings.sync_deps.remove(&removed.path);
                     if st.settings.game_index > i {
                         st.settings.game_index -= 1;
                     }
@@ -2344,6 +2482,7 @@ impl App {
                     st.selection = load_selection(&st.settings);
                     st.preset_selection = load_preset_selection(&st.settings);
                     self.selection_changed(&mut st);
+                    st.dep_paths = load_dep_paths(&st.settings);
                     count = st.selection.len() + st.preset_selection.len();
                     crate::settings::save(&st.settings);
                 } else {
@@ -2458,7 +2597,15 @@ fn scan_roots(
     let mut map: HashMap<PathBuf, VarPackage> = cache
         .values()
         .filter(|p| roots.iter().any(|(_, r)| under(&p.path, r)))
-        .map(|p| (p.path.clone(), p.clone()))
+        .map(|p| {
+            // 旧版本缓存没有修改时间：这里补读一次，否则升级后按时间排序全失效。
+            let pkg = if p.modified.is_none() {
+                var_pkg::inspect_file(&p.path)
+            } else {
+                p.clone()
+            };
+            (pkg.path.clone(), pkg)
+        })
         .collect();
 
     let mut ok_volumes: HashSet<String> = HashSet::new();
@@ -2547,6 +2694,7 @@ fn apply_usn_changes(
             let key = var_pkg::cache_key(&path);
             let pkg = cache
                 .get(&key)
+                .filter(|p| p.modified.is_some())
                 .cloned()
                 .unwrap_or_else(|| var_pkg::inspect_file(&path));
             // 同一个文件可能因为大小写差异以另一个 key 留在缓存里。
@@ -2770,6 +2918,39 @@ fn version_text(version: &str) -> String {
     } else {
         format!("v{version}")
     }
+}
+
+/// 库卡片顺序：修改时间最新在前，同一时间按包名/作者/版本/路径兜底。
+fn card_order(a: &VarPackage, b: &VarPackage) -> std::cmp::Ordering {
+    crate::sort::modified_desc(a.modified, b.modified)
+        .then_with(|| crate::sort::natural_cmp(&a.package, &b.package))
+        .then_with(|| crate::sort::natural_cmp(&a.creator, &b.creator))
+        .then_with(|| a.version.cmp(&b.version))
+        .then_with(|| a.path.cmp(&b.path))
+}
+
+/// 当前卡片视图的稳定键：预设分类或库目录。
+fn cards_view_key(st: &State) -> Option<String> {
+    if let Some(cat) = &st.preset_cat {
+        return Some(format!("preset:{cat}"));
+    }
+    if st.selected_dir.as_os_str().is_empty() {
+        None
+    } else {
+        Some(st.selected_dir.to_string_lossy().to_string())
+    }
+}
+
+/// 离开当前视图前，把 Slint 里的滚动偏移存进内存（只在预览页有效）。
+fn save_cards_scroll(ui: &MainWindow, st: &mut State) {
+    if st.page != 1 {
+        return;
+    }
+    let Some(key) = cards_view_key(st) else {
+        return;
+    };
+    let y = ui.get_cards_scroll_pos();
+    st.scroll_memo.insert((key, st.card_page), y.max(0.0));
 }
 
 /// 预览侧栏每行的内容坐标（顶 y、行高）。行高固定 30，行间距 3，顶部内边距 10。
@@ -3038,6 +3219,36 @@ fn load_preset_selection(cfg: &Settings) -> HashSet<PathBuf> {
         .unwrap_or_default()
 }
 
+/// 当前游戏上次同步算出的依赖包路径键（用于重建粉框）。
+fn load_dep_paths(cfg: &Settings) -> HashSet<String> {
+    cfg.selected_game()
+        .and_then(|g| cfg.sync_deps.get(&g.path))
+        .map(|list| list.iter().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// 把这次同步算出的依赖写进设置；重启后直接恢复粉框。
+fn remember_dep_paths(st: &mut State) {
+    let Some(game) = st.settings.selected_game() else {
+        return;
+    };
+    let key = game.path.clone();
+    let mut list: Vec<String> = st.dep_paths.iter().cloned().collect();
+    list.sort();
+    st.settings.sync_deps.insert(key, list);
+    crate::settings::save(&st.settings);
+}
+
+/// 勾选变了：粉框已失效，上次同步记下的依赖也一起忘掉。
+fn forget_dep_paths(st: &mut State) {
+    let Some(key) = st.settings.selected_game().map(|g| g.path.clone()) else {
+        return;
+    };
+    if st.settings.sync_deps.remove(&key).is_some() {
+        crate::settings::save(&st.settings);
+    }
+}
+
 /// 把当前页卡片的勾选状态从 selection 同步回来，不重建模型、不影响滚动位置。
 fn refresh_selected_cards(st: &mut State) {
     let preset = st.preset_cat.is_some();
@@ -3236,6 +3447,42 @@ mod tests {
             "stepper is not vertically centered"
         );
         assert!(clear_pos.x < plus_pos.x, "clear button must be left of stepper");
+
+        // 卡片滚动恢复：Rust 通过 target + token 驱动 ScrollView 的 content-y。
+        use slint::{ModelRc, VecModel};
+        ui.set_page(1);
+        ui.window()
+            .set_size(slint::LogicalSize::new(900.0, 600.0));
+        let cards: Vec<VarCard> = (0..40)
+            .map(|i| VarCard {
+                key: format!("{i}").into(),
+                creator: "C".into(),
+                name: format!("Pack{i}").into(),
+                version: "v1".into(),
+                kind: 5,
+                badge_color: slint::Color::from_rgb_u8(0, 0, 0),
+                selected: false,
+                dependency: false,
+                has_preview: false,
+                image: slint::Image::default(),
+                size_text: "".into(),
+                deps: 0,
+                preset: false,
+            })
+            .collect();
+        ui.set_cards(ModelRc::from(Rc::new(VecModel::from(cards))));
+        ui.set_total_count(40);
+        ui.set_shown_count(40);
+        ui.set_page_count(1);
+        ui.set_page_index(1);
+        let _ = ui.window().take_snapshot();
+
+        ui.set_cards_scroll_target(300.0);
+        ui.set_cards_scroll_token(ui.get_cards_scroll_token() + 1);
+        slint::platform::update_timers_and_animations();
+        let _ = ui.window().take_snapshot();
+        let y = ui.get_cards_scroll_pos();
+        assert!((y - 300.0).abs() < 1.0, "scroll pos = {y}");
     }
 
     #[test]

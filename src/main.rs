@@ -9,6 +9,7 @@ mod paths;
 mod presets;
 mod service;
 mod settings;
+mod sort;
 mod library;
 mod thumbs;
 mod var_pkg;

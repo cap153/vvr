@@ -32,6 +32,9 @@ pub struct Settings {
     /// 每个游戏各自记住的预设勾选：游戏路径 -> .vap 路径列表。
     #[serde(default)]
     pub preset_selections: HashMap<String, Vec<String>>,
+    /// 上次同步算出的依赖包（路径键），重启后继续画粉框。
+    #[serde(default)]
+    pub sync_deps: HashMap<String, Vec<String>>,
     /// 旧版单一路径；仅用于从旧配置迁移，保存时跟选中游戏保持一致。
     #[serde(default)]
     pub sync_root: String,
@@ -107,6 +110,7 @@ impl Default for Settings {
             game_index: 0,
             selections: HashMap::new(),
             preset_selections: HashMap::new(),
+            sync_deps: HashMap::new(),
             sync_root: String::new(),
             auto_dependencies: true,
             thumb_cache_mb: crate::thumbs::DEFAULT_CACHE_MB,

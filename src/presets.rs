@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 /// 侧栏「预设」下的分类，顺序固定。
 pub const CATEGORIES: [Category; 4] = [
@@ -44,6 +45,8 @@ pub struct PresetItem {
     pub image: Option<PathBuf>,
     /// 缩略图缓存键：有预览图用图，否则用 `.vap` 自身。
     pub key: u64,
+    /// 预设文件的修改时间；卡片按它最新在前排序。
+    pub modified: Option<SystemTime>,
     /// `.vap` 里引用的包（作者.包名.版本），已去重排序。
     pub deps: Vec<String>,
 }
@@ -82,20 +85,21 @@ pub fn scan(dir: &Path) -> Vec<PresetItem> {
                 .unwrap_or_default();
             let image = images.get(&asset_key(&vap)).map(|(_, path)| path.clone());
             let key = crate::var_pkg::cache_key(image.as_deref().unwrap_or(&vap));
+            let modified = std::fs::metadata(&vap).ok().and_then(|m| m.modified().ok());
             let deps = read_dependencies(&vap);
             PresetItem {
                 name: preset_name(&stem),
                 vap,
                 image,
                 key,
+                modified,
                 deps,
             }
         })
         .collect();
     items.sort_by(|a, b| {
-        a.name
-            .to_lowercase()
-            .cmp(&b.name.to_lowercase())
+        crate::sort::modified_desc(a.modified, b.modified)
+            .then_with(|| crate::sort::natural_cmp(&a.name, &b.name))
             .then_with(|| a.vap.cmp(&b.vap))
     });
     items

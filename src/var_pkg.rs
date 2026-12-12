@@ -7,6 +7,7 @@
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum VarKind {
@@ -58,6 +59,9 @@ pub struct VarPackage {
     pub version: String,
     pub kind: VarKind,
     pub size: u64,
+    /// 文件修改时间；卡片按它最新在前排序。读不到时排到最后。
+    #[serde(default)]
+    pub modified: Option<SystemTime>,
     /// meta.json 里声明的依赖（作者.包名.版本 / .latest / .min.N）。
     pub dependencies: Vec<String>,
     pub preview: Option<Preview>,
@@ -85,10 +89,11 @@ pub fn scan_cached(root: &Path, cache: &std::collections::HashMap<u64, VarPackag
         .into_iter()
         .map(|path| {
             let key = cache_key(&path);
-            cache
-                .get(&key)
-                .cloned()
-                .unwrap_or_else(|| inspect_file(&path))
+            match cache.get(&key) {
+                // 旧缓存没有修改时间：重新读一次，保证升级后第一次排序正确。
+                Some(pkg) if pkg.modified.is_some() => pkg.clone(),
+                _ => inspect_file(&path),
+            }
         })
         .collect()
 }
@@ -137,7 +142,9 @@ fn collect_vars(
 
 /// 只读取单个 `.var`（增量刷新用）。
 pub fn inspect_file(path: &Path) -> VarPackage {
-    let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let meta = std::fs::metadata(path).ok();
+    let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    let modified = meta.as_ref().and_then(|m| m.modified().ok());
     let key = cache_key(path);
     let stem = path
         .file_stem()
@@ -195,6 +202,7 @@ pub fn inspect_file(path: &Path) -> VarPackage {
         version,
         kind,
         size,
+        modified,
         dependencies,
         preview,
         key,

@@ -308,6 +308,7 @@ mod tests {
             version: version.to_string(),
             kind: VarKind::Other,
             size: 0,
+            modified: None,
             dependencies: deps.iter().map(|s| s.to_string()).collect(),
             preview: None,
             key: 0,

@@ -292,6 +292,11 @@ export component MainWindow inherits Window {
     in property <[LibraryRow]> libraries: [];
     /// 预览页正在看人物预设（而不是库目录）。
     in property <bool> preset-mode: false;
+    /// 卡片列表当前纵向滚动偏移（正数向下），Rust 切换视图时读取。
+    out property <length> cards-scroll-pos: 0px;
+    /// 要给卡片列表恢复的滚动位置；Rust 改一次 token 触发一次应用。
+    in-out property <length> cards-scroll-target: 0px;
+    in-out property <int> cards-scroll-token: 0;
     in-out property <length> sidebar-width: 236px;
     in property <int> sync-code: 0;
     in property <int> sync-added: 0;
@@ -593,6 +598,10 @@ export component MainWindow inherits Window {
             property <length> card-w: Math.max(140px, (self.width - root.sidebar-width - 32px - (self.cols - 1) * 14px) / self.cols);
             property <int> page-now: root.page-index;
             changed page-now => { cards-scroll.content-y = 0px; }
+            property <int> scroll-token: root.cards-scroll-token;
+            changed scroll-token => {
+                cards-scroll.content-y = -root.cards-scroll-target;
+            }
 
             VerticalLayout {
                 spacing: 0px;
@@ -698,6 +707,9 @@ export component MainWindow inherits Window {
                             width: 100%;
                             height: 100%;
                             content-width: self.visible-width;
+                            changed content-y => {
+                                root.cards-scroll-pos = -cards-scroll.content-y;
+                            }
 
                             GridLayout {
                                 padding: 16px;

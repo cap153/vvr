@@ -70,6 +70,18 @@ export global I18n {
     out property <string> to_library_hint: zh
         ? "到「库」页面添加包含 .var 包的目录"
         : "Add a folder with .var packages on the Library page";
+    out property <string> preview_section_presets: zh ? "预设" : "Presets";
+    out property <string> preset_skin: zh ? "皮肤" : "Skin";
+    out property <string> preset_hair: zh ? "发型" : "Hair";
+    out property <string> preset_clothing: zh ? "服装" : "Clothing";
+    out property <string> preset_appearance: zh ? "人物外观" : "Appearance";
+    out property <string> preset_empty: zh ? "该分类下没有预设" : "No presets in this category";
+    out property <string> preset_hint: zh
+        ? "预设来自游戏目录的 Custom/Atom/Person"
+        : "Presets come from the game's Custom/Atom/Person";
+    out property <string> preset_no_game_hint: zh
+        ? "在设置页添加游戏路径后即可浏览预设"
+        : "Add a game path in Settings to browse presets";
 
     out property <string> game_body: zh ? "游戏路径" : "Game path";
     out property <string> game_none: zh ? "尚未添加游戏路径" : "No game path yet";
@@ -132,6 +144,12 @@ export global I18n {
         return zh
             ? "共 " + total + " 个包 · 当前显示 " + shown
             : (total == 1 ? "1 VAR total" : total + " VARs total") + " · showing " + shown;
+    }
+
+    public pure function preset_total_shown(total: int, shown: int) -> string {
+        return zh
+            ? "共 " + total + " 个预设 · 当前显示 " + shown
+            : (total == 1 ? "1 preset total" : total + " presets total") + " · showing " + shown;
     }
 
     public pure function page_size_text(size: int) -> string {

@@ -47,6 +47,7 @@ export component VarCardView inherits Rectangle {
                 clicked => { root.clicked(); }
             }
 
+            // 勾选：预设和包一样可以选中，点同步后带走它们引用的依赖。
             Rectangle {
                 x: 8px;
                 y: 8px;
@@ -73,7 +74,7 @@ export component VarCardView inherits Rectangle {
                 }
             }
 
-            Rectangle {
+            if (!card.preset) : Rectangle {
                 x: parent.width - self.width - 8px;
                 y: 8px;
                 height: 21px;
@@ -107,7 +108,7 @@ export component VarCardView inherits Rectangle {
                     min-width: 0px;
                     spacing: 1px;
 
-                    Text {
+                    if (!card.preset) : Text {
                         min-width: 0px;
                         text: card.creator + ".";
                         color: Theme.creator;
@@ -131,14 +132,24 @@ export component VarCardView inherits Rectangle {
                     min-width: 0px;
                     spacing: 6px;
 
-                    Text {
+                    if (card.preset) : Text {
+                        min-width: 0px;
+                        horizontal-stretch: 1;
+                        text: I18n.deps(card.deps);
+                        color: Theme.text-dim;
+                        font-size: 11px;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
+
+                    if (!card.preset) : Text {
                         text: card.version;
                         color: Theme.text-dim;
                         font-size: 11px;
                         vertical-alignment: center;
                     }
 
-                    Text {
+                    if (!card.preset) : Text {
                         min-width: 0px;
                         horizontal-stretch: 1;
                         text: card.size-text + " · " + I18n.deps(card.deps);

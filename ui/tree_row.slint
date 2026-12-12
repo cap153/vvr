@@ -2,143 +2,242 @@ import { Theme, TreeRow } from "theme.slint";
 
 export component TreeRowView inherits Rectangle {
     in property <TreeRow> item;
+    in property <int> row-index;
+    in property <int> tree-drag-row: -1;
+    in property <length> tree-drag-dy: 0px;
+    in property <[bool]> tree-row-follow: [];
+    in property <[length]> tree-row-slides: [];
     private property <bool> hover: false;
+    /// 拖动中的行：卡片跟着指针走，命中区留在原位。
+    private property <bool> dragging: root.tree-drag-row == root.row-index;
+    /// 被拖分区标题的展开子项：和标题用同一个跟手位移。
+    private property <bool> following:
+        !self.dragging
+        && root.tree-row-follow.length > root.row-index
+        && root.tree-row-follow[root.row-index];
+    /// 其它行按目标槽位让位。
+    private property <length> slide-y:
+        root.tree-row-slides.length > root.row-index
+            ? root.tree-row-slides[root.row-index]
+            : 0px;
+    animate slide-y { duration: 150ms; easing: ease-out; }
 
     callback selected();
     callback toggled();
     callback toggled_all();
+    callback header-toggle(int);
+    callback row-pointer(int, int, length);
 
     height: 30px;
-    background: item.selected
-        ? Theme.accent.transparentize(0.85)
-        : (hover ? Theme.card-bg : transparent);
-    border-radius: 5px;
-    border-width: item.selected ? 1.5px : 0px;
-    border-color: Theme.accent;
+    background: transparent;
 
+    // 命中区永远不动；卡片和内容在上面这层滑动。
     row-touch := TouchArea {
+        width: 100%;
+        height: 100%;
         changed has-hover => { root.hover = row-touch.has-hover; }
-        clicked => { root.selected(); }
+        clicked => {
+            if (root.item.header) {
+                root.header-toggle(root.row-index);
+            } else {
+                root.selected();
+            }
+        }
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                root.row-pointer(root.row-index, 0, self.mouse-y);
+            } else if (event.kind == PointerEventKind.up && event.button == PointerEventButton.left) {
+                root.row-pointer(root.row-index, 2, self.mouse-y);
+            }
+            return EventResult.reject;
+        }
+        moved => {
+            if (self.pressed) {
+                root.row-pointer(root.row-index, 1, self.mouse-y);
+            }
+        }
     }
 
-    // 选中路径的上级目录：低饱和度虚线圆角框，只作为层级提示。
-    if (item.ancestor) : Path {
-        x: 1px;
-        y: 1px;
-        width: parent.width - 2px;
-        height: parent.height - 2px;
-        stroke: Theme.creator.transparentize(0.35);
-        stroke-width: 1px;
-        stroke-dash-array: [3px, 3px];
-        fill: transparent;
-        commands: "M 6 0.5 L " + (self.width / 1px - 6) + " 0.5"
-            + " Q " + (self.width / 1px - 0.5) + " 0.5 "
-            + (self.width / 1px - 0.5) + " 6"
-            + " L " + (self.width / 1px - 0.5) + " " + (self.height / 1px - 6)
-            + " Q " + (self.width / 1px - 0.5) + " " + (self.height / 1px - 0.5)
-            + " " + (self.width / 1px - 6) + " " + (self.height / 1px - 0.5)
-            + " L 6 " + (self.height / 1px - 0.5)
-            + " Q 0.5 " + (self.height / 1px - 0.5) + " 0.5 " + (self.height / 1px - 6)
-            + " L 0.5 6"
-            + " Q 0.5 0.5 6 0.5";
-    }
+    Rectangle {
+        y: root.dragging || root.following
+            ? root.tree-drag-dy
+            : root.slide-y;
+        width: parent.width;
+        height: parent.height;
+        border-radius: 5px;
+        background: root.item.header
+            ? (root.dragging ? Theme.card-bg : transparent)
+            : (root.item.selected
+                ? Theme.accent.transparentize(0.85)
+                : (root.hover ? Theme.card-bg : transparent));
+        border-width: !root.item.header && root.item.selected ? 1.5px : 0px;
+        border-color: Theme.accent;
+        drop-shadow-blur: root.dragging ? 10px : 0px;
+        drop-shadow-color: root.dragging ? #00000066 : transparent;
+        drop-shadow-offset-y: root.dragging ? 2px : 0px;
 
-    HorizontalLayout {
-        padding-left: 4px;
-        padding-right: 8px;
-        spacing: 4px;
+        // 选中路径的上级目录：低饱和度虚线圆角框，只作为层级提示。
+        if (root.item.ancestor) : Path {
+            x: 1px;
+            y: 1px;
+            width: parent.width - 2px;
+            height: parent.height - 2px;
+            stroke: Theme.creator.transparentize(0.35);
+            stroke-width: 1px;
+            stroke-dash-array: [3px, 3px];
+            fill: transparent;
+            commands: "M 6 0.5 L " + (self.width / 1px - 6) + " 0.5"
+                + " Q " + (self.width / 1px - 0.5) + " 0.5 "
+                + (self.width / 1px - 0.5) + " 6"
+                + " L " + (self.width / 1px - 0.5) + " " + (self.height / 1px - 6)
+                + " Q " + (self.width / 1px - 0.5) + " " + (self.height / 1px - 0.5)
+                + " " + (self.width / 1px - 6) + " " + (self.height / 1px - 0.5)
+                + " L 6 " + (self.height / 1px - 0.5)
+                + " Q 0.5 " + (self.height / 1px - 0.5) + " 0.5 " + (self.height / 1px - 6)
+                + " L 0.5 6"
+                + " Q 0.5 0.5 6 0.5";
+        }
 
-        // 路径勾选：勾上 = 该目录下所有 .var 全选；横线 = 只选了一部分。
-        Rectangle {
-            width: 16px;
+        // 分区标题：Rove 侧栏同款，行高 30、左右 16px、11px 半粗标题 + 右侧箭头。
+        // 外层树列表给了 6px 边距，这里按侧栏坐标补回：x=10px，右缘也留 10px。
+        if (root.item.header) : HorizontalLayout {
+            x: 10px;
+            y: 0px;
+            width: parent.width - 20px;
             height: 100%;
-            background: transparent;
+            spacing: 6px;
+
+            Text {
+                text: root.item.label;
+                color: row-touch.has-hover ? Theme.text : Theme.text-dim;
+                font-size: 11px;
+                font-weight: 600;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+
+            Rectangle {
+                width: 18px;
+                height: 100%;
+
+                Text {
+                    width: 100%;
+                    height: 100%;
+                    text: root.item.expanded ? "▼" : "▶";
+                    color: row-touch.has-hover ? Theme.text : Theme.text-dim;
+                    font-size: 9px;
+                    font-family: Theme.symbol-font-family;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        if (!root.item.header) : HorizontalLayout {
+            padding-left: 4px;
+            padding-right: 8px;
+            spacing: 4px;
+
+            // 路径勾选：勾上 = 该目录下所有 .var 全选；小方块 = 只选了一部分。
+            // 预设分类勾选的是该分类下所有预设。
+            Rectangle {
+                width: 16px;
+                height: 100%;
+                background: transparent;
+
+                Rectangle {
+                    width: 16px;
+                    height: 16px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 4px;
+                    border-width: 1.5px;
+                    border-color: root.item.check-state > 0
+                        ? Theme.accent
+                        : Theme.text-disabled;
+                    background: root.item.check-state == 1
+                        ? Theme.accent
+                        : (root.item.check-state == 2
+                            ? Theme.accent.transparentize(0.85)
+                            : transparent);
+
+                    if (root.item.check-state == 1) : Path {
+                        width: 100%;
+                        height: 100%;
+                        viewbox-width: 16;
+                        viewbox-height: 16;
+                        commands: "M 3.5 8.2 L 6.8 11.4 L 12.8 4.8";
+                        stroke: #ffffff;
+                        stroke-width: 1.8px;
+                        fill: transparent;
+                    }
+
+                    if (root.item.check-state == 2) : Rectangle {
+                        width: 6px;
+                        height: 6px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 1px;
+                        background: Theme.accent;
+                    }
+
+                    TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        clicked => { root.toggled_all(); }
+                    }
+                }
+            }
+
+            Rectangle {
+                width: root.item.depth * 14px;
+                height: 100%;
+                background: transparent;
+            }
 
             Rectangle {
                 width: 16px;
-                height: 16px;
-                y: (parent.height - self.height) / 2;
-                border-radius: 4px;
-                border-width: 1.5px;
-                border-color: item.check-state > 0 ? Theme.accent : Theme.text-disabled;
-                background: item.check-state == 1
-                    ? Theme.accent
-                    : (item.check-state == 2 ? Theme.accent.transparentize(0.85) : transparent);
+                height: 100%;
+                background: transparent;
 
-                if (item.check-state == 1) : Path {
+                Text {
                     width: 100%;
                     height: 100%;
-                    viewbox-width: 16;
-                    viewbox-height: 16;
-                    commands: "M 3.5 8.2 L 6.8 11.4 L 12.8 4.8";
-                    stroke: #ffffff;
-                    stroke-width: 1.8px;
-                    fill: transparent;
-                }
-
-                if (item.check-state == 2) : Rectangle {
-                    width: 6px;
-                    height: 6px;
-                    x: (parent.width - self.width) / 2;
-                    y: (parent.height - self.height) / 2;
-                    border-radius: 1px;
-                    background: Theme.accent;
+                    text: root.item.has-children
+                        ? (root.item.expanded ? "▼" : "▶")
+                        : "";
+                    color: root.item.selected ? #ffffff : Theme.text-dim;
+                    font-size: 9px;
+                    font-family: Theme.symbol-font-family;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
                 }
 
                 TouchArea {
-                    width: 100%;
-                    height: 100%;
-                    clicked => { root.toggled_all(); }
+                    clicked => { root.toggled(); }
                 }
             }
-        }
-
-        Rectangle {
-            width: item.depth * 14px;
-            height: 100%;
-            background: transparent;
-        }
-
-        Rectangle {
-            width: 16px;
-            height: 100%;
-            background: transparent;
 
             Text {
-                width: 100%;
-                height: 100%;
-                text: item.has-children ? (item.expanded ? "▼" : "▶") : "";
-                color: item.selected ? #ffffff : Theme.text-dim;
-                font-size: 9px;
-                font-family: Theme.symbol-font-family;
-                horizontal-alignment: center;
+                min-width: 0px;
+                horizontal-stretch: 1;
+                text: root.item.label;
+                color: root.item.selected ? #ffffff : Theme.text;
+                font-size: 13px;
+                overflow: elide;
                 vertical-alignment: center;
             }
 
-            TouchArea {
-                clicked => { root.toggled(); }
+            Text {
+                width: self.preferred-width;
+                text: root.item.check-state == 2
+                    ? root.item.selected-count + "/" + root.item.count
+                    : (root.item.count > 0 ? root.item.count : "");
+                color: root.item.selected ? Theme.text : Theme.text-dim;
+                font-size: 11px;
+                horizontal-alignment: right;
+                vertical-alignment: center;
             }
-        }
-
-        Text {
-            min-width: 0px;
-            horizontal-stretch: 1;
-            text: item.label;
-            color: item.selected ? #ffffff : Theme.text;
-            font-size: 13px;
-            overflow: elide;
-            vertical-alignment: center;
-        }
-
-        Text {
-            width: self.preferred-width;
-            text: item.check-state == 2
-                ? item.selected-count + "/" + item.count
-                : (item.count > 0 ? item.count : "");
-            color: item.selected ? Theme.text : Theme.text-dim;
-            font-size: 11px;
-            horizontal-alignment: right;
-            vertical-alignment: center;
         }
     }
 }

@@ -15,9 +15,10 @@ use crate::usn;
 use crate::i18n;
 use crate::library::{self, Library};
 use crate::link_sync;
+use crate::presets::{self, PresetItem};
 use crate::settings::{self, Settings};
 use crate::thumbs::{Job, Pool};
-use crate::var_pkg::{self, VarPackage};
+use crate::var_pkg::{self, Preview, VarPackage};
 use crate::watch::{self, WatchMsg};
 
 slint::include_modules!();
@@ -96,7 +97,34 @@ struct State {
     delta_rx: Option<Receiver<DeltaResult>>,
     sync_rx: Option<Receiver<SyncFinish>>,
     dialog: DialogKind,
+    /// 预览页当前选中的预设分类（None = 正在看库目录）。
+    preset_cat: Option<String>,
+    /// 已扫到的预设（按分类 key）；换游戏后整份作废。
+    presets: HashMap<String, Vec<PresetItem>>,
+    /// 已勾选的预设 `.vap` 路径。
+    preset_selection: HashSet<PathBuf>,
+    /// 正在扫的分类：分类 key -> (扫描代, 分类 key, 结果)。
+    preset_rx: HashMap<String, Receiver<(u64, String, Vec<PresetItem>)>>,
+    /// 换游戏时 +1：迟到的旧结果直接丢掉。
+    preset_gen: u64,
+    /// 这批预设属于哪个游戏根目录。
+    preset_game: String,
+    /// 侧栏分区标题拖动（只在拖动期间有值）。
+    tree_drag: Option<TreeDrag>,
+    /// 拖完松手后的那次 clicked 要丢掉，否则会顺带切换展开状态。
+    suppress_tree_click: Option<Instant>,
+    /// 拖动期间模型被要求重建时先记下来，拖完再补一次。
+    tree_dirty: bool,
     settings: Settings,
+}
+
+/// 预览侧栏分区标题的一次拖动。
+struct TreeDrag {
+    from: usize,
+    members: Vec<usize>,
+    tops: Vec<f32>,
+    start_y: f32,
+    moved: bool,
 }
 
 struct SyncFinish {
@@ -120,6 +148,7 @@ pub fn run() {
     let cfg = settings::load();
     crate::thumbs::set_budget_bytes(cfg.thumb_cache_mb as u64 * 1024 * 1024);
     let initial_selection = load_selection(&cfg);
+    let initial_preset_selection = load_preset_selection(&cfg);
     let initial_page = cfg.last_page.min(2) as i32;
     let initial_dir = PathBuf::from(&cfg.last_dir);
     let initial_expanded: HashSet<PathBuf> = cfg
@@ -187,6 +216,15 @@ pub fn run() {
             delta_rx: None,
             sync_rx: None,
             dialog: DialogKind::None,
+            preset_cat: None,
+            presets: HashMap::new(),
+            preset_selection: initial_preset_selection,
+            preset_rx: HashMap::new(),
+            preset_gen: 0,
+            preset_game: String::new(),
+            tree_drag: None,
+            suppress_tree_click: None,
+            tree_dirty: false,
             settings: cfg,
         }),
         pool: Pool::new(),
@@ -198,9 +236,10 @@ pub fn run() {
     app.rebuild_games();
     // 恢复上次页面时可能不会经过预览页的重建，先把已保存的勾选数量同步到底栏。
     app.ui
-        .set_selected_count(app.st.borrow().selection.len() as i32);
+        .set_selected_count(app.st.borrow().selection.len() as i32 + app.st.borrow().preset_selection.len() as i32);
     app.ensure_selection();
     app.rebuild_tree();
+    app.scan_all_presets();
     if initial_page == 1 {
         app.rebuild_cards();
     } else if initial_page == 2 {
@@ -376,6 +415,15 @@ impl App {
             .on_tree_toggle_all(move |path| a.toggle_path(PathBuf::from(path.as_str())));
 
         let a = self.clone();
+        self.ui
+            .on_tree_header_toggle(move |index| a.toggle_tree_header(index as usize));
+
+        let a = self.clone();
+        self.ui.on_tree_row_pointer(move |index, phase, y| {
+            a.tree_row_pointer(index as usize, phase, y)
+        });
+
+        let a = self.clone();
         self.ui.on_card_click(move |i| a.toggle_card(i as usize));
 
         let a = self.clone();
@@ -461,6 +509,7 @@ impl App {
             .set_lang(i18n::resolve(code).into());
         self.ui.set_language_index(index);
         self.rebuild_games();
+        self.rebuild_tree();
     }
 
     fn sync_links(self: &Rc<Self>) {
@@ -471,6 +520,15 @@ impl App {
         let (root, selected, marks, dep_count, selection_gen) = {
             let st = self.st.borrow();
             let selected_set = st.selection.clone();
+            let preset_set = st.preset_selection.clone();
+            // 选中预设引用的包 ID。
+            let preset_deps: Vec<String> = st
+                .presets
+                .values()
+                .flatten()
+                .filter(|item| preset_set.contains(&item.vap))
+                .flat_map(|item| item.deps.iter().cloned())
+                .collect();
             let libraries: Vec<PathBuf> = st
                 .libs
                 .iter()
@@ -482,6 +540,13 @@ impl App {
             } else {
                 crate::deps::Resolved::default()
             };
+            // 预设直接引用到的包一定同步；它们自己的递归依赖跟随「自动带上依赖」。
+            let preset = crate::deps::resolve_dependencies(
+                &preset_deps,
+                &st.all,
+                &libraries,
+                st.settings.auto_dependencies,
+            );
             // 手动勾选的包优先：同名文件冲突时不要让自动依赖顶掉用户的选择。
             let mut manual: Vec<PathBuf> = selected_set.iter().cloned().collect();
             manual.sort();
@@ -492,7 +557,7 @@ impl App {
                     desired.push(p);
                 }
             }
-            for p in &deps.paths {
+            for p in deps.paths.iter().chain(preset.paths.iter()) {
                 if !selected_set.contains(p) && seen.insert(p.clone()) {
                     desired.push(p.clone());
                 }
@@ -500,13 +565,21 @@ impl App {
             let marks: HashSet<String> = deps
                 .paths
                 .iter()
+                .chain(preset.paths.iter())
                 .map(|p| crate::deps::path_key(p))
                 .collect();
+            // 预设引用的包里可能有些已经被手动勾选、或已经作为库依赖算过，不重复计数。
+            let dep_count = deps.auto_count
+                + preset
+                    .paths
+                    .iter()
+                    .filter(|p| !selected_set.contains(*p) && !deps.paths.contains(*p))
+                    .count();
             (
                 PathBuf::from(st.settings.sync_root()),
                 desired,
                 marks,
-                deps.auto_count,
+                dep_count,
                 st.selection_gen,
             )
         };
@@ -637,6 +710,10 @@ impl App {
         }
         self.ui.set_page(page);
         if page == 1 {
+            let preset_key = self.st.borrow().preset_cat.clone();
+            if let Some(key) = preset_key {
+                self.ensure_presets(&key, false);
+            }
             self.ensure_selection();
             self.rebuild_tree();
             self.rebuild_cards();
@@ -856,7 +933,7 @@ impl App {
             self.selection_changed(&mut st);
             remember_selection(&mut st);
         }
-        let selected = st.selection.len() as i32;
+        let selected = (st.selection.len() + st.preset_selection.len()) as i32;
         let cache = st.pkg_cache.clone();
         drop(st);
         cache::save_owned(cache);
@@ -988,6 +1065,58 @@ impl App {
             self.ui.set_status_code(0);
         }
 
+        // 预设扫描完成：代不对（换过游戏）的结果直接丢。
+        let mut preset_done = Vec::new();
+        {
+            let mut st = self.st.borrow_mut();
+            st.preset_rx.retain(|_, rx| match rx.try_recv() {
+                Ok(v) => {
+                    preset_done.push(v);
+                    false
+                }
+                Err(TryRecvError::Empty) => true,
+                Err(TryRecvError::Disconnected) => false,
+            });
+        }
+        if !preset_done.is_empty() {
+            let mut updated = false;
+            let mut selected_count = None;
+            {
+                let mut st = self.st.borrow_mut();
+                for (generation, key, items) in preset_done {
+                    if generation != st.preset_gen {
+                        continue;
+                    }
+                    // 重扫后发现预设已被删除：勾选也要跟着失效，否则底栏会一直带着幽灵计数。
+                    if let Some(cat) = presets::Category::find(&key) {
+                        let root = PathBuf::from(&st.preset_game);
+                        let dir = presets::category_dir(&root, cat);
+                        let known: HashSet<PathBuf> =
+                            items.iter().map(|p| p.vap.clone()).collect();
+                        let before = st.preset_selection.len();
+                        st.preset_selection
+                            .retain(|p| !under(p, &dir) || known.contains(p));
+                        if st.preset_selection.len() != before {
+                            remember_preset_selection(&mut st);
+                            selected_count =
+                                Some(st.selection.len() + st.preset_selection.len());
+                        }
+                    }
+                    st.presets.insert(key, items);
+                    updated = true;
+                }
+            }
+            if let Some(n) = selected_count {
+                self.ui.set_selected_count(n as i32);
+            }
+            if updated {
+                self.rebuild_tree();
+                if self.st.borrow().page == 1 {
+                    self.rebuild_cards();
+                }
+            }
+        }
+
         let mut results = Vec::new();
         while let Ok(r) = self.pool.rx.try_recv() {
             results.push(r);
@@ -1086,8 +1215,9 @@ impl App {
             }
         }
         self.ui.set_status_code(0);
-        self.ui
-            .set_selected_count(self.st.borrow().selection.len() as i32);
+        self.ui.set_selected_count(
+            (self.st.borrow().selection.len() + self.st.borrow().preset_selection.len()) as i32,
+        );
         self.ensure_selection();
         self.rebuild_libraries();
         self.rebuild_tree();
@@ -1162,24 +1292,103 @@ impl App {
     }
 
     fn rebuild_tree(&self) {
+        if self.st.borrow().tree_drag.is_some() {
+            self.st.borrow_mut().tree_dirty = true;
+            return;
+        }
         let st = self.st.borrow();
         let mut rows = Vec::new();
+        let i18n = self.ui.global::<I18n>();
+        let libs_label = i18n.get_library_folders().to_string();
+        let presets_label = i18n.get_preview_section_presets().to_string();
+        let preset_labels = [
+            ("skin", i18n.get_preset_skin().to_string()),
+            ("hair", i18n.get_preset_hair().to_string()),
+            ("clothing", i18n.get_preset_clothing().to_string()),
+            ("appearance", i18n.get_preset_appearance().to_string()),
+        ];
+        // 看预设时不要同时高亮库目录里上次选中的目录。
+        let empty = PathBuf::new();
+        let selected = if st.preset_cat.is_some() {
+            &empty
+        } else {
+            &st.selected_dir
+        };
         let ctx = TreeCtx {
             all: &st.all,
             expanded: &st.expanded,
-            selected: &st.selected_dir,
+            selected,
             selection: &st.selection,
         };
-        for lib in &st.libs {
-            if lib.path.as_os_str().is_empty() {
+        for key in &st.settings.preview_sections {
+            let (label, expanded) = match key.as_str() {
+                "libs" => (&libs_label, st.settings.preview_libs_expanded),
+                _ => (&presets_label, st.settings.preview_presets_expanded),
+            };
+            rows.push(TreeRow {
+                label: label.clone().into(),
+                path: format!("header:{key}").into(),
+                depth: 0,
+                has_children: true,
+                expanded,
+                selected: false,
+                header: true,
+                preset: false,
+                ancestor: false,
+                count: 0,
+                selected_count: 0,
+                check_state: 0,
+            });
+            if !expanded {
                 continue;
             }
-            flatten_tree(&lib.path, 0, &lib.name, &ctx, &mut rows);
+            if key == "libs" {
+                for lib in &st.libs {
+                    if lib.path.as_os_str().is_empty() {
+                        continue;
+                    }
+                    flatten_tree(&lib.path, 0, &lib.name, &ctx, &mut rows);
+                }
+            } else {
+                for (cat_key, cat_label) in &preset_labels {
+                    let items = st.presets.get(*cat_key).cloned().unwrap_or_default();
+                    let count = items.len() as i32;
+                    let selected_count = items
+                        .iter()
+                        .filter(|p| st.preset_selection.contains(&p.vap))
+                        .count() as i32;
+                    let check_state = if selected_count == 0 {
+                        0
+                    } else if selected_count >= count {
+                        1
+                    } else {
+                        2
+                    };
+                    rows.push(TreeRow {
+                        label: cat_label.clone().into(),
+                        path: format!("preset:{cat_key}").into(),
+                        depth: 1,
+                        has_children: false,
+                        expanded: false,
+                        selected: st.preset_cat.as_deref() == Some(*cat_key),
+                        header: false,
+                        preset: true,
+                        ancestor: false,
+                        count,
+                        selected_count,
+                        check_state,
+                    });
+                }
+            }
         }
         st.tree.set_vec(rows);
     }
 
     fn rebuild_cards(self: &Rc<Self>) {
+        if self.st.borrow().preset_cat.is_some() {
+            self.rebuild_preset_cards();
+            return;
+        }
         let mut st = self.st.borrow_mut();
         st.key_index.clear();
 
@@ -1225,6 +1434,7 @@ impl App {
                 image: cached.unwrap_or_default(),
                 size_text: var_pkg::human_size(p.size).into(),
                 deps: p.dependencies.len() as i32,
+                preset: false,
             });
             st.key_index.insert(p.key, idx);
 
@@ -1243,7 +1453,7 @@ impl App {
         st.cards.set_vec(cards);
         st.all = all;
         let shown = end.saturating_sub(start);
-        let selected = st.selection.len();
+        let selected = st.selection.len() + st.preset_selection.len();
         let page_index = st.card_page + 1;
         drop(st);
 
@@ -1261,13 +1471,98 @@ impl App {
             page_index,
             page_count,
         )))));
+        self.ui.set_preset_mode(false);
+    }
+
+    /// 预设卡片：复用库卡片的尺寸与排版，只显示名字和依赖数。
+    fn rebuild_preset_cards(self: &Rc<Self>) {
+        let mut st = self.st.borrow_mut();
+        st.key_index.clear();
+
+        let items = st
+            .preset_cat
+            .as_ref()
+            .and_then(|key| st.presets.get(key))
+            .cloned()
+            .unwrap_or_default();
+        st.visible = items.iter().map(|p| p.vap.clone()).collect();
+        let page_size = st.settings.page_size.max(1) as usize;
+        let page_count = items.len().div_ceil(page_size).max(1);
+        if st.card_page >= page_count {
+            st.card_page = page_count - 1;
+        }
+        let start = st.card_page * page_size;
+        let end = (start + page_size).min(items.len());
+        let mut cards = Vec::with_capacity(end.saturating_sub(start));
+        let mut jobs = Vec::new();
+
+        for (idx, p) in items[start..end].iter().enumerate() {
+            let cached = st.cache.get(&p.key).cloned();
+            let has = cached.is_some();
+            cards.push(VarCard {
+                key: p.key.to_string().into(),
+                creator: "".into(),
+                name: p.name.clone().into(),
+                version: "".into(),
+                kind: 0,
+                badge_color: slint::Color::from_rgb_u8(0, 0, 0),
+                selected: st.preset_selection.contains(&p.vap),
+                dependency: false,
+                has_preview: has,
+                image: cached.unwrap_or_default(),
+                size_text: "".into(),
+                deps: p.deps.len() as i32,
+                preset: true,
+            });
+            st.key_index.insert(p.key, idx);
+
+            if !has
+                && !st.failed.contains(&p.key)
+                && !st.pending.contains(&p.key)
+                && let Some(image) = &p.image
+            {
+                st.pending.insert(p.key);
+                jobs.push(Job {
+                    key: p.key,
+                    var: p.vap.clone(),
+                    preview: Preview::File(image.clone()),
+                });
+            }
+        }
+
+        let total = items.len();
+        let shown = end.saturating_sub(start);
+        let selected = st.selection.len() + st.preset_selection.len();
+        let page_index = st.card_page + 1;
+        st.cards.set_vec(cards);
+        drop(st);
+
+        for job in jobs {
+            self.pool.submit(job);
+        }
+
+        self.ui.set_shown_count(shown as i32);
+        self.ui.set_total_count(total as i32);
+        self.ui.set_selected_count(selected as i32);
+        self.ui.set_page_size(page_size as i32);
+        self.ui.set_page_index(page_index as i32);
+        self.ui.set_page_count(page_count as i32);
+        self.ui.set_page_tokens(ModelRc::from(Rc::new(VecModel::from(page_tokens(
+            page_index,
+            page_count,
+        )))));
+        self.ui.set_preset_mode(true);
     }
 
     fn go_page(self: &Rc<Self>, page: i32) {
         let (page, current) = {
             let st = self.st.borrow();
+            let total = match &st.preset_cat {
+                Some(key) => st.presets.get(key).map_or(0, |v| v.len()),
+                None => st.visible.len(),
+            };
             let page_size = st.settings.page_size.max(1) as usize;
-            let page_count = st.visible.len().div_ceil(page_size).max(1);
+            let page_count = total.div_ceil(page_size).max(1);
             (
                 (page.max(1) as usize - 1).min(page_count - 1),
                 st.card_page,
@@ -1299,10 +1594,24 @@ impl App {
     fn select_dir(self: &Rc<Self>, dir: PathBuf) {
         {
             let mut st = self.st.borrow_mut();
-            if st.selected_dir == dir {
+            // 拖动分区标题松手后的那次点击要丢掉，避免顺带选中别的目录。
+            if let Some(at) = st.suppress_tree_click.take()
+                && at.elapsed() < Duration::from_millis(400)
+            {
+                return;
+            }
+        }
+        if let Some(key) = dir.to_str().and_then(|s| s.strip_prefix("preset:")) {
+            self.select_preset_category(key.to_string());
+            return;
+        }
+        {
+            let mut st = self.st.borrow_mut();
+            if st.selected_dir == dir && st.preset_cat.is_none() {
                 return;
             }
             st.selected_dir = dir;
+            st.preset_cat = None;
             st.card_page = 0;
             remember_nav(&mut st);
         }
@@ -1310,7 +1619,81 @@ impl App {
         self.rebuild_cards();
     }
 
+    /// 选中一个预设分类；再点一次当前分类就是重新扫描（不重启也能看到新预设）。
+    fn select_preset_category(self: &Rc<Self>, key: String) {
+        let rescan = {
+            let mut st = self.st.borrow_mut();
+            let rescan = st.preset_cat.as_deref() == Some(key.as_str());
+            if !rescan {
+                st.preset_cat = Some(key.clone());
+                st.card_page = 0;
+            }
+            rescan
+        };
+        self.ensure_presets(&key, rescan);
+        self.rebuild_tree();
+        self.rebuild_cards();
+    }
+
+    /// 需要时在后台扫一个预设分类。`force` 为真时即使有缓存也重扫。
+    fn ensure_presets(self: &Rc<Self>, key: &str, force: bool) {
+        let Some(game) = self.st.borrow().settings.selected_game().cloned() else {
+            return;
+        };
+        let root = settings::game_root_of(&game.path);
+        let root_text = root.to_string_lossy().to_string();
+        let (key, dir, generation, tx) = {
+            let mut st = self.st.borrow_mut();
+            if st.preset_game != root_text {
+                // 换了游戏：旧结果指向另一个目录，直接作废。
+                st.preset_game = root_text;
+                st.presets.clear();
+                st.preset_rx.clear();
+                st.preset_gen = st.preset_gen.wrapping_add(1);
+            }
+            if !force
+                && (st.presets.contains_key(key) || st.preset_rx.contains_key(key))
+            {
+                return;
+            }
+            let Some(cat) = presets::Category::find(key) else {
+                return;
+            };
+            let dir = presets::category_dir(&root, cat);
+            let (tx, rx) = channel();
+            st.preset_rx.insert(key.to_string(), rx);
+            (key.to_string(), dir, st.preset_gen, tx)
+        };
+        std::thread::spawn(move || {
+            let items = presets::scan(&dir);
+            let _ = tx.send((generation, key, items));
+        });
+    }
+
+    /// 一次把四个预设分类都扫一遍，只是列目录，开销很小；
+    /// 这样侧栏的数量不用点开分类就能显示。
+    fn scan_all_presets(self: &Rc<Self>) {
+        for cat in presets::CATEGORIES {
+            self.ensure_presets(cat.key, false);
+        }
+    }
+
+    /// 换游戏/改游戏路径后调用：预设结果全部作废，并按新路径重新扫全部分类。
+    fn presets_game_changed(self: &Rc<Self>) {
+        {
+            let mut st = self.st.borrow_mut();
+            st.preset_game.clear();
+            st.presets.clear();
+            st.preset_rx.clear();
+            st.preset_gen = st.preset_gen.wrapping_add(1);
+        }
+        self.scan_all_presets();
+    }
+
     fn toggle_dir(self: &Rc<Self>, dir: PathBuf) {
+        if dir.to_str().is_some_and(|s| s.starts_with("preset:")) {
+            return;
+        }
         {
             let mut st = self.st.borrow_mut();
             if !st.expanded.remove(&dir) {
@@ -1327,7 +1710,15 @@ impl App {
         let Some(path) = st.visible.get(offset + idx).cloned() else {
             return;
         };
-        let selected = if st.selection.remove(&path) {
+        let preset = st.preset_cat.is_some();
+        let selected = if preset {
+            if st.preset_selection.remove(&path) {
+                false
+            } else {
+                st.preset_selection.insert(path);
+                true
+            }
+        } else if st.selection.remove(&path) {
             false
         } else {
             st.selection.insert(path);
@@ -1338,11 +1729,39 @@ impl App {
             card.selected = selected;
             st.cards.set_row_data(idx, card);
         }
-        self.ui.set_selected_count(st.selection.len() as i32);
-        remember_selection(&mut st);
+        self.ui
+            .set_selected_count((st.selection.len() + st.preset_selection.len()) as i32);
+        if preset {
+            remember_preset_selection(&mut st);
+        } else {
+            remember_selection(&mut st);
+        }
     }
 
     fn toggle_path(self: &Rc<Self>, dir: PathBuf) {
+        if let Some(key) = dir.to_str().and_then(|s| s.strip_prefix("preset:")) {
+            let count = {
+                let mut st = self.st.borrow_mut();
+                let items = st.presets.get(key).cloned().unwrap_or_default();
+                if items.is_empty() {
+                    return;
+                }
+                let all_selected = items.iter().all(|p| st.preset_selection.contains(&p.vap));
+                for p in &items {
+                    if all_selected {
+                        st.preset_selection.remove(&p.vap);
+                    } else {
+                        st.preset_selection.insert(p.vap.clone());
+                    }
+                }
+                self.selection_changed(&mut st);
+                remember_preset_selection(&mut st);
+                refresh_selected_cards(&mut st);
+                st.selection.len() + st.preset_selection.len()
+            };
+            self.ui.set_selected_count(count as i32);
+            return;
+        }
         let count = {
             let mut st = self.st.borrow_mut();
             let paths: Vec<PathBuf> = st
@@ -1367,9 +1786,187 @@ impl App {
             self.selection_changed(&mut st);
             remember_selection(&mut st);
             refresh_selected_cards(&mut st);
-            st.selection.len()
+            st.selection.len() + st.preset_selection.len()
         };
         self.ui.set_selected_count(count as i32);
+    }
+
+    /// 分区标题点击：切换展开/收起并持久化。拖完松手的那次点击会被丢掉。
+    fn toggle_tree_header(self: &Rc<Self>, index: usize) {
+        {
+            let mut st = self.st.borrow_mut();
+            if let Some(at) = st.suppress_tree_click.take()
+                && at.elapsed() < Duration::from_millis(400)
+            {
+                return;
+            }
+            let Some(row) = st.tree.row_data(index) else { return };
+            if !row.header {
+                return;
+            }
+            match row.path.as_str() {
+                "header:libs" => {
+                    st.settings.preview_libs_expanded = !st.settings.preview_libs_expanded;
+                }
+                "header:presets" => {
+                    st.settings.preview_presets_expanded = !st.settings.preview_presets_expanded;
+                }
+                _ => return,
+            }
+            settings::save(&st.settings);
+        }
+        self.rebuild_tree();
+    }
+
+    /// 侧栏分区标题拖拽（phase：0 按下 / 1 拖动 / 2 松开）。
+    /// 行高固定为 30 + 3 间距，指针的内容坐标可以直接按行号算出来。
+    fn tree_row_pointer(self: &Rc<Self>, index: usize, phase: i32, y_in_row: f32) {
+        let metrics = tree_row_metrics(&self.st.borrow());
+        let Some(&(row_top, _)) = metrics.get(index) else {
+            self.cancel_tree_row_drag();
+            return;
+        };
+        let pointer_y = row_top + y_in_row;
+
+        match phase {
+            0 => {
+                let follow;
+                {
+                    let mut st = self.st.borrow_mut();
+                    let Some(row) = st.tree.row_data(index) else { return };
+                    if !row.header {
+                        return;
+                    }
+                    let members = tree_header_rows(&st);
+                    if !members.contains(&index) {
+                        return;
+                    }
+                    let n = st.tree.row_count();
+                    let mut marks = vec![false; n];
+                    for (j, mark) in marks.iter_mut().enumerate().skip(index + 1) {
+                        let Some(r) = st.tree.row_data(j) else { break };
+                        if r.header {
+                            break;
+                        }
+                        *mark = true;
+                    }
+                    let tops = members.iter().map(|i| metrics[*i].0).collect();
+                    st.tree_drag = Some(TreeDrag {
+                        from: index,
+                        members,
+                        tops,
+                        start_y: pointer_y,
+                        moved: false,
+                    });
+                    follow = marks;
+                }
+                self.ui
+                    .set_tree_row_follow(ModelRc::from(Rc::new(VecModel::from(follow))));
+            }
+            1 => {
+                let mut visual = None;
+                {
+                    let mut st = self.st.borrow_mut();
+                    let Some(mut drag) = st.tree_drag.take() else { return };
+                    drag.moved = drag.moved || (pointer_y - drag.start_y).abs() > 4.0;
+                    if drag.moved {
+                        st.suppress_tree_click = Some(Instant::now());
+                        let from_pos = drag
+                            .members
+                            .iter()
+                            .position(|i| *i == drag.from)
+                            .unwrap_or(0);
+                        let slot = header_drop_slot(&metrics, &drag.members, drag.from, pointer_y);
+                        let slides = tree_group_slides(
+                            &metrics,
+                            &drag.members,
+                            &drag.tops,
+                            from_pos,
+                            slot,
+                            st.tree.row_count(),
+                        );
+                        visual = Some((drag.from as i32, pointer_y - drag.start_y, slides));
+                    }
+                    st.tree_drag = Some(drag);
+                }
+                if let Some((row, dy, slides)) = visual {
+                    self.ui.set_tree_drag_row(row);
+                    self.ui.set_tree_drag_dy(dy);
+                    self.ui
+                        .set_tree_row_slides(ModelRc::from(Rc::new(VecModel::from(slides))));
+                }
+            }
+            2 => {
+                let finish;
+                {
+                    let mut st = self.st.borrow_mut();
+                    let drag = st.tree_drag.take();
+                    finish = drag.and_then(|drag| {
+                        drag.moved.then(|| {
+                            st.suppress_tree_click = Some(Instant::now());
+                            let slot =
+                                header_drop_slot(&metrics, &drag.members, drag.from, pointer_y);
+                            (drag.from, slot)
+                        })
+                    });
+                }
+                self.clear_tree_drag_visuals();
+                if let Some((from, slot)) = finish {
+                    self.apply_tree_header_order(from, slot);
+                }
+                self.rebuild_tree_if_dirty();
+            }
+            _ => {}
+        }
+    }
+
+    fn clear_tree_drag_visuals(&self) {
+        self.ui.set_tree_drag_row(-1);
+        self.ui.set_tree_drag_dy(0.0);
+        self.ui.set_tree_row_follow(ModelRc::from(Rc::new(VecModel::from(Vec::<bool>::new()))));
+        self.ui.set_tree_row_slides(ModelRc::from(Rc::new(VecModel::from(Vec::<f32>::new()))));
+    }
+
+    fn cancel_tree_row_drag(self: &Rc<Self>) {
+        self.st.borrow_mut().tree_drag = None;
+        self.clear_tree_drag_visuals();
+        self.rebuild_tree_if_dirty();
+    }
+
+    fn rebuild_tree_if_dirty(&self) {
+        if self.st.borrow_mut().tree_dirty {
+            self.st.borrow_mut().tree_dirty = false;
+            self.rebuild_tree();
+        }
+    }
+
+    fn apply_tree_header_order(self: &Rc<Self>, from: usize, slot: usize) {
+        let changed;
+        {
+            let mut st = self.st.borrow_mut();
+            let Some(row) = st.tree.row_data(from) else { return };
+            if !row.header {
+                return;
+            }
+            let Some(key) = row.path.strip_prefix("header:") else { return };
+            let key = key.to_string();
+            let mut order: Vec<String> = st
+                .settings
+                .preview_sections
+                .iter()
+                .filter(|k| k.as_str() != key)
+                .cloned()
+                .collect();
+            order.insert(slot.min(order.len()), key);
+            changed = order != st.settings.preview_sections;
+            if changed {
+                st.settings.preview_sections = order;
+                settings::save(&st.settings);
+            }
+        }
+        if changed {
+            self.rebuild_tree();
+        }
     }
 
     fn clear_selection(self: &Rc<Self>) {
@@ -1552,16 +2149,20 @@ impl App {
             }
             // 先把当前游戏的勾选存回去，再切到目标游戏自己的勾选。
             remember_selection(&mut st);
+            remember_preset_selection(&mut st);
             st.settings.game_index = i.max(0) as usize;
             st.settings.normalize();
             st.selection = load_selection(&st.settings);
+            st.preset_selection = load_preset_selection(&st.settings);
             self.selection_changed(&mut st);
-            count = st.selection.len();
+            count = st.selection.len() + st.preset_selection.len();
             crate::settings::save(&st.settings);
         }
         self.ui.set_game_index(i.max(0));
         self.ui.set_selected_count(count as i32);
+        self.presets_game_changed();
         if self.st.borrow().page == 1 {
+            self.rebuild_tree();
             self.rebuild_cards();
         }
     }
@@ -1599,7 +2200,7 @@ impl App {
                 return;
             }
 
-            let mut selection_count = None;
+            let selection_count;
             {
                 let mut st = self.st.borrow_mut();
                 match kind {
@@ -1611,8 +2212,9 @@ impl App {
                         st.settings.game_index = st.settings.games.len() - 1;
                         // 切到新游戏后要显示它自己的勾选，不能沿用上一个游戏的。
                         st.selection = load_selection(&st.settings);
+                        st.preset_selection = load_preset_selection(&st.settings);
                         self.selection_changed(&mut st);
-                        selection_count = Some(st.selection.len());
+                        selection_count = st.selection.len() + st.preset_selection.len();
                     }
                     DialogKind::EditGame(i) => {
                         let old_path = st.settings.games.get(i).map(|g| g.path.clone());
@@ -1624,9 +2226,21 @@ impl App {
                         // 否则下次切回来勾选就全没了（.var 路径其实没变）。
                         if let Some(old) = old_path
                             && old != path_text
-                                && let Some(list) = st.settings.selections.remove(&old) {
-                                    st.settings.selections.insert(path_text.clone(), list);
-                                }
+                        {
+                            if let Some(list) = st.settings.selections.remove(&old) {
+                                st.settings.selections.insert(path_text.clone(), list);
+                            }
+                            if let Some(list) = st.settings.preset_selections.remove(&old) {
+                                st.settings
+                                    .preset_selections
+                                    .insert(path_text.clone(), list);
+                            }
+                        }
+                        // 路径变了以后旧勾选可能已不存在，按新路径重新过滤。
+                        st.selection = load_selection(&st.settings);
+                        st.preset_selection = load_preset_selection(&st.settings);
+                        self.selection_changed(&mut st);
+                        selection_count = st.selection.len() + st.preset_selection.len();
                     }
                     _ => return,
                 }
@@ -1636,11 +2250,11 @@ impl App {
             }
 
             self.ui.set_dialog_open(false);
-            if let Some(n) = selection_count {
-                self.ui.set_selected_count(n as i32);
-                if self.st.borrow().page == 1 {
-                    self.rebuild_cards();
-                }
+            self.ui.set_selected_count(selection_count as i32);
+            self.presets_game_changed();
+            if self.st.borrow().page == 1 {
+                self.rebuild_tree();
+                self.rebuild_cards();
             }
             self.rebuild_games();
             return;
@@ -1673,6 +2287,8 @@ impl App {
                     });
                     st.expanded.insert(path.clone());
                     st.selected_dir = path;
+                    // 「库目录」分区收着时新库看不见，容易以为添加失败。
+                    st.settings.preview_libs_expanded = true;
                 }
                 DialogKind::Edit(i) => {
                     if let Some(l) = st.libs.get_mut(i) {
@@ -1714,8 +2330,10 @@ impl App {
                 let mut st = self.st.borrow_mut();
                 if i < st.settings.games.len() {
                     remember_selection(&mut st);
+                    remember_preset_selection(&mut st);
                     let removed = st.settings.games.remove(i);
                     st.settings.selections.remove(&removed.path);
+                    st.settings.preset_selections.remove(&removed.path);
                     if st.settings.game_index > i {
                         st.settings.game_index -= 1;
                     }
@@ -1724,18 +2342,21 @@ impl App {
                     }
                     st.settings.normalize();
                     st.selection = load_selection(&st.settings);
+                    st.preset_selection = load_preset_selection(&st.settings);
                     self.selection_changed(&mut st);
-                    count = st.selection.len();
+                    count = st.selection.len() + st.preset_selection.len();
                     crate::settings::save(&st.settings);
                 } else {
-                    count = st.selection.len();
+                    count = st.selection.len() + st.preset_selection.len();
                 }
                 st.dialog = DialogKind::None;
             }
             self.ui.set_delete_open(false);
             self.ui.set_selected_count(count as i32);
             self.rebuild_games();
+            self.presets_game_changed();
             if self.st.borrow().page == 1 {
+                self.rebuild_tree();
                 self.rebuild_cards();
             }
             return;
@@ -2151,6 +2772,110 @@ fn version_text(version: &str) -> String {
     }
 }
 
+/// 预览侧栏每行的内容坐标（顶 y、行高）。行高固定 30，行间距 3，顶部内边距 10。
+fn tree_row_metrics(st: &State) -> Vec<(f32, f32)> {
+    let n = st.tree.row_count();
+    let mut out = Vec::with_capacity(n);
+    let mut y = 10.0_f32;
+    for _ in 0..n {
+        out.push((y, 30.0));
+        y += 33.0;
+    }
+    out
+}
+
+/// 当前模型里的分区标题行下标（按视觉顺序）。
+fn tree_header_rows(st: &State) -> Vec<usize> {
+    (0..st.tree.row_count())
+        .filter(|i| st.tree.row_data(*i).is_some_and(|row| row.header))
+        .collect()
+}
+
+/// 分区落点：按「分区中心」判。返回应插入到其余分区里的槽位。
+fn header_drop_slot(
+    metrics: &[(f32, f32)],
+    members: &[usize],
+    from: usize,
+    pointer_y: f32,
+) -> usize {
+    let list_end = metrics
+        .last()
+        .map(|(top, height)| top + height + 3.0)
+        .unwrap_or(0.0);
+    let section_end = |start: usize| -> f32 {
+        members
+            .iter()
+            .copied()
+            .find(|i| *i > start)
+            .map(|next| metrics[next].0)
+            .unwrap_or(list_end)
+    };
+    let drag_slot = members.iter().position(|i| *i == from).unwrap_or(0);
+    let remaining: Vec<usize> = members
+        .iter()
+        .enumerate()
+        .filter(|(slot, _)| *slot != drag_slot)
+        .map(|(_, i)| *i)
+        .collect();
+    remaining
+        .iter()
+        .filter(|start| {
+            let top = metrics[**start].0;
+            top + (section_end(**start) - top) / 2.0 < pointer_y
+        })
+        .count()
+}
+
+/// 组内让位偏移表（下标 = 模型行下标）。被拖行跟手，不在这里。
+fn tree_group_slides(
+    metrics: &[(f32, f32)],
+    members: &[usize],
+    tops: &[f32],
+    from_pos: usize,
+    slot: usize,
+    n_rows: usize,
+) -> Vec<f32> {
+    let mut out = vec![0.0_f32; n_rows];
+    let m = members.len();
+    if m == 0 || from_pos >= m || tops.len() != m {
+        return out;
+    }
+    let block_h = |p: usize| -> f32 {
+        let start = members[p];
+        let end = if p + 1 < m { members[p + 1] } else { n_rows };
+        let start_top = metrics.get(start).map(|(t, _)| *t).unwrap_or(0.0);
+        let mut bottom = start_top;
+        for r in start..end {
+            if let Some(&(t, h)) = metrics.get(r) {
+                bottom = bottom.max(t + h);
+            }
+        }
+        (bottom - start_top).max(0.0) + 3.0
+    };
+    let mut order: Vec<usize> = (0..m).filter(|p| *p != from_pos).collect();
+    order.insert(slot.min(order.len()), from_pos);
+    let mut y = tops.first().copied().unwrap_or(0.0);
+    let mut final_top = vec![0.0_f32; m];
+    for p in &order {
+        final_top[*p] = y;
+        y += block_h(*p);
+    }
+    for p in 0..m {
+        if p != from_pos {
+            out[members[p]] = final_top[p] - tops[p];
+        }
+    }
+    let mut owner: Option<usize> = None;
+    for r in 0..n_rows {
+        if members.contains(&r) {
+            owner = Some(r);
+        } else if let Some(h) = owner {
+            out[r] = out[h];
+        }
+    }
+    out
+}
+
 struct TreeCtx<'a> {
     all: &'a [VarPackage],
     expanded: &'a HashSet<PathBuf>,
@@ -2188,6 +2913,8 @@ fn flatten_tree(
         has_children: !children.is_empty(),
         expanded: ctx.expanded.contains(dir),
         selected: is_selected,
+        header: false,
+        preset: false,
         ancestor: !is_selected
             && !ctx.selected.as_os_str().is_empty()
             && under(ctx.selected, dir),
@@ -2298,14 +3025,32 @@ fn load_selection(cfg: &Settings) -> HashSet<PathBuf> {
         .unwrap_or_default()
 }
 
+/// 当前游戏已经记下的预设勾选（只保留磁盘上还存在的 `.vap`）。
+fn load_preset_selection(cfg: &Settings) -> HashSet<PathBuf> {
+    cfg.selected_game()
+        .and_then(|g| cfg.preset_selections.get(&g.path))
+        .map(|list| {
+            list.iter()
+                .filter(|p| Path::new(p).is_file())
+                .map(PathBuf::from)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// 把当前页卡片的勾选状态从 selection 同步回来，不重建模型、不影响滚动位置。
 fn refresh_selected_cards(st: &mut State) {
+    let preset = st.preset_cat.is_some();
     let offset = st.card_page * st.settings.page_size as usize;
     for i in 0..st.cards.row_count() {
         let Some(path) = st.visible.get(offset + i).cloned() else {
             break;
         };
-        let selected = st.selection.contains(&path);
+        let selected = if preset {
+            st.preset_selection.contains(&path)
+        } else {
+            st.selection.contains(&path)
+        };
         if let Some(mut card) = st.cards.row_data(i)
             && card.selected != selected
         {
@@ -2320,6 +3065,27 @@ fn refresh_tree_checks(st: &mut State) {
     let updates: Vec<(usize, i32, i32)> = (0..st.tree.row_count())
         .filter_map(|i| {
             let row = st.tree.row_data(i)?;
+            if row.header {
+                return None;
+            }
+            if row.preset {
+                let key = row.path.as_str().strip_prefix("preset:").unwrap_or("");
+                let items = st.presets.get(key)?;
+                let total = items.len();
+                let selected = items
+                    .iter()
+                    .filter(|p| st.preset_selection.contains(&p.vap))
+                    .count();
+                let state = if selected == 0 {
+                    0
+                } else if selected >= total {
+                    1
+                } else {
+                    2
+                };
+                return (row.check_state != state || row.selected_count != selected as i32)
+                    .then_some((i, selected as i32, state));
+            }
             let dir = PathBuf::from(row.path.as_str());
             let total = count_in(&st.all, &dir);
             let selected = st
@@ -2374,6 +3140,22 @@ fn remember_selection(st: &mut State) {
         .collect();
     list.sort();
     st.settings.selections.insert(key, list);
+    crate::settings::save(&st.settings);
+}
+
+/// 预设勾选同样按游戏分别记住。
+fn remember_preset_selection(st: &mut State) {
+    let Some(game) = st.settings.selected_game() else {
+        return;
+    };
+    let key = game.path.clone();
+    let mut list: Vec<String> = st
+        .preset_selection
+        .iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect();
+    list.sort();
+    st.settings.preset_selections.insert(key, list);
     crate::settings::save(&st.settings);
 }
 

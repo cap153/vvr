@@ -25,48 +25,65 @@ struct Candidate {
     version: String,
 }
 
-pub fn resolve(
-    selected: &HashSet<PathBuf>,
-    packages: &[VarPackage],
-    libraries: &[PathBuf],
-) -> Resolved {
-    if packages.is_empty() || libraries.is_empty() {
-        return Resolved::default();
-    }
+/// 按库顺序建立的三套索引，依赖解析和预设同步共用。
+struct Index {
+    exact: HashMap<String, usize>,
+    by_base: HashMap<String, Vec<Candidate>>,
+    by_path: HashMap<String, usize>,
+}
 
-    // 按库顺序、路径排序后再建索引，保证“先命中先用”。
-    let mut keyed: Vec<(usize, String, usize)> = packages
-        .iter()
-        .enumerate()
-        .map(|(i, p)| (order_of(&p.path, libraries), path_key(&p.path), i))
-        .collect();
-    keyed.sort();
+impl Index {
+    fn new(packages: &[VarPackage], libraries: &[PathBuf]) -> Self {
+        // 按库顺序、路径排序后再建索引，保证“先命中先用”。
+        let mut keyed: Vec<(usize, String, usize)> = packages
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (order_of(&p.path, libraries), path_key(&p.path), i))
+            .collect();
+        keyed.sort();
 
-    let mut exact: HashMap<String, usize> = HashMap::new();
-    let mut by_base: HashMap<String, Vec<Candidate>> = HashMap::new();
-    let mut by_path: HashMap<String, usize> = HashMap::new();
+        let mut index = Index {
+            exact: HashMap::new(),
+            by_base: HashMap::new(),
+            by_path: HashMap::new(),
+        };
 
-    for (_, _, idx) in keyed {
-        let p = &packages[idx];
-        by_path.entry(path_key(&p.path)).or_insert(idx);
-        let base = identity_base(p);
-        if base.is_empty() {
-            continue;
+        for (_, _, idx) in keyed {
+            let p = &packages[idx];
+            index.by_path.entry(path_key(&p.path)).or_insert(idx);
+            let base = identity_base(p);
+            if base.is_empty() {
+                continue;
+            }
+            let exact_key = format!("{base}.{}", p.version.to_lowercase());
+            index.exact.entry(exact_key).or_insert(idx);
+            index.by_base.entry(base).or_default().push(Candidate {
+                idx,
+                version: p.version.clone(),
+            });
         }
-        let exact_key = format!("{base}.{}", p.version.to_lowercase());
-        exact.entry(exact_key).or_insert(idx);
-        by_base.entry(base).or_default().push(Candidate {
-            idx,
-            version: p.version.clone(),
-        });
-    }
-    // 每个“作者.包名”内部：版本高的在前，同版本按库顺序/路径（上面的 order）。
-    for list in by_base.values_mut() {
-        list.sort_by(|a, b| version_cmp(&b.version, &a.version));
+        // 每个“作者.包名”内部：版本高的在前，同版本按库顺序/路径（上面的 order）。
+        for list in index.by_base.values_mut() {
+            list.sort_by(|a, b| version_cmp(&b.version, &a.version));
+        }
+        index
     }
 
-    let mut cache: HashMap<String, Option<usize>> = HashMap::new();
-    let mut resolved = |dep: &str| -> Option<usize> {
+    fn resolve_one(&self, key: &str) -> Option<usize> {
+        if let Some(base) = key.strip_suffix(".latest") {
+            return self.by_base.get(base).and_then(|list| list.first()).map(|c| c.idx);
+        }
+        if let Some((base, min)) = key.split_once(".min.") {
+            let list = self.by_base.get(base)?;
+            return list
+                .iter()
+                .find(|c| version_cmp(&c.version, min) != std::cmp::Ordering::Less)
+                .map(|c| c.idx);
+        }
+        self.exact.get(key).copied()
+    }
+
+    fn dep(&self, cache: &mut HashMap<String, Option<usize>>, dep: &str) -> Option<usize> {
         let key = dep.trim().to_lowercase();
         if key.is_empty() {
             return None;
@@ -74,15 +91,28 @@ pub fn resolve(
         if let Some(hit) = cache.get(&key) {
             return *hit;
         }
-        let result = resolve_one(&key, &exact, &by_base);
+        let result = self.resolve_one(&key);
         cache.insert(key, result);
         result
-    };
+    }
+}
+
+pub fn resolve(
+    selected: &HashSet<PathBuf>,
+    packages: &[VarPackage],
+    libraries: &[PathBuf],
+) -> Resolved {
+    if selected.is_empty() || packages.is_empty() || libraries.is_empty() {
+        return Resolved::default();
+    }
+
+    let index = Index::new(packages, libraries);
+    let mut cache: HashMap<String, Option<usize>> = HashMap::new();
 
     let manual: HashSet<String> = selected.iter().map(|p| path_key(p)).collect();
     let mut queue: VecDeque<usize> = VecDeque::new();
     for p in selected {
-        if let Some(&idx) = by_path.get(&path_key(p)) {
+        if let Some(&idx) = index.by_path.get(&path_key(p)) {
             queue.push_back(idx);
         }
     }
@@ -96,39 +126,70 @@ pub fn resolve(
             continue;
         }
         for dep in &packages[idx].dependencies {
-            let Some(hit) = resolved(dep) else { continue };
+            let Some(hit) = index.dep(&mut cache, dep) else { continue };
             let hit_key = path_key(&packages[hit].path);
             marks.insert(hit_key);
             queue.push_back(hit);
         }
     }
 
+    collect(index, packages, marks, &manual)
+}
+
+/// 从一组包 ID（预设里引用的 `作者.包名.版本`）出发算依赖闭包。
+/// `recursive` 为假时只取直接引用到的包，不展开它们自己的依赖。
+pub fn resolve_dependencies(
+    deps: &[String],
+    packages: &[VarPackage],
+    libraries: &[PathBuf],
+    recursive: bool,
+) -> Resolved {
+    if deps.is_empty() || packages.is_empty() || libraries.is_empty() {
+        return Resolved::default();
+    }
+
+    let index = Index::new(packages, libraries);
+    let mut cache: HashMap<String, Option<usize>> = HashMap::new();
+    let mut marks: HashSet<String> = HashSet::new();
+    let mut queue: VecDeque<usize> = VecDeque::new();
+
+    for dep in deps {
+        let Some(hit) = index.dep(&mut cache, dep) else { continue };
+        marks.insert(path_key(&packages[hit].path));
+        queue.push_back(hit);
+    }
+
+    if recursive {
+        let mut processed: HashSet<String> = HashSet::new();
+        while let Some(idx) = queue.pop_front() {
+            if !processed.insert(path_key(&packages[idx].path)) {
+                continue;
+            }
+            for dep in &packages[idx].dependencies {
+                let Some(hit) = index.dep(&mut cache, dep) else { continue };
+                marks.insert(path_key(&packages[hit].path));
+                queue.push_back(hit);
+            }
+        }
+    }
+
+    collect(index, packages, marks, &HashSet::new())
+}
+
+fn collect(
+    index: Index,
+    packages: &[VarPackage],
+    marks: HashSet<String>,
+    manual: &HashSet<String>,
+) -> Resolved {
     let mut paths: Vec<PathBuf> = marks
         .iter()
-        .filter_map(|k| by_path.get(k))
+        .filter_map(|k| index.by_path.get(k))
         .map(|&idx| packages[idx].path.clone())
         .collect();
     paths.sort();
     let auto_count = marks.iter().filter(|k| !manual.contains(*k)).count();
     Resolved { paths, auto_count }
-}
-
-fn resolve_one(
-    key: &str,
-    exact: &HashMap<String, usize>,
-    by_base: &HashMap<String, Vec<Candidate>>,
-) -> Option<usize> {
-    if let Some(base) = key.strip_suffix(".latest") {
-        return by_base.get(base).and_then(|list| list.first()).map(|c| c.idx);
-    }
-    if let Some((base, min)) = key.split_once(".min.") {
-        let list = by_base.get(base)?;
-        return list
-            .iter()
-            .find(|c| version_cmp(&c.version, min) != std::cmp::Ordering::Less)
-            .map(|c| c.idx);
-    }
-    exact.get(key).copied()
 }
 
 fn identity_base(p: &VarPackage) -> String {

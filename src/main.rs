@@ -6,6 +6,7 @@ mod deps;
 mod i18n;
 mod link_sync;
 mod paths;
+mod presets;
 mod service;
 mod settings;
 mod library;

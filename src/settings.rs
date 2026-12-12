@@ -29,6 +29,9 @@ pub struct Settings {
     /// 每个游戏各自记住的预览页勾选：游戏路径 -> .var 路径列表。
     #[serde(default)]
     pub selections: HashMap<String, Vec<String>>,
+    /// 每个游戏各自记住的预设勾选：游戏路径 -> .vap 路径列表。
+    #[serde(default)]
+    pub preset_selections: HashMap<String, Vec<String>>,
     /// 旧版单一路径；仅用于从旧配置迁移，保存时跟选中游戏保持一致。
     #[serde(default)]
     pub sync_root: String,
@@ -50,6 +53,15 @@ pub struct Settings {
     /// 预览页上次展开的目录列表。
     #[serde(default)]
     pub expanded_dirs: Vec<String>,
+    /// 预览页侧栏分区顺序：libs / presets。
+    #[serde(default = "default_preview_sections")]
+    pub preview_sections: Vec<String>,
+    /// 「库目录」分区是否展开。
+    #[serde(default = "default_true")]
+    pub preview_libs_expanded: bool,
+    /// 「预设」分区是否展开。
+    #[serde(default = "default_true")]
+    pub preview_presets_expanded: bool,
 }
 
 pub const PAGE_SIZES: [u32; 4] = [20, 50, 100, 200];
@@ -78,6 +90,14 @@ fn default_sidebar_width() -> f32 {
     236.0
 }
 
+fn default_preview_sections() -> Vec<String> {
+    vec!["libs".into(), "presets".into()]
+}
+
+fn default_true() -> bool {
+    true
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -86,6 +106,7 @@ impl Default for Settings {
             games: Vec::new(),
             game_index: 0,
             selections: HashMap::new(),
+            preset_selections: HashMap::new(),
             sync_root: String::new(),
             auto_dependencies: true,
             thumb_cache_mb: crate::thumbs::DEFAULT_CACHE_MB,
@@ -93,6 +114,9 @@ impl Default for Settings {
             last_page: 0,
             last_dir: String::new(),
             expanded_dirs: Vec::new(),
+            preview_sections: default_preview_sections(),
+            preview_libs_expanded: true,
+            preview_presets_expanded: true,
         }
     }
 }
@@ -122,6 +146,19 @@ impl Settings {
         );
         self.page_size = normalize_page_size(self.page_size);
         self.last_page = self.last_page.min(2);
+        let wanted = default_preview_sections();
+        let mut sections: Vec<String> = Vec::new();
+        for key in &self.preview_sections {
+            if wanted.contains(key) && !sections.contains(key) {
+                sections.push(key.clone());
+            }
+        }
+        for key in &wanted {
+            if !sections.contains(key) {
+                sections.push(key.clone());
+            }
+        }
+        self.preview_sections = sections;
         if self.game_index >= self.games.len() {
             self.game_index = 0;
         }
@@ -145,7 +182,7 @@ pub fn addon_packages_of(root: &str) -> PathBuf {
 }
 
 /// 旧配置里存的是 AddonPackages 本身；游戏路径存的是它的上一级。
-fn game_root_of(path: &str) -> PathBuf {
+pub fn game_root_of(path: &str) -> PathBuf {
     let p = std::path::Path::new(path);
     if is_addon_packages(p) {
         p.parent().map(|x| x.to_path_buf()).unwrap_or_else(|| p.to_path_buf())

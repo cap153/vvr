@@ -39,6 +39,8 @@ export struct VarCard {
     image: image,
     size-text: string,
     deps: int,
+    /// 人物预设：只显示名字和依赖数，不显示作者/版本/大小；可勾选后同步其引用的包。
+    preset: bool,
 }
 
 export struct TreeRow {
@@ -48,6 +50,10 @@ export struct TreeRow {
     has-children: bool,
     expanded: bool,
     selected: bool,
+    /// 侧栏分区标题（库目录 / 预设），不参与目录选择和勾选。
+    header: bool,
+    /// 预设分类行（皮肤/发型/…），勾选框控制该分类下全部预设。
+    preset: bool,
     /// 是当前选中目录的上级路径：画虚线框提示层级。
     ancestor: bool,
     count: int,

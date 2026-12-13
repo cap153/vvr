@@ -50,6 +50,15 @@ Notes for agents working in this repo.
   and Slint.
 - UI strings live in `ui/i18n.slint`; add ZH and EN together.
 
+## ScrollView scrollbars (hard rule)
+
+- Keep content width. Never shrink `cols`, `cell-w`, or grid width to reserve scrollbar space.
+- Overflow right instead: `width: parent.width + Gpx`, `grid-width: self.width - Gpx`;
+  compute `cols` / `cell-w` from `grid-width`.
+- Cover picker: `G = 29px`.
+- No ancestor may clip the scrollbar. It must be fully visible, right of the content.
+- Verify with a headless snapshot: scrollbar complete, content uncovered, width unchanged.
+
 ## Single-line text inputs (hard rule)
 
 - Any single-line input you add or modify must use `SingleLineEdit`; never add a raw `TextInput` or a local reimplementation. Migrate legacy raw inputs when touching that component.

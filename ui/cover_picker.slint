@@ -183,7 +183,6 @@ export component CoverPicker inherits Rectangle {
                 Rectangle {
                     horizontal-stretch: 1;
                     background: Theme.bg;
-                    clip: true;
 
                     if (root.options.length == 0) : VerticalLayout {
                         alignment: center;
@@ -205,14 +204,18 @@ export component CoverPicker inherits Rectangle {
                     }
 
                     cover-scroll := ScrollView {
-                        width: 100%;
+                        // ScrollView 的滚动条固定在右缘 14px 内，直接铺满会把最右一列封面盖住。
+                        // 向右溢出 29px：网格保持原宽度，滚动条落在封面右侧的 gutter 里。
+                        width: parent.width + 29px;
                         height: 100%;
                         content-width: self.visible-width;
 
-                        property <int> cols: Math.max(1, Math.floor((self.width - 4px) / 170px));
-                        property <length> cell-w: Math.max(130px, (self.visible-width - (self.cols - 1) * 12px) / self.cols);
+                        property <length> grid-width: self.width - 29px;
+                        property <int> cols: Math.max(1, Math.floor((self.grid-width - 4px) / 170px));
+                        property <length> cell-w: Math.max(130px, (self.grid-width - (self.cols - 1) * 12px) / self.cols);
 
                         GridLayout {
+                            width: cover-scroll.grid-width;
                             spacing: 12px;
 
                             for opt[i] in root.options : CoverCell {

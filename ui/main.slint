@@ -4,13 +4,14 @@ import { VarCardView } from "var_card.slint";
 import { TreeRowView } from "tree_row.slint";
 import { LibDialog, DeleteDialog, GroupDialog } from "dialog.slint";
 import { RuleDialog } from "rule_dialog.slint";
-import { SingleLineEdit } from "single_line_edit.slint";
 import { I18n } from "i18n.slint";
 export { I18n } from "i18n.slint";
 import { SettingsPage } from "settings_page.slint";
 import { Pagination } from "pagination.slint";
 import { CoverPicker } from "cover_picker.slint";
 import { LibraryPage } from "library_page.slint";
+import { SearchBox } from "search_box.slint";
+import { VarPicker } from "var_picker.slint";
 
 export component MainWindow inherits Window {
     title: I18n.app_title;
@@ -32,6 +33,20 @@ export component MainWindow inherits Window {
     in property <[VarCard]> cards: [];
     in property <[TreeRow]> tree: [];
     in property <[LibraryRow]> libraries: [];
+    /// 规则弹窗的手动 VAR 包数量。
+    in property <int> rule-manual-count: 0;
+    in-out property <bool> var-picker-open: false;
+    in property <[TreeRow]> var-picker-tree: [];
+    in property <[VarCard]> var-picker-cards: [];
+    in property <int> var-picker-page-index: 1;
+    in property <int> var-picker-page-count: 1;
+    in property <[int]> var-picker-page-tokens: [];
+    in property <int> var-picker-page-size: 50;
+    in-out property <string> var-picker-search-text: "";
+    in-out property <int> var-picker-scroll-token: 0;
+    in-out property <length> var-picker-scroll-target: 0px;
+    in-out property <length> var-picker-scroll-pos: 0px;
+
     /// 封面选择器：目标库名、左侧库列表、右侧候选图、分页状态。
     in property <bool> cover-open: false;
     in property <string> cover-target-name: "";
@@ -171,7 +186,6 @@ export component MainWindow inherits Window {
     callback tree-toggle(path: string);
     callback tree-toggle-all(path: string);
     callback tree-header-toggle(index: int);
-    callback tree-header-context(index: int);
     callback tree-header-add(index: int);
     callback tree-group-edit(index: int);
     callback tree-rule-context(index: int);
@@ -215,6 +229,17 @@ export component MainWindow inherits Window {
     callback cover-picked(index: int);
     callback cover-page-selected(page: int);
     callback cover-page-size-changed(size: int);
+
+    callback rule-add-vars();
+    callback var-picker-close();
+    callback var-picker-confirm();
+    callback var-picker-tree-select(path: string);
+    callback var-picker-tree-toggle(path: string);
+    callback var-picker-tree-toggle-all(path: string);
+    callback var-picker-card-toggle(index: int);
+    callback var-picker-search-edited(text: string);
+    callback var-picker-page-selected(page: int);
+    callback var-picker-page-size-changed(size: int);
 
     VerticalLayout {
         spacing: 0px;
@@ -262,95 +287,10 @@ export component MainWindow inherits Window {
                     vertical-alignment: center;
                 }
 
-                if (root.page == 1) : Rectangle {
-                    width: 230px;
-                    height: 28px;
-                    border-radius: 7px;
-                    background: Theme.input-bg;
-                    border-width: 1px;
-                    border-color: search-input.has-focus ? Theme.accent : Theme.card-border;
-
-                    HorizontalLayout {
-                        padding-left: 8px;
-                        padding-right: 6px;
-                        spacing: 4px;
-
-                        Text {
-                            text: "⌕";
-                            color: Theme.text-dim;
-                            font-family: Theme.symbol-font-family;
-                            font-size: 13px;
-                            vertical-alignment: center;
-                        }
-
-                        search-input := SingleLineEdit {
-                            horizontal-stretch: 1;
-                            min-width: 0px;
-                            height: 100%;
-                            text <=> root.search-text;
-                            font-size: 12px;
-                            text-color: Theme.text;
-                            selection-background: Theme.accent;
-                            selection-foreground: Theme.accent-text;
-                            mouse-pressed: root.mouse-left-pressed;
-                            text-changed(t) => { root.search-edited(t); }
-                            key-pressed(event) => {
-                                if (event.text == Key.Escape) {
-                                    root.search-text = "";
-                                    root.search-edited("");
-                                    return accept;
-                                }
-                                return reject;
-                            }
-                        }
-
-                        if (root.search-text != "") : Rectangle {
-                            width: 16px;
-                            height: 100%;
-                            background: transparent;
-
-                            clear-box := Rectangle {
-                                width: 16px;
-                                height: 16px;
-                                y: (parent.height - self.height) / 2;
-                                border-radius: 4px;
-                                background: clear-search.has-hover ? Theme.close-hover : transparent;
-
-                                Path {
-                                    x: (parent.width - self.width) / 2;
-                                    y: (parent.height - self.height) / 2;
-                                    width: 8px;
-                                    height: 8px;
-                                    viewbox-width: 10;
-                                    viewbox-height: 10;
-                                    stroke: clear-search.has-hover ? #ffffff : Theme.text-dim;
-                                    stroke-width: 1.15px;
-                                    stroke-line-cap: round;
-                                    commands: "M 1.2 1.2 L 8.8 8.8 M 8.8 1.2 L 1.2 8.8";
-                                }
-
-                                clear-search := TouchArea {
-                                    width: 100%;
-                                    height: 100%;
-                                    clicked => {
-                                        root.search-text = "";
-                                        root.search-edited("");
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if (root.search-text == "") : Text {
-                        x: 30px;
-                        width: parent.width - 38px;
-                        height: 100%;
-                        text: I18n.search_placeholder;
-                        color: Theme.text-disabled;
-                        font-size: 12px;
-                        vertical-alignment: center;
-                        overflow: elide;
-                    }
+                if (root.page == 1) : SearchBox {
+                    text <=> root.search-text;
+                    mouse-pressed: root.mouse-left-pressed;
+                    edited(t) => { root.search-edited(t); }
                 }
             }
         }
@@ -433,7 +373,6 @@ export component MainWindow inherits Window {
                                     toggled => { root.tree-toggle(root.tree[i].path); }
                                     toggled_all => { root.tree-toggle-all(root.tree[i].path); }
                                     header-toggle(index) => { root.tree-header-toggle(index); }
-                                    header-context(index) => { root.tree-header-context(index); }
                                     header-add(index) => { root.tree-header-add(index); }
                                     group-edit(index) => { root.tree-group-edit(index); }
                                     rule-context(index) => { root.tree-rule-context(index); }
@@ -758,6 +697,8 @@ export component MainWindow inherits Window {
 
     if (root.rule-open) : RuleDialog {
         edit-mode: root.rule-edit-mode;
+        manual-count: root.rule-manual-count;
+        add-vars => { root.rule-add-vars(); }
         rule-name <=> root.rule-name;
         rule-group <=> root.rule-group;
         group-options: root.rule-group-options;
@@ -795,6 +736,30 @@ export component MainWindow inherits Window {
         name-changed(text) => { root.group-edit-name-changed(text); }
         confirm => { root.group-edit-save(); }
         cancel => { root.group-edit-cancel(); }
+    }
+
+    if (root.var-picker-open) : VarPicker {
+        open: true;
+        tree: root.var-picker-tree;
+        cards: root.var-picker-cards;
+        page-index: root.var-picker-page-index;
+        page-count: root.var-picker-page-count;
+        page-tokens: root.var-picker-page-tokens;
+        page-size: root.var-picker-page-size;
+        search-text <=> root.var-picker-search-text;
+        scroll-token <=> root.var-picker-scroll-token;
+        scroll-target: root.var-picker-scroll-target;
+        mouse-pressed: root.mouse-left-pressed;
+        closed => { root.var-picker-close(); }
+        confirmed => { root.var-picker-confirm(); }
+        tree-select(path) => { root.var-picker-tree-select(path); }
+        tree-toggle(path) => { root.var-picker-tree-toggle(path); }
+        tree-toggle-all(path) => { root.var-picker-tree-toggle-all(path); }
+        card-toggle(index) => { root.var-picker-card-toggle(index); }
+        search-edited(text) => { root.var-picker-search-edited(text); }
+        page-selected(page) => { root.var-picker-page-selected(page); }
+        page-size-changed(size) => { root.var-picker-page-size-changed(size); }
+        scroll-changed(y) => { root.var-picker-scroll-pos = y; }
     }
 
     if (root.cover-open) : CoverPicker {

@@ -5,6 +5,8 @@ export component VarCardView inherits Rectangle {
     in property <VarCard> card;
     /// 卡片在当前页模型里的下标，供窗口层读取 tip-lines。
     in property <int> card-index;
+    /// 名称行下方的版本/大小/依赖行；选择器里可关掉。
+    in property <bool> show-meta: true;
     private property <bool> hover: false;
     private property <bool> name-overflow: name-measure.preferred-width > name-layout.width + 1px;
 
@@ -146,7 +148,7 @@ export component VarCardView inherits Rectangle {
                     }
                 }
 
-                HorizontalLayout {
+                if (root.show-meta) : HorizontalLayout {
                     min-width: 0px;
                     spacing: 6px;
 

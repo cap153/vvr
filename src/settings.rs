@@ -34,6 +34,9 @@ pub struct PackageRule {
     pub group: String,
     #[serde(default)]
     pub conditions: Vec<RuleCondition>,
+    /// 手动加入规则的 VAR 包路径。
+    #[serde(default)]
+    pub manual_vars: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

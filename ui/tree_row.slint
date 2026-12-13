@@ -90,8 +90,6 @@ export component TreeRowView inherits Rectangle {
     callback toggled();
     callback toggled_all();
     callback header-toggle(int);
-    /// 分区标题右键：直接全选/取消全选该分区，不弹菜单。
-    callback header-context(int);
     /// 规则分区标题右侧的添加按钮。
     callback header-add(int);
     /// 规则分组标题右侧的编辑按钮：重命名分组。
@@ -118,12 +116,6 @@ export component TreeRowView inherits Rectangle {
             }
         }
         pointer-event(event) => {
-            if (event.kind == PointerEventKind.down
-                && event.button == PointerEventButton.right
-                && root.item.header) {
-                root.header-context(root.row-index);
-                return EventResult.accept;
-            }
             if (event.kind == PointerEventKind.down
                 && event.button == PointerEventButton.right
                 && root.item.rule) {

@@ -12,6 +12,7 @@ export global I18n {
     out property <string> nav_settings: zh ? "设置" : "Settings";
 
     out property <string> library_folders: zh ? "库目录" : "Library folders";
+    out property <string> all_libraries: zh ? "全部" : "All";
     out property <string> add_library: zh ? "添加库目录" : "Add library";
     out property <string> no_libraries: zh ? "还没有添加库目录" : "No library folders yet";
     out property <string> no_libraries_hint: zh
@@ -21,6 +22,7 @@ export global I18n {
     out property <string> edit: zh ? "编辑" : "Edit";
     out property <string> delete: zh ? "删除" : "Delete";
     out property <string> cancel: zh ? "取消" : "Cancel";
+    out property <string> confirm: zh ? "确认" : "Confirm";
     out property <string> save: zh ? "保存" : "Save";
     out property <string> add: zh ? "添加" : "Add";
     out property <string> browse: zh ? "浏览…" : "Browse…";
@@ -110,17 +112,19 @@ export global I18n {
     out property <string> rule_match_path: zh ? "匹配路径" : "Match path";
     out property <string> rule_add: zh ? "添加规则" : "Add rule";
     out property <string> rule_choose_kind: zh ? "选择规则类型" : "Rule type";
+    out property <string> var_picker_title: zh ? "添加VAR包" : "Add VARs";
+    out property <string> var_picker_empty: zh ? "没有可添加的VAR包" : "No VAR packages";
     out property <string> rule_type_name: zh ? "名称规则" : "Name rule";
     out property <string> rule_type_path: zh ? "路径规则" : "Path rule";
     out property <string> rule_remove: zh ? "移除规则" : "Remove";
     out property <string> rule_pick_path: zh ? "选择路径" : "Choose a folder";
     out property <string> rule_no_conditions: zh
-        ? "还没有条件，点「添加规则」开始"
-        : "No conditions yet — click Add rule";
+        ? "还没有条件或手动 VAR 包"
+        : "No conditions or manual VARs yet";
     out property <string> rule_err_name: zh ? "请输入规则名称" : "Enter a rule name";
     out property <string> rule_err_empty: zh
-        ? "至少添加一条规则条件"
-        : "Add at least one condition";
+        ? "至少添加一条条件或手动 VAR 包"
+        : "Add a condition or a manual VAR";
     out property <string> rule_err_condition: zh
         ? "规则条件不能为空"
         : "A rule condition cannot be empty";
@@ -215,6 +219,10 @@ export global I18n {
 
     public pure function deps(n: int) -> string {
         return zh ? "依赖 " + n : "deps " + n;
+    }
+
+    public pure function rule_add_vars(n: int) -> string {
+        return "+ " + (zh ? "添加VAR包" : "Add VARs") + (n > 0 ? " (" + n + ")" : "");
     }
 
     public pure function cover_picker_title(name: string) -> string {

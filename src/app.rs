@@ -64,6 +64,7 @@ struct RuleDraft {
     name: String,
     group: String,
     conditions: Vec<settings::RuleCondition>,
+    manual_vars: Vec<PathBuf>,
     new_kind: u8,
     path_open: Option<usize>,
     path_expanded: HashSet<PathBuf>,
@@ -112,6 +113,11 @@ struct State {
     cover_options: Rc<VecModel<CoverOption>>,
     /// 封面候选图 key -> 当前页下标。
     cover_key_index: HashMap<u64, usize>,
+    var_picker: VarPickerState,
+    var_picker_tree: Rc<VecModel<TreeRow>>,
+    var_picker_cards: Rc<VecModel<VarCard>>,
+    /// VAR 选择器当前页缩略图 key -> 当前页下标。
+    var_picker_key_index: HashMap<u64, usize>,
     scan_rx: Option<Receiver<(u64, ScanOutput)>>,
     scan_gen: u64,
     usn: HashMap<String, UsnCheckpoint>,
@@ -198,6 +204,23 @@ struct CoverPickerState {
     paths: Vec<PathBuf>,
 }
 
+/// 规则弹窗里的 VAR 包多选器；选择只在确认后写回规则草稿。
+#[derive(Default)]
+struct VarPickerState {
+    open: bool,
+    selection: HashSet<PathBuf>,
+    selected_dir: PathBuf,
+    expanded: HashSet<PathBuf>,
+    expanded_seeded: bool,
+    search: String,
+    page: usize,
+    page_size: usize,
+    /// 当前搜索条件下的完整结果。
+    paths: Vec<PathBuf>,
+    /// 「视图 + 页码」的滚动位置。
+    scroll_memo: HashMap<(String, usize), f32>,
+}
+
 struct App {
     ui: MainWindow,
     st: RefCell<State>,
@@ -232,6 +255,8 @@ pub fn run() {
     let game_rows = Rc::new(VecModel::<slint::SharedString>::default());
     let cover_tree = Rc::new(VecModel::<TreeRow>::default());
     let cover_options = Rc::new(VecModel::<CoverOption>::default());
+    let var_picker_tree = Rc::new(VecModel::<TreeRow>::default());
+    let var_picker_cards = Rc::new(VecModel::<VarCard>::default());
 
     let ui = MainWindow::new().expect("创建窗口失败");
     ui.global::<I18n>()
@@ -248,6 +273,9 @@ pub fn run() {
     ui.set_cover_tree(ModelRc::from(cover_tree.clone()));
     ui.set_cover_options(ModelRc::from(cover_options.clone()));
     ui.set_cover_page_size(cfg.page_size as i32);
+    ui.set_var_picker_tree(ModelRc::from(var_picker_tree.clone()));
+    ui.set_var_picker_cards(ModelRc::from(var_picker_cards.clone()));
+    ui.set_var_picker_page_size(cfg.page_size as i32);
     ui.set_game_index(cfg.game_index as i32);
 
     // 鼠标左键按下状态：Slint 的 TextInput 拖选时会抓住鼠标，单行输入框的
@@ -319,6 +347,13 @@ pub fn run() {
             cover_tree,
             cover_options,
             cover_key_index: HashMap::new(),
+            var_picker: VarPickerState {
+                page_size: cfg.page_size.max(1) as usize,
+                ..VarPickerState::default()
+            },
+            var_picker_tree,
+            var_picker_cards,
+            var_picker_key_index: HashMap::new(),
             scan_rx: None,
             scan_gen: 0,
             pkg_cache,
@@ -582,6 +617,43 @@ impl App {
         self.ui.on_rule_cancel(move || a.cancel_rule());
 
         let a = self.clone();
+        self.ui.on_rule_add_vars(move || a.open_var_picker());
+
+        let a = self.clone();
+        self.ui.on_var_picker_close(move || a.close_var_picker());
+
+        let a = self.clone();
+        self.ui.on_var_picker_confirm(move || a.confirm_var_picker());
+
+        let a = self.clone();
+        self.ui
+            .on_var_picker_tree_select(move |path| a.var_picker_tree_select(path.to_string()));
+
+        let a = self.clone();
+        self.ui
+            .on_var_picker_tree_toggle(move |path| a.var_picker_toggle_expand(path.to_string()));
+
+        let a = self.clone();
+        self.ui
+            .on_var_picker_tree_toggle_all(move |path| a.var_picker_tree_toggle_all(path.to_string()));
+
+        let a = self.clone();
+        self.ui
+            .on_var_picker_card_toggle(move |index| a.var_picker_card_toggle(index as usize));
+
+        let a = self.clone();
+        self.ui
+            .on_var_picker_search_edited(move |text| a.var_picker_search_edited(text.to_string()));
+
+        let a = self.clone();
+        self.ui
+            .on_var_picker_page_selected(move |page| a.var_picker_page_selected(page));
+
+        let a = self.clone();
+        self.ui
+            .on_var_picker_page_size_changed(move |size| a.var_picker_page_size_changed(size));
+
+        let a = self.clone();
         self.ui
             .on_group_edit_name_changed(move |text| a.set_group_edit_name(text.to_string()));
 
@@ -618,10 +690,6 @@ impl App {
         let a = self.clone();
         self.ui
             .on_tree_header_toggle(move |index| a.toggle_tree_header(index as usize));
-
-        let a = self.clone();
-        self.ui
-            .on_tree_header_context(move |index| a.toggle_tree_section(index as usize));
 
         let a = self.clone();
         self.ui
@@ -1190,7 +1258,11 @@ impl App {
         if page == 1 {
             let preset_key = self.st.borrow().preset_cat.clone();
             if let Some(key) = preset_key {
-                self.ensure_presets(&key, false);
+                if key == ALL_PRESETS {
+                    self.scan_all_presets();
+                } else {
+                    self.ensure_presets(&key, false);
+                }
             }
             self.ensure_selection();
             self.rebuild_tree();
@@ -1442,6 +1514,7 @@ impl App {
             self.rebuild_cover_tree();
             self.rebuild_cover_options();
         }
+        self.refresh_var_picker();
     }
 
     // ── 扫描 ─────────────────────────────────────────────────
@@ -1685,6 +1758,15 @@ impl App {
                     option.has_preview = true;
                     st.cover_options.set_row_data(idx, option);
                 }
+
+            // 规则里的 VAR 包选择器
+            if let (Some(img), Some(&idx)) = (&decoded, st.var_picker_key_index.get(&r.key))
+                && let Some(mut card) = st.var_picker_cards.row_data(idx)
+            {
+                card.image = img.clone();
+                card.has_preview = true;
+                st.var_picker_cards.set_row_data(idx, card);
+            }
         }
         drop(st);
 
@@ -1758,6 +1840,7 @@ impl App {
             self.rebuild_cover_tree();
             self.rebuild_cover_options();
         }
+        self.refresh_var_picker();
     }
 
     // ── 模型重建 ─────────────────────────────────────────────
@@ -1848,6 +1931,7 @@ impl App {
         let libs_label = i18n.get_library_folders().to_string();
         let presets_label = i18n.get_preview_section_presets().to_string();
         let rules_label = i18n.get_preview_section_rules().to_string();
+        let all_label = i18n.get_all_libraries().to_string();
         let preset_labels = [
             ("skin", i18n.get_preset_skin().to_string()),
             ("hair", i18n.get_preset_hair().to_string()),
@@ -1896,6 +1980,38 @@ impl App {
                 continue;
             }
             if key == "libs" {
+                let count = st.all.len() as i32;
+                let selected_count = st
+                    .all
+                    .iter()
+                    .filter(|p| st.selection.contains(&p.path))
+                    .count() as i32;
+                let check_state = if selected_count == 0 {
+                    0
+                } else if selected_count >= count {
+                    1
+                } else {
+                    2
+                };
+                rows.push(TreeRow {
+                    label: all_label.clone().into(),
+                    path: ALL_LIBS.into(),
+                    depth: 0,
+                    has_children: false,
+                    expanded: false,
+                    selected: st.selected_dir.as_os_str().is_empty()
+                        && st.preset_cat.is_none()
+                        && st.active_rule.is_none()
+                        && st.active_rule_group.is_none(),
+                    header: false,
+                    preset: false,
+                    rule: false,
+                    rule_group: false,
+                    ancestor: false,
+                    count,
+                    selected_count,
+                    check_state,
+                });
                 for lib in &st.libs {
                     if lib.path.as_os_str().is_empty() {
                         continue;
@@ -1903,6 +2019,37 @@ impl App {
                     flatten_tree(&lib.path, 0, &lib.name, &ctx, &mut rows);
                 }
             } else if key == "presets" {
+                let all_items: Vec<&PresetItem> = st.presets.values().flatten().collect();
+                let count = all_items.len() as i32;
+                let selected_count = all_items
+                    .iter()
+                    .filter(|p| st.preset_selection.contains(&p.vap))
+                    .count() as i32;
+                let check_state = if selected_count == 0 {
+                    0
+                } else if selected_count >= count {
+                    1
+                } else {
+                    2
+                };
+                rows.push(TreeRow {
+                    label: all_label.clone().into(),
+                    path: format!("preset:{ALL_PRESETS}").into(),
+                    depth: 1,
+                    has_children: false,
+                    expanded: false,
+                    selected: st.active_rule.is_none()
+                        && st.active_rule_group.is_none()
+                        && st.preset_cat.as_deref() == Some(ALL_PRESETS),
+                    header: false,
+                    preset: true,
+                    rule: false,
+                    rule_group: false,
+                    ancestor: false,
+                    count,
+                    selected_count,
+                    check_state,
+                });
                 for (cat_key, cat_label) in &preset_labels {
                     let items = st.presets.get(*cat_key).cloned().unwrap_or_default();
                     let count = items.len() as i32;
@@ -1956,6 +2103,35 @@ impl App {
                         groups.push((group.to_string(), vec![rule]));
                     }
                 }
+                let all_paths = rules_union_paths(&st);
+                let count = all_paths.len() as i32;
+                let selected_count = all_paths
+                    .iter()
+                    .filter(|p| st.selection.contains(*p))
+                    .count() as i32;
+                let check_state = if selected_count == 0 {
+                    0
+                } else if selected_count >= count {
+                    1
+                } else {
+                    2
+                };
+                rows.push(TreeRow {
+                    label: all_label.clone().into(),
+                    path: ALL_RULES.into(),
+                    depth: 0,
+                    has_children: false,
+                    expanded: false,
+                    selected: st.active_rule_group.as_deref() == Some(ALL_RULE_GROUP),
+                    header: false,
+                    preset: false,
+                    rule: false,
+                    rule_group: false,
+                    ancestor: false,
+                    count,
+                    selected_count,
+                    check_state,
+                });
                 for rule in ungrouped {
                     rows.push(rule_tree_row(&st, rule, 0));
                 }
@@ -2032,7 +2208,7 @@ impl App {
             return;
         }
         let dir = self.st.borrow().selected_dir.clone();
-        self.rebuild_package_cards(|p| under(&p.path, &dir));
+        self.rebuild_package_cards(|p| dir.as_os_str().is_empty() || under(&p.path, &dir));
     }
 
     /// 规则卡片：命中的库包按和库目录一样的顺序、卡片和勾选逻辑展示。
@@ -2056,7 +2232,7 @@ impl App {
             st.settings
                 .rules
                 .iter()
-                .filter(|rule| rule.group.trim() == group)
+                .filter(|rule| group == ALL_RULE_GROUP || rule.group.trim() == group)
                 .cloned()
                 .collect()
         };
@@ -2154,12 +2330,14 @@ impl App {
         let mut st = self.st.borrow_mut();
         st.key_index.clear();
 
-        let items = st
-            .preset_cat
-            .as_ref()
-            .and_then(|key| st.presets.get(key))
-            .cloned()
-            .unwrap_or_default();
+        let mut items = match st.preset_cat.as_deref() {
+            Some(ALL_PRESETS) => st.presets.values().flatten().cloned().collect(),
+            Some(key) => st.presets.get(key).cloned().unwrap_or_default(),
+            None => Vec::new(),
+        };
+        if st.preset_cat.as_deref() == Some(ALL_PRESETS) {
+            items.sort_by(|a, b| crate::sort::natural_cmp(&a.name, &b.name));
+        }
         st.visible = items.iter().map(|p| p.vap.clone()).collect();
         let page_size = st.settings.page_size.max(1) as usize;
         let page_count = items.len().div_ceil(page_size).max(1);
@@ -2526,7 +2704,8 @@ impl App {
             let total = if st.search_active {
                 st.search_hits.len()
             } else {
-                match &st.preset_cat {
+                match st.preset_cat.as_deref() {
+                    Some(ALL_PRESETS) => st.presets.values().map(|v| v.len()).sum(),
                     Some(key) => st.presets.get(key).map_or(0, |v| v.len()),
                     None => st.visible.len(),
                 }
@@ -2575,7 +2754,7 @@ impl App {
 
     // ── 目录树 / 卡片交互 ─────────────────────────────────────
 
-    fn select_dir(self: &Rc<Self>, dir: PathBuf) {
+    fn select_dir(self: &Rc<Self>, mut dir: PathBuf) {
         {
             let mut st = self.st.borrow_mut();
             // 拖动分区标题松手后的那次点击要丢掉，避免顺带选中别的目录。
@@ -2584,6 +2763,13 @@ impl App {
             {
                 return;
             }
+        }
+        if dir.to_str() == Some(ALL_LIBS) {
+            dir = PathBuf::new();
+        }
+        if dir.to_str() == Some(ALL_RULES) {
+            self.select_all_rules();
+            return;
         }
         if let Some(id) = dir
             .to_str()
@@ -2660,7 +2846,15 @@ impl App {
             }
         }
         self.sync_search_box();
-        self.ensure_presets(&key, rescan);
+        if key == ALL_PRESETS {
+            if rescan {
+                self.rescan_all_presets();
+            } else {
+                self.scan_all_presets();
+            }
+        } else {
+            self.ensure_presets(&key, rescan);
+        }
         self.rebuild_tree();
         self.rebuild_cards();
         if let Some((key, page)) = restore {
@@ -2686,6 +2880,38 @@ impl App {
             self.clear_search(&mut st);
             st.active_rule = Some(id);
             st.active_rule_group = None;
+            st.preset_cat = None;
+            st.card_page = 0;
+        }
+        self.sync_search_box();
+        self.rebuild_tree();
+        self.rebuild_cards();
+        let key = {
+            let st = self.st.borrow();
+            cards_view_key(&st)
+        };
+        if let Some(key) = key {
+            self.schedule_cards_scroll(key, 0);
+        }
+    }
+
+    /// 选中规则分区的「全部」：所有规则命中包的并集。
+    fn select_all_rules(self: &Rc<Self>) {
+        {
+            let mut st = self.st.borrow_mut();
+            if st.settings.rules.is_empty() {
+                return;
+            }
+            if st.active_rule_group.as_deref() == Some(ALL_RULE_GROUP)
+                && st.preset_cat.is_none()
+                && !st.search_active
+            {
+                return;
+            }
+            save_cards_scroll(&self.ui, &mut st);
+            self.clear_search(&mut st);
+            st.active_rule = None;
+            st.active_rule_group = Some(ALL_RULE_GROUP.to_string());
             st.preset_cat = None;
             st.card_page = 0;
         }
@@ -2781,6 +3007,12 @@ impl App {
         }
     }
 
+    fn rescan_all_presets(self: &Rc<Self>) {
+        for cat in presets::CATEGORIES {
+            self.ensure_presets(cat.key, true);
+        }
+    }
+
     /// 换游戏/改游戏路径后调用：预设结果全部作废，并按新路径重新扫全部分类。
     fn presets_game_changed(self: &Rc<Self>) {
         {
@@ -2853,6 +3085,26 @@ impl App {
     }
 
     fn toggle_path(self: &Rc<Self>, dir: PathBuf) {
+        if dir.to_str() == Some(ALL_RULES) {
+            let paths = {
+                let st = self.st.borrow();
+                rules_union_paths(&st)
+            };
+            if paths.is_empty() {
+                return;
+            }
+            let count = {
+                let mut st = self.st.borrow_mut();
+                toggle_all_paths(&mut st.selection, &paths);
+                self.selection_changed(&mut st);
+                forget_dep_paths(&mut st);
+                remember_selection(&mut st);
+                refresh_selected_cards(&mut st);
+                st.selection.len() + st.preset_selection.len()
+            };
+            self.ui.set_selected_count(count as i32);
+            return;
+        }
         if let Some(id) = dir
             .to_str()
             .and_then(|s| s.strip_prefix("rule:"))
@@ -2903,7 +3155,11 @@ impl App {
         if let Some(key) = dir.to_str().and_then(|s| s.strip_prefix("preset:")) {
             let count = {
                 let mut st = self.st.borrow_mut();
-                let items = st.presets.get(key).cloned().unwrap_or_default();
+                let items: Vec<PresetItem> = if key == ALL_PRESETS {
+                    st.presets.values().flatten().cloned().collect()
+                } else {
+                    st.presets.get(key).cloned().unwrap_or_default()
+                };
                 if items.is_empty() {
                     return;
                 }
@@ -2926,10 +3182,11 @@ impl App {
         }
         let count = {
             let mut st = self.st.borrow_mut();
+            let all = dir.to_str() == Some(ALL_LIBS);
             let paths: Vec<PathBuf> = st
                 .all
                 .iter()
-                .filter(|p| under(&p.path, &dir))
+                .filter(|p| all || under(&p.path, &dir))
                 .map(|p| p.path.clone())
                 .collect();
             if paths.is_empty() {
@@ -3147,6 +3404,7 @@ impl App {
     }
 
     fn open_rule_dialog(self: &Rc<Self>, id: Option<u64>) {
+        self.reset_var_picker_session();
         let draft = {
             let st = self.st.borrow();
             match id {
@@ -3159,6 +3417,11 @@ impl App {
                         name: rule.name.clone(),
                         group: rule.group.clone(),
                         conditions: rule.conditions.clone(),
+                        manual_vars: rule
+                            .manual_vars
+                            .iter()
+                            .map(PathBuf::from)
+                            .collect(),
                         new_kind: 0,
                         path_open: None,
                         path_expanded: HashSet::new(),
@@ -3169,6 +3432,7 @@ impl App {
                     name: String::new(),
                     group: String::new(),
                     conditions: Vec::new(),
+                    manual_vars: Vec::new(),
                     new_kind: 0,
                     path_open: None,
                     path_expanded: HashSet::new(),
@@ -3205,10 +3469,20 @@ impl App {
                     conditions,
                     draft.path_open,
                     rule_path_rows(&st, draft),
+                    draft.manual_vars.len() as i32,
                 )
             })
         };
-        let Some((name, group, group_options, new_kind, conditions, path_open, path_tree)) = data
+        let Some((
+            name,
+            group,
+            group_options,
+            new_kind,
+            conditions,
+            path_open,
+            path_tree,
+            manual_count,
+        )) = data
         else {
             self.ui.set_rule_open(false);
             return;
@@ -3225,6 +3499,7 @@ impl App {
             .set_rule_path_open(path_open.map_or(-1, |i| i as i32));
         self.ui
             .set_rule_path_tree(ModelRc::from(Rc::new(VecModel::from(path_tree))));
+        self.ui.set_rule_manual_count(manual_count);
     }
 
     fn add_rule_condition(self: &Rc<Self>) {
@@ -3373,7 +3648,7 @@ impl App {
             self.ui.set_rule_error(1);
             return;
         }
-        if draft.conditions.is_empty() {
+        if draft.conditions.is_empty() && draft.manual_vars.is_empty() {
             self.ui.set_rule_error(2);
             return;
         }
@@ -3410,6 +3685,11 @@ impl App {
                     rule.name = name;
                     rule.group = group;
                     rule.conditions = conditions;
+                    rule.manual_vars = draft
+                        .manual_vars
+                        .iter()
+                        .map(|path| path.to_string_lossy().into_owned())
+                        .collect();
                 }
             }
             None => {
@@ -3419,6 +3699,11 @@ impl App {
                     name,
                     group,
                     conditions,
+                    manual_vars: draft
+                        .manual_vars
+                        .iter()
+                        .map(|path| path.to_string_lossy().into_owned())
+                        .collect(),
                 });
                 st.settings.preview_rules_expanded = true;
             }
@@ -3429,7 +3714,9 @@ impl App {
         let refresh_rule = st.active_rule == draft.id && draft.id.is_some();
         let mut refresh_group = false;
         if let Some(active) = st.active_rule_group.clone() {
-            if !st
+            if active == ALL_RULE_GROUP {
+                refresh_group = true;
+            } else if !st
                 .settings
                 .rules
                 .iter()
@@ -3449,6 +3736,7 @@ impl App {
         self.ui.set_rule_open(false);
         self.ui.set_rule_path_open(-1);
         self.ui.set_rule_error(0);
+        self.reset_var_picker_session();
         self.rebuild_tree();
         if refresh && self.st.borrow().page == 1 {
             self.rebuild_cards();
@@ -3460,75 +3748,498 @@ impl App {
         self.ui.set_rule_open(false);
         self.ui.set_rule_path_open(-1);
         self.ui.set_rule_error(0);
+        self.reset_var_picker_session();
     }
 
-    /// 分区标题右键：库目录 = 所有库的包，预设 = 所有分类的预设，
-    /// 规则 = 所有规则命中包的并集。已全选则取消，否则全选；不弹菜单。
-    fn toggle_tree_section(self: &Rc<Self>, index: usize) {
-        enum Section {
-            Libs,
-            Presets,
-            Rules,
-        }
+    // ── 规则里的手动 VAR 包选择器 ────────────────────────────
 
-        let section = {
-            let st = self.st.borrow();
-            let Some(row) = st.tree.row_data(index) else {
+    fn open_var_picker(self: &Rc<Self>) {
+        let count;
+        let search;
+        {
+            let mut st = self.st.borrow_mut();
+            let Some(draft) = st.rule_draft.as_ref() else {
                 return;
             };
-            if !row.header {
+            let selection: HashSet<PathBuf> =
+                draft.manual_vars.iter().cloned().collect();
+            let selection = normalize_path_set(selection, &st.all);
+            if !st.var_picker.expanded_seeded {
+                st.var_picker.expanded = st.expanded.clone();
+                st.var_picker.expanded_seeded = true;
+            }
+            let roots: Vec<PathBuf> = st.libs.iter().map(|lib| lib.path.clone()).collect();
+            validate_var_picker_dir(&mut st.var_picker, &roots);
+            st.var_picker.open = true;
+            st.var_picker.selection = selection;
+            st.var_picker_key_index.clear();
+            count = st.var_picker.selection.len();
+            search = st.var_picker.search.clone();
+        }
+        self.ui.set_var_picker_open(true);
+        self.ui.set_var_picker_search_text(search.into());
+        self.ui.set_rule_manual_count(count as i32);
+        self.rebuild_var_picker_tree();
+        self.rebuild_var_picker_cards();
+        self.restore_var_picker_scroll();
+    }
+
+    fn reset_var_picker_scroll(self: &Rc<Self>) {
+        self.ui.set_var_picker_scroll_target(0.0);
+        self.ui.set_var_picker_scroll_pos(0.0);
+        let token = self.ui.get_var_picker_scroll_token().wrapping_add(1);
+        self.ui.set_var_picker_scroll_token(token);
+    }
+
+    fn restore_var_picker_scroll(self: &Rc<Self>) {
+        let y = {
+            let st = self.st.borrow();
+            st.var_picker
+                .scroll_memo
+                .get(&(var_picker_view_key(&st.var_picker), st.var_picker.page))
+                .copied()
+                .unwrap_or(0.0)
+        };
+        self.ui.set_var_picker_scroll_target(y);
+        self.ui.set_var_picker_scroll_pos(y);
+        let token = self.ui.get_var_picker_scroll_token().wrapping_add(1);
+        self.ui.set_var_picker_scroll_token(token);
+    }
+
+    /// 库包列表变化后刷新选择器，保留当前视图/页码/滚动位置。
+    fn refresh_var_picker(self: &Rc<Self>) {
+        let before_view;
+        let before_page;
+        let before_y;
+        {
+            let st = self.st.borrow();
+            if !st.var_picker.open {
                 return;
             }
-            match row.path.as_str() {
-                "header:libs" => Section::Libs,
-                "header:presets" => Section::Presets,
-                "header:rules" => Section::Rules,
-                _ => return,
-            }
-        };
-        let count = {
+            before_view = var_picker_view_key(&st.var_picker);
+            before_page = st.var_picker.page;
+            before_y = self.ui.get_var_picker_scroll_pos().max(0.0);
+        }
+        {
             let mut st = self.st.borrow_mut();
-            match section {
-                Section::Libs => {
-                    let paths: Vec<PathBuf> =
-                        st.all.iter().map(|p| p.path.clone()).collect();
-                    if paths.is_empty() {
-                        return;
-                    }
-                    toggle_all_paths(&mut st.selection, &paths);
-                    self.selection_changed(&mut st);
-                    forget_dep_paths(&mut st);
-                    remember_selection(&mut st);
-                }
-                Section::Presets => {
-                    let paths: Vec<PathBuf> = st
-                        .presets
-                        .values()
-                        .flat_map(|items| items.iter().map(|p| p.vap.clone()))
-                        .collect();
-                    if paths.is_empty() {
-                        return;
-                    }
-                    toggle_all_paths(&mut st.preset_selection, &paths);
-                    self.selection_changed(&mut st);
-                    forget_dep_paths(&mut st);
-                    remember_preset_selection(&mut st);
-                }
-                Section::Rules => {
-                    let paths = rules_union_paths(&st);
-                    if paths.is_empty() {
-                        return;
-                    }
-                    toggle_all_paths(&mut st.selection, &paths);
-                    self.selection_changed(&mut st);
-                    forget_dep_paths(&mut st);
-                    remember_selection(&mut st);
+            let roots: Vec<PathBuf> = st.libs.iter().map(|lib| lib.path.clone()).collect();
+            validate_var_picker_dir(&mut st.var_picker, &roots);
+            let selection = std::mem::take(&mut st.var_picker.selection);
+            st.var_picker.selection = normalize_path_set(selection, &st.all);
+        }
+        self.rebuild_var_picker_cards();
+        self.rebuild_var_picker_tree();
+        let y = {
+            let st = self.st.borrow();
+            let view = var_picker_view_key(&st.var_picker);
+            let page = st.var_picker.page;
+            if view == before_view && page == before_page {
+                before_y
+            } else {
+                st.var_picker
+                    .scroll_memo
+                    .get(&(view, page))
+                    .copied()
+                    .unwrap_or(0.0)
+            }
+        };
+        self.ui.set_var_picker_scroll_target(y);
+        self.ui.set_var_picker_scroll_pos(y);
+        let token = self.ui.get_var_picker_scroll_token().wrapping_add(1);
+        self.ui.set_var_picker_scroll_token(token);
+    }
+
+    fn save_var_picker_scroll(self: &Rc<Self>) {
+        let key_page = {
+            let st = self.st.borrow();
+            if !st.var_picker.open {
+                return;
+            }
+            (var_picker_view_key(&st.var_picker), st.var_picker.page)
+        };
+        let y = self.ui.get_var_picker_scroll_pos();
+        self.st
+            .borrow_mut()
+            .var_picker
+            .scroll_memo
+            .insert(key_page, y.max(0.0));
+    }
+
+    fn close_var_picker(self: &Rc<Self>) {
+        self.save_var_picker_scroll();
+        {
+            let mut st = self.st.borrow_mut();
+            if !st.var_picker.open {
+                return;
+            }
+            st.var_picker.open = false;
+            st.var_picker.selection.clear();
+            st.var_picker.paths.clear();
+            st.var_picker_key_index.clear();
+            st.var_picker_cards.set_vec(Vec::new());
+            st.var_picker_tree.set_vec(Vec::new());
+        }
+        self.ui.set_var_picker_open(false);
+    }
+
+    fn reset_var_picker_session(self: &Rc<Self>) {
+        self.close_var_picker();
+        {
+            let mut st = self.st.borrow_mut();
+            st.var_picker.selected_dir.clear();
+            st.var_picker.search.clear();
+            st.var_picker.page = 0;
+            st.var_picker.scroll_memo.clear();
+            st.var_picker.selection.clear();
+            st.var_picker.expanded.clear();
+            st.var_picker.expanded_seeded = false;
+        }
+        self.ui.set_var_picker_search_text("".into());
+        self.ui.set_var_picker_scroll_target(0.0);
+        self.ui.set_var_picker_scroll_pos(0.0);
+        let token = self.ui.get_var_picker_scroll_token().wrapping_add(1);
+        self.ui.set_var_picker_scroll_token(token);
+    }
+
+    fn confirm_var_picker(self: &Rc<Self>) {
+        self.save_var_picker_scroll();
+        let mut count;
+        {
+            let mut st = self.st.borrow_mut();
+            if !st.var_picker.open {
+                return;
+            }
+            let selection = normalize_path_set(st.var_picker.selection.clone(), &st.all);
+            let mut paths: Vec<PathBuf> = selection.into_iter().collect();
+            paths.sort_by_key(|path| path_key(path));
+            count = paths.len();
+            if let Some(draft) = st.rule_draft.as_mut() {
+                draft.manual_vars = paths;
+            } else {
+                count = 0;
+            }
+            st.var_picker.open = false;
+            st.var_picker.paths.clear();
+            st.var_picker_key_index.clear();
+            st.var_picker_cards.set_vec(Vec::new());
+            st.var_picker_tree.set_vec(Vec::new());
+        }
+        self.ui.set_var_picker_open(false);
+        self.ui.set_rule_manual_count(count as i32);
+        self.ui.set_rule_error(0);
+        self.sync_rule_dialog();
+    }
+
+    fn var_picker_toggle_expand(self: &Rc<Self>, path: String) {
+        let dir = PathBuf::from(path);
+        {
+            let mut st = self.st.borrow_mut();
+            if !st.var_picker.expanded.remove(&dir) {
+                st.var_picker.expanded.insert(dir);
+            }
+        }
+        self.rebuild_var_picker_tree();
+    }
+
+    fn var_picker_tree_select(self: &Rc<Self>, path: String) {
+        let dir = if path == ALL_LIBS {
+            PathBuf::new()
+        } else {
+            PathBuf::from(path)
+        };
+        {
+            let st = self.st.borrow();
+            if st.var_picker.selected_dir == dir && st.var_picker.search.is_empty() {
+                return;
+            }
+        }
+        self.save_var_picker_scroll();
+        {
+            let mut st = self.st.borrow_mut();
+            st.var_picker.selected_dir = dir;
+            st.var_picker.search.clear();
+            st.var_picker.page = 0;
+        }
+        self.ui.set_var_picker_search_text("".into());
+        self.rebuild_var_picker_tree();
+        self.rebuild_var_picker_cards();
+        self.restore_var_picker_scroll();
+    }
+
+    fn var_picker_tree_toggle_all(self: &Rc<Self>, path: String) {
+        let all = path == ALL_LIBS;
+        let dir = PathBuf::from(path);
+        {
+            let mut st = self.st.borrow_mut();
+            let paths: Vec<PathBuf> = st
+                .all
+                .iter()
+                .filter(|p| all || under(&p.path, &dir))
+                .map(|p| p.path.clone())
+                .collect();
+            if paths.is_empty() {
+                return;
+            }
+            let all_selected = paths.iter().all(|p| st.var_picker.selection.contains(p));
+            for p in paths {
+                if all_selected {
+                    st.var_picker.selection.remove(&p);
+                } else {
+                    st.var_picker.selection.insert(p);
                 }
             }
-            refresh_selected_cards(&mut st);
-            st.selection.len() + st.preset_selection.len()
+            let offset = st.var_picker.page * st.var_picker.page_size.max(1);
+            for i in 0..st.var_picker_cards.row_count() {
+                let Some(path) = st.var_picker.paths.get(offset + i) else {
+                    break;
+                };
+                let selected = st.var_picker.selection.contains(path);
+                if let Some(mut card) = st.var_picker_cards.row_data(i)
+                    && card.selected != selected
+                {
+                    card.selected = selected;
+                    st.var_picker_cards.set_row_data(i, card);
+                }
+            }
+        }
+        self.rebuild_var_picker_tree();
+    }
+
+    fn var_picker_card_toggle(self: &Rc<Self>, index: usize) {
+        {
+            let mut st = self.st.borrow_mut();
+            let offset = st.var_picker.page * st.var_picker.page_size.max(1);
+            let Some(path) = st.var_picker.paths.get(offset + index).cloned() else {
+                return;
+            };
+            let selected = if st.var_picker.selection.remove(&path) {
+                false
+            } else {
+                st.var_picker.selection.insert(path);
+                true
+            };
+            if let Some(mut card) = st.var_picker_cards.row_data(index)
+                && card.selected != selected
+            {
+                card.selected = selected;
+                st.var_picker_cards.set_row_data(index, card);
+            }
+        }
+        self.rebuild_var_picker_tree();
+    }
+
+    fn var_picker_search_edited(self: &Rc<Self>, text: String) {
+        {
+            let st = self.st.borrow();
+            if st.var_picker.search == text {
+                return;
+            }
+        }
+        self.save_var_picker_scroll();
+        {
+            let mut st = self.st.borrow_mut();
+            st.var_picker.search = text;
+            st.var_picker.page = 0;
+        }
+        self.rebuild_var_picker_cards();
+        self.restore_var_picker_scroll();
+    }
+
+    fn var_picker_page_selected(self: &Rc<Self>, page: i32) {
+        let current;
+        let page = {
+            let st = self.st.borrow();
+            let page_size = st.var_picker.page_size.max(1);
+            let page_count = st.var_picker.paths.len().div_ceil(page_size).max(1);
+            current = st.var_picker.page;
+            (page.max(1) as usize - 1).min(page_count - 1)
         };
-        self.ui.set_selected_count(count as i32);
+        if page == current {
+            return;
+        }
+        self.save_var_picker_scroll();
+        self.st.borrow_mut().var_picker.page = page;
+        self.rebuild_var_picker_cards();
+        self.restore_var_picker_scroll();
+    }
+
+    fn var_picker_page_size_changed(self: &Rc<Self>, size: i32) {
+        let size = settings::normalize_page_size(size.max(0) as u32) as usize;
+        {
+            let mut st = self.st.borrow_mut();
+            if st.var_picker.page_size == size {
+                return;
+            }
+            st.var_picker.page_size = size;
+            st.var_picker.page = 0;
+        }
+        self.rebuild_var_picker_cards();
+        self.reset_var_picker_scroll();
+    }
+
+    fn rebuild_var_picker_tree(self: &Rc<Self>) {
+        let all_label = self.ui.global::<I18n>().get_all_libraries().to_string();
+        let st = self.st.borrow();
+        let ctx = TreeCtx {
+            all: &st.all,
+            expanded: &st.var_picker.expanded,
+            selected: &st.var_picker.selected_dir,
+            selection: &st.var_picker.selection,
+        };
+        let mut rows = Vec::new();
+        let count = st.all.len() as i32;
+        let selected_count = st
+            .all
+            .iter()
+            .filter(|p| st.var_picker.selection.contains(&p.path))
+            .count() as i32;
+        let check_state = if selected_count == 0 {
+            0
+        } else if selected_count >= count {
+            1
+        } else {
+            2
+        };
+        rows.push(TreeRow {
+            label: all_label.into(),
+            path: ALL_LIBS.into(),
+            depth: 0,
+            has_children: false,
+            expanded: false,
+            selected: st.var_picker.selected_dir.as_os_str().is_empty(),
+            header: false,
+            preset: false,
+            rule: false,
+            rule_group: false,
+            ancestor: false,
+            count,
+            selected_count,
+            check_state,
+        });
+        for lib in &st.libs {
+            if lib.path.as_os_str().is_empty() {
+                continue;
+            }
+            flatten_tree(&lib.path, 0, &lib.name, &ctx, &mut rows);
+        }
+        st.var_picker_tree.set_vec(rows);
+    }
+
+    fn rebuild_var_picker_cards(self: &Rc<Self>) {
+        let mut jobs = Vec::new();
+        let page_info;
+        {
+            let mut st = self.st.borrow_mut();
+            st.var_picker_key_index.clear();
+            let search = st.var_picker.search.clone();
+            let terms = search_terms(&search);
+            let joined = terms.join(" ");
+            let dot_hit = search.contains('.');
+            let search_active = !terms.is_empty();
+            let dir = st.var_picker.selected_dir.clone();
+            let all = std::mem::take(&mut st.all);
+            let mut refs: Vec<(&VarPackage, u16)> = if search_active {
+                all.iter()
+                    .filter_map(|p| package_search_score(p, &terms).map(|score| (p, score)))
+                    .collect()
+            } else {
+                all.iter()
+                    .filter(|p| dir.as_os_str().is_empty() || under(&p.path, &dir))
+                    .map(|p| (p, 0))
+                    .collect()
+            };
+            if !search_active {
+                refs.sort_by(|a, b| card_order(a.0, b.0));
+            } else {
+                refs.sort_by(|a, b| {
+                    b.1.cmp(&a.1)
+                        .then_with(|| crate::sort::natural_cmp(&a.0.package, &b.0.package))
+                        .then_with(|| a.0.path.cmp(&b.0.path))
+                });
+            }
+
+            let total = refs.len();
+            let page_size = st.var_picker.page_size.max(1);
+            let page_count = total.div_ceil(page_size).max(1);
+            if st.var_picker.page >= page_count {
+                st.var_picker.page = page_count - 1;
+            }
+            let start = st.var_picker.page * page_size;
+            let end = (start + page_size).min(total);
+            let mut cards = Vec::with_capacity(end.saturating_sub(start));
+            for (idx, (p, _)) in refs[start..end].iter().enumerate() {
+                let cached = st.cache.get(&p.key).cloned();
+                let has = cached.is_some();
+                let (r, g, b) = p.kind.rgb();
+                let name_hl = mark_dot_hits(
+                    &crate::search::highlight_parts(&p.package, &p.pinyin, &joined),
+                    &search,
+                );
+                let name_parts = text_parts(&name_hl);
+                let creator_hl = mark_dot_hits(
+                    &crate::search::highlight_parts(&p.creator, &p.creator_pinyin, &joined),
+                    &search,
+                );
+                let (tip_lines, tip_measure) = build_tip_lines(
+                    &p.creator,
+                    &p.package,
+                    &creator_hl,
+                    &name_hl,
+                    false,
+                    dot_hit,
+                );
+                let mut creator = creator_hl;
+                creator.push((".".to_string(), dot_hit));
+                cards.push(VarCard {
+                    key: p.key.to_string().into(),
+                    creator: p.creator.clone().into(),
+                    name: p.package.clone().into(),
+                    version: version_text(&p.version).into(),
+                    kind: p.kind.index(),
+                    badge_color: slint::Color::from_rgb_u8(r, g, b),
+                    selected: st.var_picker.selection.contains(&p.path),
+                    dependency: false,
+                    has_preview: has,
+                    image: cached.unwrap_or_default(),
+                    size_text: var_pkg::human_size(p.size).into(),
+                    deps: p.dependencies.len() as i32,
+                    preset: false,
+                    name_parts,
+                    creator_parts: text_parts(&creator),
+                    tip_lines,
+                    tip_measure: tip_measure.into(),
+                });
+                st.var_picker_key_index.insert(p.key, idx);
+                if !has
+                    && !st.failed.contains(&p.key)
+                    && !st.pending.contains(&p.key)
+                    && let Some(preview) = &p.preview
+                {
+                    st.pending.insert(p.key);
+                    jobs.push(Job {
+                        key: p.key,
+                        var: p.path.clone(),
+                        preview: preview.clone(),
+                    });
+                }
+            }
+            st.var_picker.paths = refs.iter().map(|(p, _)| p.path.clone()).collect();
+            st.var_picker_cards.set_vec(cards);
+            st.all = all;
+            page_info = (page_count, st.var_picker.page + 1, page_size);
+        }
+        let (page_count, page_index, page_size) = page_info;
+        self.ui.set_var_picker_page_count(page_count as i32);
+        self.ui.set_var_picker_page_index(page_index as i32);
+        self.ui.set_var_picker_page_size(page_size as i32);
+        self.ui
+            .set_var_picker_page_tokens(ModelRc::from(Rc::new(VecModel::from(page_tokens(
+                page_index,
+                page_count,
+            )))));
+        for job in jobs {
+            self.pool.submit(job);
+        }
     }
 
     /// 侧栏分区标题拖拽（phase：0 按下 / 1 拖动 / 2 松开）。
@@ -4065,7 +4776,12 @@ impl App {
                     st.active_rule = None;
                 }
                 if let Some(active) = st.active_rule_group.clone() {
-                    if !st
+                    if active == ALL_RULE_GROUP {
+                        if st.settings.rules.is_empty() {
+                            st.active_rule_group = None;
+                        }
+                        refresh_any = true;
+                    } else if !st
                         .settings
                         .rules
                         .iter()
@@ -4404,6 +5120,34 @@ fn path_key(path: &Path) -> String {
     path.to_string_lossy()
         .replace('/', "\\")
         .to_lowercase()
+}
+
+/// 手动 VAR 路径按当前库包规范成实际路径（大小写/分隔符可能不同）。
+fn normalize_path_set(set: HashSet<PathBuf>, all: &[VarPackage]) -> HashSet<PathBuf> {
+    if all.is_empty() || set.is_empty() {
+        return set;
+    }
+    let by_key: HashMap<String, PathBuf> = all
+        .iter()
+        .map(|p| (path_key(&p.path), p.path.clone()))
+        .collect();
+    set.into_iter()
+        .map(|raw| by_key.get(&path_key(&raw)).cloned().unwrap_or(raw))
+        .collect()
+}
+
+/// 选中的库目录已不存在时退回「全部」，避免选择器停在空目录。
+fn validate_var_picker_dir(picker: &mut VarPickerState, roots: &[PathBuf]) {
+    if picker.selected_dir.as_os_str().is_empty() {
+        return;
+    }
+    if !roots
+        .iter()
+        .any(|root| under(&picker.selected_dir, root))
+    {
+        picker.selected_dir.clear();
+        picker.page = 0;
+    }
 }
 
 fn starts_with_key(path: &Path, prefix: &Path) -> bool {
@@ -4751,6 +5495,16 @@ fn mark_dot_hits(parts: &[(String, bool)], query: &str) -> Vec<(String, bool)> {
 
 /// 规则命中：多条条件取并集；名称条件复用搜索框的匹配（作者 + 包名，忽略大小写）。
 fn rule_matches(rule: &settings::PackageRule, p: &VarPackage) -> bool {
+    if !rule.manual_vars.is_empty() {
+        let key = path_key(&p.path);
+        if rule
+            .manual_vars
+            .iter()
+            .any(|path| path_key(Path::new(path)) == key)
+        {
+            return true;
+        }
+    }
     rule.conditions.iter().any(|cond| match cond.kind {
         0 => {
             let terms = search_terms(&cond.value);
@@ -4886,6 +5640,21 @@ fn package_search_score(p: &VarPackage, terms: &[String]) -> Option<u16> {
 }
 
 const SEARCH_VIEW_KEY: &str = "search";
+const ALL_LIBS: &str = "all:libs";
+const ALL_PRESETS: &str = "all:presets";
+const ALL_RULES: &str = "all:rules";
+/// `active_rule_group` 里的虚拟「全部规则」页标记；用 NUL 前缀避免和真实分组重名。
+const ALL_RULE_GROUP: &str = "\u{0}all:rules";
+
+fn var_picker_view_key(picker: &VarPickerState) -> String {
+    if !search_terms(&picker.search).is_empty() {
+        format!("search:{}", picker.search)
+    } else if picker.selected_dir.as_os_str().is_empty() {
+        ALL_LIBS.to_string()
+    } else {
+        picker.selected_dir.to_string_lossy().to_string()
+    }
+}
 
 /// 当前卡片视图的稳定键：搜索、预设分类或库目录。
 fn cards_view_key(st: &State) -> Option<String> {
@@ -4893,6 +5662,9 @@ fn cards_view_key(st: &State) -> Option<String> {
         return Some(SEARCH_VIEW_KEY.to_string());
     }
     if let Some(group) = &st.active_rule_group {
+        if group == ALL_RULE_GROUP {
+            return Some("rule-all".to_string());
+        }
         return Some(format!("rule-group:{group}"));
     }
     if let Some(id) = st.active_rule {
@@ -4902,7 +5674,7 @@ fn cards_view_key(st: &State) -> Option<String> {
         return Some(format!("preset:{cat}"));
     }
     if st.selected_dir.as_os_str().is_empty() {
-        None
+        Some(ALL_LIBS.to_string())
     } else {
         Some(st.selected_dir.to_string_lossy().to_string())
     }
@@ -5319,6 +6091,23 @@ fn refresh_tree_checks(st: &mut State) {
             if row.header {
                 return None;
             }
+            if row.path == ALL_RULES {
+                let matched = rules_union_paths(st);
+                let total = matched.len();
+                let selected = matched
+                    .iter()
+                    .filter(|p| st.selection.contains(*p))
+                    .count();
+                let state = if selected == 0 {
+                    0
+                } else if selected >= total {
+                    1
+                } else {
+                    2
+                };
+                return (row.check_state != state || row.selected_count != selected as i32)
+                    .then_some((i, selected as i32, state));
+            }
             if row.rule_group {
                 let group = row.path.strip_prefix("rule-group:")?;
                 let matched = rule_group_paths(st, group);
@@ -5361,11 +6150,32 @@ fn refresh_tree_checks(st: &mut State) {
             }
             if row.preset {
                 let key = row.path.as_str().strip_prefix("preset:").unwrap_or("");
-                let items = st.presets.get(key)?;
+                let items: Vec<&PresetItem> = if key == ALL_PRESETS {
+                    st.presets.values().flatten().collect()
+                } else {
+                    st.presets.get(key)?.iter().collect()
+                };
                 let total = items.len();
                 let selected = items
                     .iter()
                     .filter(|p| st.preset_selection.contains(&p.vap))
+                    .count();
+                let state = if selected == 0 {
+                    0
+                } else if selected >= total {
+                    1
+                } else {
+                    2
+                };
+                return (row.check_state != state || row.selected_count != selected as i32)
+                    .then_some((i, selected as i32, state));
+            }
+            if row.path == ALL_LIBS {
+                let total = st.all.len();
+                let selected = st
+                    .all
+                    .iter()
+                    .filter(|p| st.selection.contains(&p.path))
                     .count();
                 let state = if selected == 0 {
                     0
@@ -5529,9 +6339,11 @@ mod tests {
                     value: r"C:\Lib\A".into(),
                 },
             ],
+            manual_vars: vec![r"C:\Lib\Manual\x.var".into()],
         };
         assert!(rule_matches(&rule, &pkg("Shadow", "Venom", r"C:\Lib\B\x.var")));
         assert!(rule_matches(&rule, &pkg("Other", "Pack", r"C:\Lib\A\sub\x.var")));
+        assert!(rule_matches(&rule, &pkg("Other", "Pack", r"C:\Lib\Manual\x.var")));
         assert!(!rule_matches(&rule, &pkg("Other", "Pack", r"C:\Lib\B\x.var")));
     }
 

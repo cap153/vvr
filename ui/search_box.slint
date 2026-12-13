@@ -1,0 +1,99 @@
+import { Theme } from "theme.slint";
+import { I18n } from "i18n.slint";
+import { SingleLineEdit } from "single_line_edit.slint";
+
+export component SearchBox inherits Rectangle {
+    in-out property <string> text: "";
+    /// 鼠标左键按下状态，供 SingleLineEdit 拖选贴边滚动。
+    in property <bool> mouse-pressed: false;
+    callback edited(string);
+
+    width: 230px;
+    height: 28px;
+    border-radius: 7px;
+    background: Theme.input-bg;
+    border-width: 1px;
+    border-color: search-input.has-focus ? Theme.accent : Theme.card-border;
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 6px;
+        spacing: 4px;
+
+        Text {
+            text: "⌕";
+            color: Theme.text-dim;
+            font-family: Theme.symbol-font-family;
+            font-size: 13px;
+            vertical-alignment: center;
+        }
+
+        search-input := SingleLineEdit {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            height: 100%;
+            text <=> root.text;
+            font-size: 12px;
+            text-color: Theme.text;
+            selection-background: Theme.accent;
+            selection-foreground: Theme.accent-text;
+            mouse-pressed: root.mouse-pressed;
+            text-changed(t) => { root.edited(t); }
+            key-pressed(event) => {
+                if (event.text == Key.Escape) {
+                    root.text = "";
+                    root.edited("");
+                    return accept;
+                }
+                return reject;
+            }
+        }
+
+        if (root.text != "") : Rectangle {
+            width: 16px;
+            height: 100%;
+            background: transparent;
+
+            Rectangle {
+                width: 16px;
+                height: 16px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 4px;
+                background: clear-search.has-hover ? Theme.close-hover : transparent;
+
+                Path {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    width: 8px;
+                    height: 8px;
+                    viewbox-width: 10;
+                    viewbox-height: 10;
+                    stroke: clear-search.has-hover ? #ffffff : Theme.text-dim;
+                    stroke-width: 1.15px;
+                    stroke-line-cap: round;
+                    commands: "M 1.2 1.2 L 8.8 8.8 M 8.8 1.2 L 1.2 8.8";
+                }
+
+                clear-search := TouchArea {
+                    width: 100%;
+                    height: 100%;
+                    clicked => {
+                        root.text = "";
+                        root.edited("");
+                    }
+                }
+            }
+        }
+    }
+
+    if (root.text == "") : Text {
+        x: 30px;
+        width: parent.width - 38px;
+        height: 100%;
+        text: I18n.search_placeholder;
+        color: Theme.text-disabled;
+        font-size: 12px;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}

@@ -121,6 +121,8 @@ export component RuleDialog inherits Rectangle {
     in property <int> error-code: 0;
     in property <int> path-open: -1;
     in property <[TreeRow]> path-tree: [];
+    /// 已手动加入规则的 VAR 包数量。
+    in property <int> manual-count: 0;
     /// 每次新增条件后 +1，用于把条件列表滚到底部。
     in property <int> scroll-token: 0;
     private property <bool> scroll-pending: false;
@@ -157,6 +159,7 @@ export component RuleDialog inherits Rectangle {
     callback path-open-requested(index: int);
     callback path-toggle(path: string);
     callback path-picked(path: string);
+    callback add-vars();
     callback save();
     callback cancel();
 
@@ -345,7 +348,7 @@ export component RuleDialog inherits Rectangle {
                 }
             }
 
-            if (root.conditions.length == 0) : Text {
+            if (root.conditions.length == 0 && root.manual-count == 0) : Text {
                 height: 28px;
                 text: I18n.rule_no_conditions;
                 color: Theme.text-dim;
@@ -549,6 +552,33 @@ export component RuleDialog inherits Rectangle {
                     value: 1;
                     text: I18n.rule_type_path;
                     picked => { root.kind-changed(1); }
+                }
+
+                Rectangle { horizontal-stretch: 1; background: transparent; }
+
+                Rectangle {
+                    width: vars-text.preferred-width + 26px;
+                    height: 30px;
+                    border-radius: 5px;
+                    border-width: 1px;
+                    border-color: vars-ta.has-hover ? Theme.accent : Theme.card-border;
+                    background: vars-ta.has-hover ? Theme.hover-bg : transparent;
+
+                    vars-text := Text {
+                        width: 100%;
+                        height: 100%;
+                        text: I18n.rule_add_vars(root.manual-count);
+                        color: Theme.text;
+                        font-size: 12.5px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    vars-ta := TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        clicked => { root.add-vars(); }
+                    }
                 }
             }
 

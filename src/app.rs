@@ -130,6 +130,8 @@ struct State {
     preset_cat: Option<String>,
     /// 预览页当前选中的规则 id。
     active_rule: Option<u64>,
+    /// 预览页当前选中的规则分组名。
+    active_rule_group: Option<String>,
     /// 正在编辑的规则草稿。
     rule_draft: Option<RuleDraft>,
     /// 正在重命名的规则分组（旧组名）。
@@ -332,6 +334,7 @@ pub fn run() {
             dialog: DialogKind::None,
             preset_cat: None,
             active_rule: None,
+            active_rule_group: None,
             rule_draft: None,
             group_edit: None,
             presets: HashMap::new(),
@@ -1853,7 +1856,10 @@ impl App {
         ];
         // 看预设/规则时不要同时高亮库目录里上次选中的目录。
         let empty = PathBuf::new();
-        let selected = if st.preset_cat.is_some() || st.active_rule.is_some() {
+        let selected = if st.preset_cat.is_some()
+            || st.active_rule.is_some()
+            || st.active_rule_group.is_some()
+        {
             &empty
         } else {
             &st.selected_dir
@@ -1918,6 +1924,7 @@ impl App {
                         has_children: false,
                         expanded: false,
                         selected: st.active_rule.is_none()
+                            && st.active_rule_group.is_none()
                             && st.preset_cat.as_deref() == Some(*cat_key),
                         header: false,
                         preset: true,
@@ -1972,7 +1979,7 @@ impl App {
                         depth: 0,
                         has_children: true,
                         expanded,
-                        selected: false,
+                        selected: st.active_rule_group.as_deref() == Some(group.as_str()),
                         header: false,
                         preset: false,
                         rule: false,
@@ -2000,6 +2007,13 @@ impl App {
             self.rebuild_search_cards();
             return;
         }
+        let active_group = self.st.borrow().active_rule_group.clone();
+        if let Some(group) = active_group {
+            if self.rebuild_rule_group_cards(&group) {
+                return;
+            }
+            self.st.borrow_mut().active_rule_group = None;
+        }
         let active_rule = self.st.borrow().active_rule;
         if let Some(id) = active_rule {
             if self.rebuild_rule_cards(id) {
@@ -2026,6 +2040,25 @@ impl App {
             rule.clone()
         };
         self.rebuild_package_cards(move |p| rule_matches(&rule, p));
+        self.ui.set_rule_mode(true);
+        true
+    }
+
+    /// 规则分组卡片：组内所有规则命中包的并集。
+    fn rebuild_rule_group_cards(self: &Rc<Self>, group: &str) -> bool {
+        let rules: Vec<settings::PackageRule> = {
+            let st = self.st.borrow();
+            st.settings
+                .rules
+                .iter()
+                .filter(|rule| rule.group.trim() == group)
+                .cloned()
+                .collect()
+        };
+        if rules.is_empty() {
+            return false;
+        }
+        self.rebuild_package_cards(move |p| rules.iter().any(|rule| rule_matches(rule, p)));
         self.ui.set_rule_mode(true);
         true
     }
@@ -2559,11 +2592,16 @@ impl App {
             self.select_preset_category(key.to_string());
             return;
         }
+        if let Some(group) = dir.to_str().and_then(|s| s.strip_prefix("rule-group:")) {
+            self.select_rule_group(group.to_string());
+            return;
+        }
         {
             let mut st = self.st.borrow_mut();
             if st.selected_dir == dir
                 && st.preset_cat.is_none()
                 && st.active_rule.is_none()
+                && st.active_rule_group.is_none()
                 && !st.search_active
             {
                 return;
@@ -2573,6 +2611,7 @@ impl App {
             st.selected_dir = dir;
             st.preset_cat = None;
             st.active_rule = None;
+            st.active_rule_group = None;
             st.card_page = 0;
             self.refresh_search(&mut st);
             remember_nav(&mut st);
@@ -2597,11 +2636,13 @@ impl App {
             let mut st = self.st.borrow_mut();
             rescan = st.preset_cat.as_deref() == Some(key.as_str())
                 && !st.search_active
-                && st.active_rule.is_none();
+                && st.active_rule.is_none()
+                && st.active_rule_group.is_none();
             // 切换或重扫都可能让 ScrollView 跳顶，先记下当前位置。
             save_cards_scroll(&self.ui, &mut st);
             self.clear_search(&mut st);
             st.active_rule = None;
+            st.active_rule_group = None;
             if rescan {
                 if st.page == 1 {
                     restore = cards_view_key(&st).map(|k| (k, st.card_page));
@@ -2629,12 +2670,54 @@ impl App {
             if !st.settings.rules.iter().any(|r| r.id == id) {
                 return;
             }
-            if st.active_rule == Some(id) && st.preset_cat.is_none() && !st.search_active {
+            if st.active_rule == Some(id)
+                && st.active_rule_group.is_none()
+                && st.preset_cat.is_none()
+                && !st.search_active
+            {
                 return;
             }
             save_cards_scroll(&self.ui, &mut st);
             self.clear_search(&mut st);
             st.active_rule = Some(id);
+            st.active_rule_group = None;
+            st.preset_cat = None;
+            st.card_page = 0;
+        }
+        self.sync_search_box();
+        self.rebuild_tree();
+        self.rebuild_cards();
+        let key = {
+            let st = self.st.borrow();
+            cards_view_key(&st)
+        };
+        if let Some(key) = key {
+            self.schedule_cards_scroll(key, 0);
+        }
+    }
+
+    /// 选中一个规则分组：预览组内所有规则命中包的并集。
+    fn select_rule_group(self: &Rc<Self>, group: String) {
+        {
+            let mut st = self.st.borrow_mut();
+            if !st
+                .settings
+                .rules
+                .iter()
+                .any(|rule| rule.group.trim() == group)
+            {
+                return;
+            }
+            if st.active_rule_group.as_deref() == Some(group.as_str())
+                && st.preset_cat.is_none()
+                && !st.search_active
+            {
+                return;
+            }
+            save_cards_scroll(&self.ui, &mut st);
+            self.clear_search(&mut st);
+            st.active_rule = None;
+            st.active_rule_group = Some(group);
             st.preset_cat = None;
             st.card_page = 0;
         }
@@ -2984,6 +3067,9 @@ impl App {
                     rule.group = new.clone();
                 }
             }
+            if st.active_rule_group.as_deref() == Some(old.as_str()) {
+                st.active_rule_group = Some(new.clone());
+            }
             let was_collapsed = st
                 .settings
                 .rule_groups_collapsed
@@ -3272,6 +3358,12 @@ impl App {
         };
         let name = draft.name.trim().to_string();
         let group = draft.group.trim().to_string();
+        let new_group = group.clone();
+        let old_group = draft
+            .id
+            .and_then(|id| st.settings.rules.iter().find(|r| r.id == id))
+            .map(|r| r.group.trim().to_string())
+            .unwrap_or_default();
         if name.is_empty() {
             self.ui.set_rule_error(1);
             return;
@@ -3330,7 +3422,22 @@ impl App {
         settings::save(&st.settings);
         st.rule_draft = None;
         let refresh_rule = st.active_rule == draft.id && draft.id.is_some();
-        if refresh_rule {
+        let mut refresh_group = false;
+        if let Some(active) = st.active_rule_group.clone() {
+            if !st
+                .settings
+                .rules
+                .iter()
+                .any(|rule| rule.group.trim() == active)
+            {
+                st.active_rule_group = None;
+                refresh_group = true;
+            } else if active == old_group || active == new_group {
+                refresh_group = true;
+            }
+        }
+        let refresh = refresh_rule || refresh_group;
+        if refresh {
             st.card_page = 0;
         }
         drop(st);
@@ -3338,7 +3445,7 @@ impl App {
         self.ui.set_rule_path_open(-1);
         self.ui.set_rule_error(0);
         self.rebuild_tree();
-        if refresh_rule && self.st.borrow().page == 1 {
+        if refresh && self.st.borrow().page == 1 {
             self.rebuild_cards();
         }
     }
@@ -3938,17 +4045,38 @@ impl App {
             let refresh;
             {
                 let mut st = self.st.borrow_mut();
+                let removed_group = st
+                    .settings
+                    .rules
+                    .iter()
+                    .find(|r| r.id == id)
+                    .map(|r| r.group.trim().to_string())
+                    .unwrap_or_default();
                 st.settings.rules.retain(|r| r.id != id);
                 prune_rule_groups(&mut st.settings);
                 settings::save(&st.settings);
-                if st.active_rule == Some(id) {
+                let mut refresh_any = st.active_rule == Some(id);
+                if refresh_any {
                     st.active_rule = None;
+                }
+                if let Some(active) = st.active_rule_group.clone() {
+                    if !st
+                        .settings
+                        .rules
+                        .iter()
+                        .any(|rule| rule.group.trim() == active)
+                    {
+                        st.active_rule_group = None;
+                        refresh_any = true;
+                    } else if active == removed_group {
+                        refresh_any = true;
+                    }
+                }
+                if refresh_any {
                     st.card_page = 0;
                     st.search_return_page = None;
-                    refresh = true;
-                } else {
-                    refresh = false;
                 }
+                refresh = refresh_any;
                 st.dialog = DialogKind::None;
             }
             self.ui.set_delete_open(false);
@@ -4758,6 +4886,9 @@ const SEARCH_VIEW_KEY: &str = "search";
 fn cards_view_key(st: &State) -> Option<String> {
     if st.search_active {
         return Some(SEARCH_VIEW_KEY.to_string());
+    }
+    if let Some(group) = &st.active_rule_group {
+        return Some(format!("rule-group:{group}"));
     }
     if let Some(id) = st.active_rule {
         return Some(format!("rule:{id}"));

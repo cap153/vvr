@@ -1,0 +1,272 @@
+import { Theme } from "theme.slint";
+import { I18n } from "i18n.slint";
+
+// 底栏中间的翻页控件：上一页 / 页码 / 下一页 / 每页数量。
+export component Pagination inherits Rectangle {
+    in property <int> current: 1;
+    in property <int> page-count: 1;
+    in property <[int]> tokens: [];
+    in property <int> page-size: 50;
+    callback page-selected(int);
+    callback page-size-changed(int);
+    private property <bool> size-open: false;
+    private property <[int]> sizes: [20, 50, 100, 200];
+    private property <int> jump-slot: -1;
+    private property <string> jump-text: "";
+
+    function cancel-jump() {
+        root.jump-slot = -1;
+        root.jump-text = "";
+    }
+
+    function submit-jump() {
+        if (root.jump-text.is-float()) {
+            let target = round(root.jump-text.to-float());
+            root.cancel-jump();
+            if (target >= 1) {
+                root.page-selected(min(target, root.page-count));
+            }
+        } else {
+            root.cancel-jump();
+        }
+    }
+
+    width: 130px + root.tokens.length * 32px;
+    height: 22px;
+    background: transparent;
+    changed current => { root.cancel-jump(); }
+
+    HorizontalLayout {
+        spacing: 4px;
+
+        Rectangle {
+            width: 22px;
+            height: 20px;
+            border-radius: 5px;
+            border-width: 1px;
+            border-color: Theme.card-border;
+            background: prev-ta.has-hover && root.current > 1 ? Theme.hover-bg : #1b1b22;
+            opacity: root.current > 1 ? 1.0 : 0.4;
+
+            Path {
+                width: 20px;
+                height: 20px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                viewbox-width: 20;
+                viewbox-height: 20;
+                commands: "M 12.5 5 L 7.5 10 L 12.5 15";
+                stroke: Theme.text;
+                stroke-width: 1.6px;
+                fill: transparent;
+            }
+
+            prev-ta := TouchArea {
+                width: 100%;
+                height: 100%;
+                enabled: root.current > 1;
+                clicked => {
+                    root.cancel-jump();
+                    root.size-open = false;
+                    root.page-selected(root.current - 1);
+                }
+            }
+        }
+
+        for tok[i] in root.tokens : Rectangle {
+            width: 28px;
+            height: 20px;
+            border-radius: 4px;
+            border-width: (tok > 0 && tok == root.current) || (tok < 0 && root.jump-slot == i)
+                ? 1.5px
+                : (tok < 0 && tok-ta.has-hover ? 1px : 0px);
+            border-color: tok < 0 && root.jump-slot != i && tok-ta.has-hover
+                ? Theme.card-border
+                : Theme.accent;
+            background: tok < 0 && root.jump-slot == i
+                ? Theme.input-bg
+                : (tok != root.current && tok > 0 && tok-ta.has-hover ? Theme.card-bg
+                    : (tok < 0 && tok-ta.has-hover ? Theme.hover-bg : transparent));
+
+            if (tok > 0) : Text {
+                width: 100%;
+                height: 100%;
+                text: "" + tok;
+                color: tok == root.current ? Theme.accent : Theme.text-dim;
+                font-size: 11px;
+                font-weight: tok == root.current ? 600 : 400;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            if (tok < 0 && root.jump-slot != i) : Text {
+                width: 100%;
+                height: 100%;
+                text: "…";
+                color: Theme.text-disabled;
+                font-size: 11px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            tok-ta := TouchArea {
+                width: 100%;
+                height: 100%;
+                enabled: tok < 0 ? root.jump-slot != i : tok != root.current;
+                mouse-cursor: tok < 0 ? text : default;
+                clicked => {
+                    if (tok < 0) {
+                        root.size-open = false;
+                        root.jump-slot = i;
+                        root.jump-text = "";
+                    } else {
+                        root.cancel-jump();
+                        root.size-open = false;
+                        root.page-selected(tok);
+                    }
+                }
+            }
+
+            if (tok < 0 && root.jump-slot == i) : TextInput {
+                width: 100%;
+                height: 100%;
+                text <=> root.jump-text;
+                single-line: true;
+                input-type: number;
+                font-size: 10px;
+                color: #ffffff;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                selection-background-color: Theme.accent;
+                selection-foreground-color: Theme.accent-text;
+                init => { self.focus(); }
+                accepted => { root.submit-jump(); }
+                key-pressed(event) => {
+                    if (event.text == Key.Escape) {
+                        root.cancel-jump();
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
+        }
+
+        Rectangle {
+            width: 22px;
+            height: 20px;
+            border-radius: 5px;
+            border-width: 1px;
+            border-color: Theme.card-border;
+            background: next-ta.has-hover && root.current < root.page-count ? Theme.hover-bg : #1b1b22;
+            opacity: root.current < root.page-count ? 1.0 : 0.4;
+
+            Path {
+                width: 20px;
+                height: 20px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                viewbox-width: 20;
+                viewbox-height: 20;
+                commands: "M 7.5 5 L 12.5 10 L 7.5 15";
+                stroke: Theme.text;
+                stroke-width: 1.6px;
+                fill: transparent;
+            }
+
+            next-ta := TouchArea {
+                width: 100%;
+                height: 100%;
+                enabled: root.current < root.page-count;
+                clicked => {
+                    root.cancel-jump();
+                    root.size-open = false;
+                    root.page-selected(root.current + 1);
+                }
+            }
+        }
+
+        Rectangle {
+            width: 78px;
+            height: 20px;
+            border-radius: 5px;
+            border-width: 1px;
+            border-color: Theme.card-border;
+            background: size-ta.has-hover ? Theme.hover-bg : #1b1b22;
+
+            size-label := Text {
+                x: (parent.width - self.width - 4px - 9px) / 2;
+                width: self.preferred-width;
+                height: 100%;
+                text: I18n.page_size_text(root.page-size);
+                color: Theme.text;
+                font-size: 11px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            Text {
+                x: size-label.x + size-label.width + 4px;
+                width: 9px;
+                height: 100%;
+                text: root.size-open ? "▲" : "▼";
+                color: Theme.text-dim;
+                font-size: 9px;
+                font-family: Theme.symbol-font-family;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            size-ta := TouchArea {
+                width: 100%;
+                height: 100%;
+                clicked => {
+                    root.cancel-jump();
+                    root.size-open = !root.size-open;
+                }
+            }
+
+            if (root.size-open) : Rectangle {
+                x: parent.width - self.width;
+                y: -self.height - 4px;
+                width: 78px;
+                height: 4 * 24px + 8px;
+                border-radius: 7px;
+                border-width: 1px;
+                border-color: Theme.card-border;
+                background: Theme.card-bg;
+                drop-shadow-blur: 14px;
+                drop-shadow-color: #00000070;
+                drop-shadow-offset-y: 4px;
+                z: 100;
+
+                for opt[i] in root.sizes : Rectangle {
+                    x: 4px;
+                    y: 4px + i * 24px;
+                    width: parent.width - 8px;
+                    height: 24px;
+                    border-radius: 4px;
+                    background: opt == root.page-size ? Theme.accent-soft : (opt-ta.has-hover ? Theme.hover-bg : transparent);
+
+                    Text {
+                        x: 8px;
+                        width: parent.width - 16px;
+                        height: 100%;
+                        text: I18n.page_size_text(opt);
+                        color: opt == root.page-size ? #ffffff : Theme.text;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                    }
+
+                    opt-ta := TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        clicked => {
+                            root.size-open = false;
+                            root.page-size-changed(opt);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

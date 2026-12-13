@@ -1,0 +1,183 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme, LibraryRow, ToolButton } from "theme.slint";
+import { I18n } from "i18n.slint";
+
+export component LibraryPage inherits Rectangle {
+    in property <[LibraryRow]> libraries: [];
+
+    callback add-library();
+    callback edit-library(index: int);
+    callback delete-library(index: int);
+    callback open-library(index: int);
+    callback cover-click(index: int);
+
+    vertical-stretch: 1;
+    min-height: 0px;
+    background: Theme.bg;
+
+    VerticalLayout {
+        padding: 22px;
+        spacing: 14px;
+
+        HorizontalLayout {
+            spacing: 10px;
+
+            Text {
+                text: I18n.library_folders;
+                color: Theme.text;
+                font-size: 18px;
+                font-weight: 700;
+                vertical-alignment: center;
+            }
+
+            Text {
+                text: I18n.library_count(root.libraries.length);
+                color: Theme.text-dim;
+                font-size: 12px;
+                vertical-alignment: center;
+            }
+
+            Rectangle { horizontal-stretch: 1; background: transparent; }
+
+            ToolButton {
+                text: I18n.add_library;
+                primary: true;
+                clicked => { root.add-library(); }
+            }
+        }
+
+        if (root.libraries.length == 0) : VerticalLayout {
+            vertical-stretch: 1;
+            alignment: center;
+            spacing: 8px;
+
+            Text {
+                text: I18n.no_libraries;
+                color: Theme.text-dim;
+                font-size: 15px;
+                horizontal-alignment: center;
+            }
+
+            Text {
+                text: I18n.no_libraries_hint;
+                color: Theme.text-disabled;
+                font-size: 12px;
+                horizontal-alignment: center;
+            }
+        }
+
+        if (root.libraries.length > 0) : lib-view := ScrollView {
+            horizontal-stretch: 1;
+            vertical-stretch: 1;
+            min-height: 0px;
+            content-width: self.visible-width;
+
+            // 正方形卡片，目标边长约 260px。
+            property <int> lib-cols: Math.max(1, Math.floor((self.width - 4px) / 260px));
+            property <length> lib-card-w: Math.max(240px, (self.visible-width - (self.lib-cols - 1) * 14px) / self.lib-cols);
+
+            GridLayout {
+                spacing: 14px;
+
+                for lib[i] in root.libraries : Rectangle {
+                    row: i / lib-view.lib-cols;
+                    col: Math.mod(i, lib-view.lib-cols);
+                    min-width: lib-view.lib-card-w;
+                    max-width: lib-view.lib-card-w;
+                    height: lib-view.lib-card-w;
+                    border-radius: 10px;
+                    clip: true;
+                    background: Theme.card-bg;
+
+                    // 封面：该库第一个有效包的预览图
+                    Image {
+                        width: 100%;
+                        height: 100%;
+                        source: root.libraries[i].cover;
+                        image-fit: cover;
+                    }
+
+                    Rectangle {
+                        width: 100%;
+                        height: 100%;
+                        background: @linear-gradient(180deg, rgba(0, 0, 0, 0.7) 0%, rgba(0, 0, 0, 0.25) 38%, rgba(0, 0, 0, 0.95) 100%);
+                    }
+
+                    if (!root.libraries[i].has-cover) : Path {
+                        x: (parent.width - 56px) / 2;
+                        y: 64px;
+                        width: 56px;
+                        height: 44px;
+                        viewbox-width: 56;
+                        viewbox-height: 44;
+                        commands: "M 0 3 L 19 3 L 25 11 L 56 11 L 56 44 L 0 44 Z";
+                        fill: rgba(255, 255, 255, 0.09);
+                    }
+
+                    TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        mouse-cursor: pointer;
+                        clicked => { root.cover-click(i); }
+                    }
+
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 4px;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+
+                            Rectangle { horizontal-stretch: 1; background: transparent; }
+
+                            ToolButton {
+                                text: I18n.open;
+                                clicked => { root.open-library(i); }
+                            }
+
+                            ToolButton {
+                                text: I18n.edit;
+                                clicked => { root.edit-library(i); }
+                            }
+
+                            ToolButton {
+                                text: I18n.delete;
+                                clicked => { root.delete-library(i); }
+                            }
+                        }
+
+                        Rectangle { vertical-stretch: 1; background: transparent; }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+
+                            Text {
+                                text: root.libraries[i].name;
+                                color: #ffffff;
+                                font-size: 16px;
+                                font-weight: 700;
+                                overflow: elide;
+                            }
+
+                            Text {
+                                text: root.libraries[i].missing
+                                    ? I18n.folder_missing
+                                    : I18n.packages(root.libraries[i].vars);
+                                color: root.libraries[i].missing ? Theme.danger : Theme.text;
+                                font-size: 11px;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        Text {
+                            text: root.libraries[i].path;
+                            color: Theme.text;
+                            font-size: 11px;
+                            overflow: elide;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

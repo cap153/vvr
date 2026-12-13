@@ -143,13 +143,15 @@ export component TreeRowView inherits Rectangle {
         width: parent.width;
         height: parent.height;
         border-radius: 6px;
-        background: root.item.header
-            ? (root.dragging ? Theme.card-bg : transparent)
-            : (root.item.selected
-                ? Theme.accent.transparentize(0.86)
-                : (root.row-hovered
-                    ? Theme.hover-bg
-                    : (root.item.ancestor ? #ffffff06 : transparent)));
+        background: root.dragging
+            ? Theme.card-bg
+            : (root.item.header
+                ? transparent
+                : (root.item.selected
+                    ? Theme.accent.transparentize(0.86)
+                    : (root.row-hovered
+                        ? Theme.hover-bg
+                        : (root.item.ancestor ? #ffffff06 : transparent))));
         border-width: root.dragging
             ? 1px
             : (!root.item.header && root.item.selected ? 1px : 0px);

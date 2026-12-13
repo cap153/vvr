@@ -94,6 +94,8 @@ struct State {
     selection_gen: u64,
     /// 设置页缩略图占用量的上次刷新时间。
     thumb_usage_at: Option<Instant>,
+    thumb_usage_rx: Option<Receiver<u64>>,
+    thumb_clear_rx: Option<Receiver<(Result<(), String>, u64)>>,
     /// 预览页当前页（0 起）；`visible` 始终保留完整筛选结果。
     card_page: usize,
     page: i32,
@@ -154,6 +156,8 @@ struct State {
     preset_game: String,
     /// 侧栏分区标题拖动（只在拖动期间有值）。
     tree_drag: Option<TreeDrag>,
+    /// 规则行拖动（只在拖动期间有值）。
+    rule_drag: Option<RuleDrag>,
     /// 拖完松手后的那次 clicked 要丢掉，否则会顺带切换展开状态。
     suppress_tree_click: Option<Instant>,
     /// 拖动期间模型被要求重建时先记下来，拖完再补一次。
@@ -168,6 +172,23 @@ struct TreeDrag {
     tops: Vec<f32>,
     start_y: f32,
     moved: bool,
+}
+
+struct RuleDrag {
+    from: usize,
+    start_y: f32,
+    moved: bool,
+    display: Vec<(u64, String)>,
+}
+
+struct RuleDrop {
+    /// 让位动画的插入行：拖到分组标题上时是标题下一行。
+    row: usize,
+    /// 规则分区最后一个可见行的下一行，动画不越过分区。
+    section_end: usize,
+    group: String,
+    /// 在完整规则显示顺序里的插入下标。
+    index: usize,
 }
 
 struct SyncFinish {
@@ -325,6 +346,8 @@ pub fn run() {
             search_return_page: None,
             selection_gen: 0,
             thumb_usage_at: None,
+            thumb_usage_rx: None,
+            thumb_clear_rx: None,
             card_page: 0,
             page: initial_page,
             cards,
@@ -378,6 +401,7 @@ pub fn run() {
             preset_gen: 0,
             preset_game: String::new(),
             tree_drag: None,
+            rule_drag: None,
             suppress_tree_click: None,
             tree_dirty: false,
             settings: cfg,
@@ -432,6 +456,8 @@ pub fn run() {
     );
 
     slint::run_event_loop_until_quit().expect("事件循环异常");
+    crate::paths::flush_async_writes();
+    cache::flush();
 }
 
 /// 按窗口所在显示器的可用区域修正尺寸并居中（全部用物理像素，
@@ -763,11 +789,20 @@ impl App {
 
         let a = self.clone();
         self.ui.on_clear_thumb_cache(move || {
-            if let Err(e) = crate::thumbs::clear_disk_cache() {
-                eprintln!("{e}");
+            let (tx, rx) = channel();
+            {
+                let mut st = a.st.borrow_mut();
+                if st.thumb_clear_rx.is_some() {
+                    return;
+                }
+                st.thumb_clear_rx = Some(rx);
+                st.thumb_usage_at = Some(Instant::now());
             }
-            a.st.borrow_mut().thumb_usage_at = Some(Instant::now());
-            a.refresh_thumb_cache_usage();
+            std::thread::spawn(move || {
+                let result = crate::thumbs::clear_disk_cache();
+                let usage = crate::thumbs::disk_cache_usage();
+                let _ = tx.send((result, usage));
+            });
         });
 
         let a = self.clone();
@@ -1282,8 +1317,17 @@ impl App {
     }
 
     fn refresh_thumb_cache_usage(self: &Rc<Self>) {
-        let text = var_pkg::human_size(crate::thumbs::disk_cache_usage());
-        self.ui.set_thumb_cache_used(text.into());
+        let (tx, rx) = channel();
+        {
+            let mut st = self.st.borrow_mut();
+            if st.thumb_usage_rx.is_some() || st.thumb_clear_rx.is_some() {
+                return;
+            }
+            st.thumb_usage_rx = Some(rx);
+        }
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::thumbs::disk_cache_usage());
+        });
     }
 
     fn ensure_selection(self: &Rc<Self>) {
@@ -1585,6 +1629,40 @@ impl App {
         self.poll_pending_scroll();
         self.poll_watch();
 
+        let mut thumb_usage = None;
+        let mut thumb_cleared = None;
+        {
+            let mut st = self.st.borrow_mut();
+            if let Some(rx) = st.thumb_usage_rx.take() {
+                match rx.try_recv() {
+                    Ok(usage) => thumb_usage = Some(usage),
+                    Err(TryRecvError::Empty) => st.thumb_usage_rx = Some(rx),
+                    Err(TryRecvError::Disconnected) => {}
+                }
+            }
+            if let Some(rx) = st.thumb_clear_rx.take() {
+                match rx.try_recv() {
+                    Ok(result) => thumb_cleared = Some(result),
+                    Err(TryRecvError::Empty) => st.thumb_clear_rx = Some(rx),
+                    Err(TryRecvError::Disconnected) => {}
+                }
+            }
+        }
+        if let Some(usage) = thumb_usage {
+            self.ui
+                .set_thumb_cache_used(var_pkg::human_size(usage).into());
+        }
+        if let Some((result, usage)) = thumb_cleared {
+            if let Err(e) = result {
+                eprintln!("{e}");
+            }
+            self.ui
+                .set_thumb_cache_used(var_pkg::human_size(usage).into());
+            let mut st = self.st.borrow_mut();
+            st.thumb_usage_rx = None;
+            st.thumb_usage_at = Some(Instant::now());
+        }
+
         let refresh_usage = {
             let st = self.st.borrow();
             st.page == 2
@@ -1821,13 +1899,14 @@ impl App {
                 self.refresh_search(&mut st);
             }
         }
+        let cache_snapshot;
+        let usn_snapshot;
         {
             let st = self.st.borrow();
-            cache::save_now(&st.pkg_cache);
-            if checkpoints.is_some() {
-                cache::save_usn(&st.usn);
-            }
+            cache_snapshot = st.pkg_cache.clone();
+            usn_snapshot = checkpoints.is_some().then(|| st.usn.clone());
         }
+        cache::save_owned_with_usn(cache_snapshot, usn_snapshot);
         self.ui.set_status_code(0);
         self.sync_selection_counts(&self.st.borrow());
         self.ensure_selection();
@@ -1921,10 +2000,13 @@ impl App {
     }
 
     fn rebuild_tree(&self) {
-        if self.st.borrow().tree_drag.is_some() {
+        let st_ref = self.st.borrow();
+        if st_ref.tree_drag.is_some() || st_ref.rule_drag.is_some() {
+            drop(st_ref);
             self.st.borrow_mut().tree_dirty = true;
             return;
         }
+        drop(st_ref);
         let st = self.st.borrow();
         let mut rows = Vec::new();
         let i18n = self.ui.global::<I18n>();
@@ -4255,7 +4337,7 @@ impl App {
         }
     }
 
-    /// 侧栏分区标题拖拽（phase：0 按下 / 1 拖动 / 2 松开）。
+    /// 侧栏行拖拽（分区标题 / 规则；phase：0 按下 / 1 拖动 / 2 松开）。
     /// 行高固定为 30 + 3 间距，指针的内容坐标可以直接按行号算出来。
     fn tree_row_pointer(self: &Rc<Self>, index: usize, phase: i32, y_in_row: f32) {
         let metrics = tree_row_metrics(&self.st.borrow());
@@ -4264,6 +4346,16 @@ impl App {
             return;
         };
         let pointer_y = row_top + y_in_row;
+        let is_rule = self
+            .st
+            .borrow()
+            .tree
+            .row_data(index)
+            .is_some_and(|row| row.rule);
+        if is_rule {
+            self.tree_rule_pointer(index, phase, pointer_y, &metrics);
+            return;
+        }
 
         match phase {
             0 => {
@@ -4288,6 +4380,7 @@ impl App {
                         *mark = true;
                     }
                     let tops = members.iter().map(|i| metrics[*i].0).collect();
+                    st.rule_drag = None;
                     st.tree_drag = Some(TreeDrag {
                         from: index,
                         members,
@@ -4357,6 +4450,99 @@ impl App {
         }
     }
 
+    fn tree_rule_pointer(
+        self: &Rc<Self>,
+        index: usize,
+        phase: i32,
+        pointer_y: f32,
+        metrics: &[(f32, f32)],
+    ) {
+        match phase {
+            0 => {
+                {
+                    let mut st = self.st.borrow_mut();
+                    let Some(row) = st.tree.row_data(index) else {
+                        return;
+                    };
+                    if !row.rule {
+                        return;
+                    }
+                    st.tree_drag = None;
+                    let display = rule_display_order(&st);
+                    st.rule_drag = Some(RuleDrag {
+                        from: index,
+                        start_y: pointer_y,
+                        moved: false,
+                        display,
+                    });
+                }
+                self.ui.set_tree_row_follow(ModelRc::from(Rc::new(VecModel::from(
+                    Vec::<bool>::new(),
+                ))));
+            }
+            1 => {
+                let visual;
+                {
+                    let mut st = self.st.borrow_mut();
+                    let Some(mut drag) = st.rule_drag.take() else {
+                        return;
+                    };
+                    drag.moved = drag.moved || (pointer_y - drag.start_y).abs() > 4.0;
+                    visual = drag.moved.then(|| {
+                        st.suppress_tree_click = Some(Instant::now());
+                        let target = rule_drop_target(
+                            &st,
+                            metrics,
+                            &drag.display,
+                            drag.from,
+                            pointer_y,
+                        );
+                        let slides = target.as_ref().map_or_else(
+                            || vec![0.0_f32; metrics.len()],
+                            |target| {
+                                rule_drag_slides(
+                                    metrics,
+                                    drag.from,
+                                    target.row,
+                                    target.section_end,
+                                )
+                            },
+                        );
+                        (drag.from as i32, pointer_y - drag.start_y, slides)
+                    });
+                    st.rule_drag = Some(drag);
+                }
+                if let Some((row, dy, slides)) = visual {
+                    self.ui.set_tree_drag_row(row);
+                    self.ui.set_tree_drag_dy(dy);
+                    self.ui
+                        .set_tree_row_slides(ModelRc::from(Rc::new(VecModel::from(slides))));
+                }
+            }
+            2 => {
+                let finish;
+                {
+                    let mut st = self.st.borrow_mut();
+                    let drag = st.rule_drag.take();
+                    finish = drag.and_then(|drag| {
+                        if !drag.moved {
+                            return None;
+                        }
+                        st.suppress_tree_click = Some(Instant::now());
+                        rule_drop_target(&st, metrics, &drag.display, drag.from, pointer_y)
+                            .map(|target| (drag.from, target))
+                    });
+                }
+                self.clear_tree_drag_visuals();
+                if let Some((from, target)) = finish {
+                    self.apply_rule_order(from, target);
+                }
+                self.rebuild_tree_if_dirty();
+            }
+            _ => {}
+        }
+    }
+
     fn clear_tree_drag_visuals(&self) {
         self.ui.set_tree_drag_row(-1);
         self.ui.set_tree_drag_dy(0.0);
@@ -4365,7 +4551,11 @@ impl App {
     }
 
     fn cancel_tree_row_drag(self: &Rc<Self>) {
-        self.st.borrow_mut().tree_drag = None;
+        {
+            let mut st = self.st.borrow_mut();
+            st.tree_drag = None;
+            st.rule_drag = None;
+        }
         self.clear_tree_drag_visuals();
         self.rebuild_tree_if_dirty();
     }
@@ -4403,6 +4593,75 @@ impl App {
         }
         if changed {
             self.rebuild_tree();
+        }
+    }
+
+    fn apply_rule_order(self: &Rc<Self>, from_row: usize, drop: RuleDrop) {
+        let changed;
+        let source_group;
+        let target_group = drop.group;
+        {
+            let mut st = self.st.borrow_mut();
+            let Some(row) = st.tree.row_data(from_row) else {
+                return;
+            };
+            let Some(id) = rule_row_id(&row) else {
+                return;
+            };
+            let display = rule_display_order(&st);
+            let Some(source_pos) = display.iter().position(|(rule_id, _)| *rule_id == id) else {
+                return;
+            };
+            source_group = display[source_pos].1.clone();
+            let ordered = move_rule_entry(&display, id, &target_group, drop.index);
+            changed = ordered != display;
+            if changed {
+                let mut by_id: HashMap<u64, settings::PackageRule> = st
+                    .settings
+                    .rules
+                    .drain(..)
+                    .map(|rule| (rule.id, rule))
+                    .collect();
+                let mut rules = Vec::with_capacity(ordered.len());
+                for (rule_id, group) in ordered {
+                    if let Some(mut rule) = by_id.remove(&rule_id) {
+                        rule.group = group;
+                        rules.push(rule);
+                    }
+                }
+                st.settings.rules = rules;
+                prune_rule_groups(&mut st.settings);
+                settings::save(&st.settings);
+            }
+        }
+        if !changed {
+            return;
+        }
+        let refresh_cards = {
+            let mut st = self.st.borrow_mut();
+            let mut refresh = false;
+            if let Some(active) = st.active_rule_group.clone()
+                && active != ALL_RULE_GROUP
+            {
+                if !st
+                    .settings
+                    .rules
+                    .iter()
+                    .any(|rule| rule.group.trim() == active)
+                {
+                    st.active_rule_group = None;
+                    refresh = true;
+                } else if source_group != target_group
+                    && (active == source_group || active == target_group)
+                {
+                    refresh = true;
+                }
+            }
+            refresh
+        };
+        self.rebuild_tree();
+        if refresh_cards && self.st.borrow().page == 1 {
+            self.rebuild_cards();
         }
     }
 
@@ -5769,6 +6028,205 @@ fn header_drop_slot(
         .count()
 }
 
+fn rule_row_id(row: &TreeRow) -> Option<u64> {
+    row.path.strip_prefix("rule:").and_then(|id| id.parse().ok())
+}
+
+/// 规则在树里的完整显示顺序：无分组在前，然后按分组首次出现顺序。
+fn rule_display_order(st: &State) -> Vec<(u64, String)> {
+    let mut out = Vec::new();
+    for rule in &st.settings.rules {
+        if rule.group.trim().is_empty() {
+            out.push((rule.id, String::new()));
+        }
+    }
+    let mut groups: Vec<String> = Vec::new();
+    for rule in &st.settings.rules {
+        let group = rule.group.trim();
+        if !group.is_empty() && !groups.iter().any(|g| g == group) {
+            groups.push(group.to_string());
+        }
+    }
+    for group in groups {
+        for rule in &st.settings.rules {
+            if rule.group.trim() == group {
+                out.push((rule.id, group.clone()));
+            }
+        }
+    }
+    out
+}
+
+fn move_rule_entry(
+    display: &[(u64, String)],
+    id: u64,
+    target_group: &str,
+    insert: usize,
+) -> Vec<(u64, String)> {
+    let Some(source_pos) = display.iter().position(|(rule_id, _)| *rule_id == id) else {
+        return display.to_vec();
+    };
+    let mut ordered = display.to_vec();
+    ordered.remove(source_pos);
+    let mut insert = insert;
+    if source_pos < insert {
+        insert -= 1;
+    }
+    let insert = insert.min(ordered.len());
+    ordered.insert(insert, (id, target_group.to_string()));
+    ordered
+}
+
+fn display_group_bounds(display: &[(u64, String)], group: &str) -> (usize, usize) {
+    let start = display
+        .iter()
+        .position(|(_, g)| g == group)
+        .unwrap_or(0);
+    let end = display
+        .iter()
+        .rposition(|(_, g)| g == group)
+        .map(|i| i + 1)
+        .unwrap_or(start);
+    (start, end)
+}
+
+/// 规则拖动落点：返回让位槽位、目标分组，以及完整规则顺序里的插入下标。
+fn rule_drop_target(
+    st: &State,
+    metrics: &[(f32, f32)],
+    display: &[(u64, String)],
+    from_row: usize,
+    pointer_y: f32,
+) -> Option<RuleDrop> {
+    let row_count = st.tree.row_count();
+    let header = (0..row_count).find(|i| {
+        st.tree
+            .row_data(*i)
+            .is_some_and(|row| row.header && row.path == "header:rules")
+    })?;
+    let section_end = (header + 1..row_count)
+        .find(|i| st.tree.row_data(*i).is_some_and(|row| row.header))
+        .unwrap_or(row_count);
+    let all_row = (header + 1..section_end)
+        .find(|i| st.tree.row_data(*i).is_some_and(|row| row.path == ALL_RULES))
+        .unwrap_or(header + 1);
+    if !(all_row + 1..section_end)
+        .any(|i| st.tree.row_data(i).is_some_and(|row| row.rule))
+    {
+        return None;
+    }
+    let top_row = all_row + 1;
+    if display.is_empty() || from_row >= row_count {
+        return None;
+    }
+    let top = metrics.get(top_row)?.0;
+    let top_drop = || RuleDrop {
+        row: top_row,
+        section_end,
+        group: String::new(),
+        index: 0,
+    };
+    if pointer_y < top {
+        return Some(top_drop());
+    }
+    let section_bottom = metrics
+        .get(section_end)
+        .map(|(top, _)| *top)
+        .unwrap_or_else(|| {
+            metrics
+                .last()
+                .map(|(top, height)| top + height + 3.0)
+                .unwrap_or(pointer_y)
+        });
+    if pointer_y >= section_bottom {
+        let group = (all_row..section_end)
+            .rev()
+            .find_map(|i| {
+                let row = st.tree.row_data(i)?;
+                row.rule_group
+                    .then(|| row.path.strip_prefix("rule-group:").map(str::to_string))
+                    .flatten()
+            })
+            .unwrap_or_default();
+        return Some(RuleDrop {
+            row: section_end,
+            section_end,
+            group,
+            index: display.len(),
+        });
+    }
+    for i in all_row..section_end {
+        let (top, height) = *metrics.get(i)?;
+        if pointer_y >= top + height + 3.0 {
+            continue;
+        }
+        let row = st.tree.row_data(i)?;
+        if row.path == ALL_RULES {
+            return Some(top_drop());
+        }
+        if row.rule_group {
+            let group = row.path.strip_prefix("rule-group:")?.to_string();
+            let (start, end) = display_group_bounds(display, &group);
+            if row.expanded && pointer_y < top + height / 2.0 {
+                let prev_group = if start == 0 {
+                    String::new()
+                } else {
+                    display[start - 1].1.clone()
+                };
+                return Some(RuleDrop {
+                    row: i,
+                    section_end,
+                    group: prev_group,
+                    index: start,
+                });
+            }
+            let index = if row.expanded { start } else { end };
+            return Some(RuleDrop {
+                row: i + 1,
+                section_end,
+                group,
+                index,
+            });
+        }
+        if row.rule {
+            let id = rule_row_id(&row)?;
+            let pos = display.iter().position(|(rule_id, _)| *rule_id == id)?;
+            let before = pointer_y < top + height / 2.0;
+            return Some(RuleDrop {
+                row: if before { i } else { i + 1 },
+                section_end,
+                group: display[pos].1.clone(),
+                index: if before { pos } else { pos + 1 },
+            });
+        }
+    }
+    None
+}
+
+fn rule_drag_slides(
+    metrics: &[(f32, f32)],
+    from: usize,
+    target: usize,
+    section_end: usize,
+) -> Vec<f32> {
+    let mut out = vec![0.0_f32; metrics.len()];
+    if from >= out.len() || target == from || target == from + 1 {
+        return out;
+    }
+    let step = 33.0;
+    let end = section_end.min(out.len());
+    if target > from {
+        for slot in out.iter_mut().take(target.min(end)).skip(from + 1) {
+            *slot = -step;
+        }
+    } else {
+        for slot in out.iter_mut().take(from.min(end)).skip(target) {
+            *slot = step;
+        }
+    }
+    out
+}
+
 /// 组内让位偏移表（下标 = 模型行下标）。被拖行跟手，不在这里。
 fn tree_group_slides(
     metrics: &[(f32, f32)],
@@ -6328,6 +6786,53 @@ mod tests {
         assert_eq!(set.len(), 3);
         toggle_all_paths(&mut set, &paths);
         assert!(set.is_empty());
+    }
+
+    #[test]
+    fn rule_drag_slides_only_moves_gap_rows() {
+        let metrics = vec![(0.0, 30.0); 6];
+        assert_eq!(
+            rule_drag_slides(&metrics, 1, 4, 6),
+            vec![0.0, 0.0, -33.0, -33.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            rule_drag_slides(&metrics, 4, 1, 6),
+            vec![0.0, 33.0, 33.0, 33.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            rule_drag_slides(&metrics, 2, 3, 6),
+            vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        );
+    }
+
+    #[test]
+    fn move_rule_entry_handles_groups() {
+        fn e(id: u64, group: &str) -> (u64, String) {
+            (id, group.to_string())
+        }
+        let display = vec![
+            e(1, ""),
+            e(2, ""),
+            e(3, "A"),
+            e(4, "A"),
+            e(5, "B"),
+        ];
+        assert_eq!(
+            move_rule_entry(&display, 2, "", 0),
+            vec![e(2, ""), e(1, ""), e(3, "A"), e(4, "A"), e(5, "B")]
+        );
+        assert_eq!(
+            move_rule_entry(&display, 3, "B", 4),
+            vec![e(1, ""), e(2, ""), e(4, "A"), e(3, "B"), e(5, "B")]
+        );
+        assert_eq!(
+            move_rule_entry(&display, 5, "A", 4),
+            vec![e(1, ""), e(2, ""), e(3, "A"), e(4, "A"), e(5, "A")]
+        );
+        assert_eq!(
+            move_rule_entry(&display, 1, "B", 5),
+            vec![e(2, ""), e(3, "A"), e(4, "A"), e(5, "B"), e(1, "B")]
+        );
     }
 
     #[test]

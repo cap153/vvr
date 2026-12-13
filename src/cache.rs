@@ -48,7 +48,7 @@ pub fn load() -> HashMap<u64, VarPackage> {
 /// 否则进程被强杀时会出现「检查点已前进、缓存还是旧的」，下次启动就漏包。
 static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-pub fn save_now(cache: &HashMap<u64, VarPackage>) {
+fn save_now(cache: &HashMap<u64, VarPackage>) {
     // 同步保存和后台保存可能同时发生：共用一把锁，避免两边写同一个 tmp 文件。
     let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let store = Store {
@@ -68,15 +68,36 @@ pub fn save_now(cache: &HashMap<u64, VarPackage>) {
     }
 }
 
-static PENDING: std::sync::Mutex<Option<HashMap<u64, VarPackage>>> = std::sync::Mutex::new(None);
+struct PendingSave {
+    cache: HashMap<u64, VarPackage>,
+    /// 全量扫描的检查点必须排在缓存之后写；增量保存不带检查点。
+    usn: Option<HashMap<String, UsnCheckpoint>>,
+}
+
+static PENDING: std::sync::Mutex<Option<PendingSave>> = std::sync::Mutex::new(None);
 static SAVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// 后台写缓存：大库（10 万包）在 UI 线程序列化会卡顿，这里合并连续变更，
 /// 只保留最新一份，由一个后台线程落盘。
 /// 已经有一份独占的 map 时用它，省掉一次全量克隆。
 pub fn save_owned(cache: HashMap<u64, VarPackage>) {
+    queue_save(cache, None);
+}
+
+/// 全量扫描保存：缓存写完后再写 USN 检查点，避免检查点领先于缓存。
+pub fn save_owned_with_usn(
+    cache: HashMap<u64, VarPackage>,
+    usn: Option<HashMap<String, UsnCheckpoint>>,
+) {
+    queue_save(cache, usn);
+}
+
+fn queue_save(cache: HashMap<u64, VarPackage>, usn: Option<HashMap<String, UsnCheckpoint>>) {
     if let Ok(mut slot) = PENDING.lock() {
-        *slot = Some(cache);
+        match slot.as_mut() {
+            Some(pending) if usn.is_none() => pending.cache = cache,
+            _ => *slot = Some(PendingSave { cache, usn }),
+        }
     }
     if SAVING
         .compare_exchange(
@@ -90,7 +111,12 @@ pub fn save_owned(cache: HashMap<u64, VarPackage>) {
         std::thread::spawn(|| loop {
             let next = PENDING.lock().ok().and_then(|mut g| g.take());
             match next {
-                Some(map) => save_now(&map),
+                Some(pending) => {
+                    save_now(&pending.cache);
+                    if let Some(usn) = pending.usn {
+                        save_usn(&usn);
+                    }
+                }
                 None => {
                     SAVING.store(false, std::sync::atomic::Ordering::SeqCst);
                     // 退出前又来了新数据：接着写，别丢最后一次。
@@ -117,6 +143,21 @@ pub fn save_owned(cache: HashMap<u64, VarPackage>) {
     }
 }
 
+/// 退出前等后台缓存写完。
+pub fn flush() {
+    loop {
+        let saving = SAVING.load(std::sync::atomic::Ordering::SeqCst);
+        let pending = PENDING
+            .lock()
+            .map(|slot| slot.is_some())
+            .unwrap_or(false);
+        if !saving && !pending {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 /// 每个卷的 USN 位置：下次启动只读这之后的变化。
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub struct UsnCheckpoint {
@@ -135,7 +176,7 @@ pub fn load_usn() -> HashMap<String, UsnCheckpoint> {
     serde_json::from_str(&text).unwrap_or_default()
 }
 
-pub fn save_usn(map: &HashMap<String, UsnCheckpoint>) {
+fn save_usn(map: &HashMap<String, UsnCheckpoint>) {
     if let Ok(text) = serde_json::to_string(map) {
         let path = usn_file();
         let tmp = path.with_extension("json.tmp");

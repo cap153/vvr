@@ -283,11 +283,15 @@ pub fn load() -> Settings {
 }
 
 pub fn save(cfg: &Settings) {
-    let p = path();
-    match serde_json::to_string_pretty(cfg) {
-        Ok(text) => crate::paths::write_atomic(&p, &text),
-        Err(e) => eprintln!("序列化设置失败: {e}"),
-    }
+    let path = path();
+    let cfg = cfg.clone();
+    crate::paths::write_async(path, move || match serde_json::to_string_pretty(&cfg) {
+        Ok(text) => Some(text),
+        Err(e) => {
+            eprintln!("序列化设置失败: {e}");
+            None
+        }
+    });
 }
 
 #[cfg(test)]

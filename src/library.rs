@@ -44,8 +44,11 @@ pub fn save(libs: &[Library]) {
     let store = Store {
         libraries: libs.to_vec(),
     };
-    match serde_json::to_string_pretty(&store) {
-        Ok(text) => crate::paths::write_atomic(&path, &text),
-        Err(e) => eprintln!("序列化库清单失败: {e}"),
-    }
+    crate::paths::write_async(path, move || match serde_json::to_string_pretty(&store) {
+        Ok(text) => Some(text),
+        Err(e) => {
+            eprintln!("序列化库清单失败: {e}");
+            None
+        }
+    });
 }

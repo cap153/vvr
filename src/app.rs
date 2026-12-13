@@ -1937,6 +1937,11 @@ impl App {
                     });
                 }
             } else {
+                let active_rule_parent = st
+                    .active_rule
+                    .and_then(|id| st.settings.rules.iter().find(|rule| rule.id == id))
+                    .map(|rule| rule.group.trim().to_string())
+                    .filter(|group| !group.is_empty());
                 let mut ungrouped: Vec<&settings::PackageRule> = Vec::new();
                 let mut groups: Vec<(String, Vec<&settings::PackageRule>)> = Vec::new();
                 for rule in &st.settings.rules {
@@ -1984,7 +1989,7 @@ impl App {
                         preset: false,
                         rule: false,
                         rule_group: true,
-                        ancestor: false,
+                        ancestor: active_rule_parent.as_deref() == Some(group.as_str()),
                         count,
                         selected_count,
                         check_state,

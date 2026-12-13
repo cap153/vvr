@@ -3,47 +3,56 @@ import { Theme, TreeRow } from "theme.slint";
 component CheckBox inherits Rectangle {
     in property <int> state: 0;
     callback toggled();
+    callback hover-changed(bool);
 
-    width: 16px;
+    width: 15px;
     height: 100%;
     background: transparent;
 
     Rectangle {
-        width: 16px;
-        height: 16px;
+        width: 15px;
+        height: 15px;
         y: (parent.height - self.height) / 2;
         border-radius: 4px;
-        border-width: 1.5px;
-        border-color: root.state > 0 ? Theme.accent : Theme.text-disabled;
+        border-width: 1.4px;
+        border-color: root.state > 0
+            ? Theme.accent
+            : (cb-ta.has-hover ? Theme.accent.transparentize(0.25) : Theme.text-disabled.transparentize(0.15));
         background: root.state == 1
             ? Theme.accent
-            : (root.state == 2 ? Theme.accent.transparentize(0.85) : transparent);
+            : (root.state == 2
+                ? Theme.accent.transparentize(0.84)
+                : (cb-ta.has-hover ? Theme.accent.transparentize(0.92) : transparent));
+        animate border-color, background { duration: 100ms; easing: ease-out; }
 
         if (root.state == 1) : Path {
             width: 100%;
             height: 100%;
             viewbox-width: 16;
             viewbox-height: 16;
-            commands: "M 3.5 8.2 L 6.8 11.4 L 12.8 4.8";
+            commands: "M 3.8 8.3 L 6.8 11.3 L 12.4 5.0";
             stroke: #ffffff;
             stroke-width: 1.8px;
+            stroke-line-cap: round;
+            stroke-line-join: round;
             fill: transparent;
         }
 
         if (root.state == 2) : Rectangle {
-            width: 6px;
-            height: 6px;
+            width: 7px;
+            height: 2.4px;
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
-            border-radius: 1px;
+            border-radius: 1.2px;
             background: Theme.accent;
         }
+    }
 
-        TouchArea {
-            width: 100%;
-            height: 100%;
-            clicked => { root.toggled(); }
-        }
+    cb-ta := TouchArea {
+        width: 100%;
+        height: 100%;
+        changed has-hover => { root.hover-changed(self.has-hover); }
+        clicked => { root.toggled(); }
     }
 }
 
@@ -58,7 +67,11 @@ export component TreeRowView inherits Rectangle {
     in property <bool> show-checkbox: true;
     /// 数量为 0 时也显示 "0"（封面选择器要和底部的预览总数对齐）。
     in property <bool> show-zero-count: false;
+
     private property <bool> hover: false;
+    private property <bool> child-hover: false;
+    private property <bool> row-hovered: root.hover || root.child-hover;
+
     /// 拖动中的行：卡片跟着指针走，命中区留在原位。
     private property <bool> dragging: root.tree-drag-row == root.row-index;
     /// 被拖分区标题的展开子项：和标题用同一个跟手位移。
@@ -137,68 +150,74 @@ export component TreeRowView inherits Rectangle {
             : root.slide-y;
         width: parent.width;
         height: parent.height;
-        border-radius: 5px;
+        border-radius: 6px;
         background: root.item.header
             ? (root.dragging ? Theme.card-bg : transparent)
             : (root.item.selected
-                ? Theme.accent.transparentize(0.85)
-                : (root.hover ? Theme.card-bg : transparent));
-        border-width: !root.item.header && root.item.selected ? 1.5px : 0px;
-        border-color: Theme.accent;
+                ? Theme.accent.transparentize(0.86)
+                : (root.row-hovered
+                    ? Theme.hover-bg
+                    : (root.item.ancestor ? #ffffff06 : transparent)));
+        border-width: root.dragging
+            ? 1px
+            : (!root.item.header && root.item.selected ? 1px : 0px);
+        border-color: root.dragging
+            ? Theme.card-border
+            : Theme.accent.transparentize(0.55);
         drop-shadow-blur: root.dragging ? 10px : 0px;
         drop-shadow-color: root.dragging ? #00000066 : transparent;
         drop-shadow-offset-y: root.dragging ? 2px : 0px;
+        animate background { duration: 80ms; easing: ease-out; }
 
-        // 选中路径的上级目录：低饱和度虚线圆角框，只作为层级提示。
-        if (root.item.ancestor) : Path {
+        // 左侧指示条：替代生硬的粗边框和虚线框，清晰区分当前选中项与上级目录。
+        if (!root.item.header && (root.item.selected || root.item.ancestor)) : Rectangle {
             x: 1px;
-            y: 1px;
-            width: parent.width - 2px;
-            height: parent.height - 2px;
-            stroke: Theme.creator.transparentize(0.35);
-            stroke-width: 1px;
-            stroke-dash-array: [3px, 3px];
-            fill: transparent;
-            commands: "M 6 0.5 L " + (self.width / 1px - 6) + " 0.5"
-                + " Q " + (self.width / 1px - 0.5) + " 0.5 "
-                + (self.width / 1px - 0.5) + " 6"
-                + " L " + (self.width / 1px - 0.5) + " " + (self.height / 1px - 6)
-                + " Q " + (self.width / 1px - 0.5) + " " + (self.height / 1px - 0.5)
-                + " " + (self.width / 1px - 6) + " " + (self.height / 1px - 0.5)
-                + " L 6 " + (self.height / 1px - 0.5)
-                + " Q 0.5 " + (self.height / 1px - 0.5) + " 0.5 " + (self.height / 1px - 6)
-                + " L 0.5 6"
-                + " Q 0.5 0.5 6 0.5";
+            y: root.item.selected ? 8px : 10px;
+            width: root.item.selected ? 3px : 2px;
+            height: root.item.selected ? 14px : 10px;
+            border-radius: 1.5px;
+            background: root.item.selected
+                ? Theme.accent
+                : Theme.accent.transparentize(0.5);
         }
 
-        // 分区标题：Rove 侧栏同款，行高 30、左右 16px、11px 半粗标题 + 右侧箭头。
-        // 外层树列表给了 6px 边距，这里按侧栏坐标补回：x=10px，右缘也留 10px。
+        // ── 1. 分区标题（库目录 / 预设 / 规则）──────────────────────
+        // 非首个分区在顶部画 1px 细分割线，不破坏 30px 固定行高。
+        if (root.item.header && root.row-index > 0) : Rectangle {
+            x: 6px;
+            y: 2px;
+            width: parent.width - 12px;
+            height: 1px;
+            background: Theme.divider;
+        }
+
         if (root.item.header) : HorizontalLayout {
-            x: 10px;
-            y: 0px;
-            width: parent.width - 20px;
-            height: 100%;
-            spacing: 6px;
+            x: 6px;
+            y: root.row-index > 0 ? 5px : 0px;
+            width: parent.width - 12px;
+            height: root.row-index > 0 ? parent.height - 5px : parent.height;
+            spacing: 4px;
 
             Text {
                 text: root.item.label;
                 color: (root.item.path == "header:rules" && !root.item.expanded)
                     ? Theme.accent
-                    : (row-touch.has-hover ? Theme.text : Theme.text-dim);
+                    : (root.row-hovered ? Theme.text : Theme.text-dim);
                 font-size: 11px;
-                font-weight: 600;
+                font-weight: 700;
                 vertical-alignment: center;
                 horizontal-stretch: 1;
+                min-width: 0px;
                 overflow: elide;
             }
 
             if (root.item.path == "header:rules") : Rectangle {
-                width: 22px;
+                width: 18px;
                 height: 100%;
 
                 Rectangle {
-                    width: 22px;
-                    height: 22px;
+                    width: 18px;
+                    height: 18px;
                     y: (parent.height - self.height) / 2;
                     border-radius: 5px;
                     background: plus-ta.has-hover ? Theme.hover-bg : transparent;
@@ -211,16 +230,16 @@ export component TreeRowView inherits Rectangle {
                         viewbox-width: 10;
                         viewbox-height: 10;
                         stroke: plus-ta.has-hover ? Theme.text : Theme.text-dim;
-                        opacity: plus-ta.has-hover ? 1.0 : 0.82;
-                        stroke-width: 1.2px;
+                        stroke-width: 1.3px;
                         stroke-line-cap: round;
-                        commands: "M 5 1 L 5 9 M 1 5 L 9 5";
+                        commands: "M 5 1.8 L 5 8.2 M 1.8 5 L 8.2 5";
                     }
                 }
 
                 plus-ta := TouchArea {
                     width: 100%;
                     height: 100%;
+                    changed has-hover => { root.child-hover = self.has-hover; }
                     clicked => { root.header-add(root.row-index); }
                 }
             }
@@ -229,51 +248,87 @@ export component TreeRowView inherits Rectangle {
                 width: 18px;
                 height: 100%;
 
-                Text {
-                    width: 100%;
-                    height: 100%;
-                    text: root.item.expanded ? "▼" : "▶";
-                    color: row-touch.has-hover ? Theme.text : Theme.text-dim;
-                    font-size: 9px;
-                    font-family: Theme.symbol-font-family;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
+                Path {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    width: 10px;
+                    height: 10px;
+                    viewbox-width: 10;
+                    viewbox-height: 10;
+                    stroke: root.row-hovered ? Theme.text : Theme.text-dim;
+                    stroke-width: 1.4px;
+                    stroke-line-cap: round;
+                    stroke-line-join: round;
+                    fill: transparent;
+                    commands: root.item.expanded
+                        ? "M 2.2 3.6 L 5 6.4 L 7.8 3.6"
+                        : "M 3.6 2.2 L 6.4 5 L 3.6 7.8";
                 }
             }
         }
 
-        // 规则分组标题：勾选框 + 展开箭头 + 组名，组名与组内规则文字对齐。
-        if (root.item.rule-group) : HorizontalLayout {
-            padding-left: 4px;
+        // ── 2. 统一内容行（库目录 / 预设 / 规则分组 / 规则）─────────
+        // 左列复选框全部齐平在 x=6px；右侧动作槽全部齐平在 width-24px..width-6px。
+        if (!root.item.header) : HorizontalLayout {
+            x: 0px;
+            y: 0px;
+            width: 100%;
+            height: 100%;
+            padding-left: 6px;
             padding-right: 6px;
-            spacing: 2px;
-            cross-axis-alignment: center;
+            spacing: 4px;
 
             if (root.show-checkbox) : CheckBox {
                 state: root.item.check-state;
+                hover-changed(h) => { root.child-hover = h; }
                 toggled => { root.toggled_all(); }
             }
 
-            Rectangle {
+            // 仅在 depth > 0 时生成缩进块（避免 0px 矩形在 HorizontalLayout 里多算两次 spacing）。
+            if (root.item.depth > 0) : Rectangle {
+                width: root.item.depth * 18px - 4px;
+                height: 100%;
+                background: transparent;
+            }
+
+            // 一级行统一保留 14px 箭头槽：库目录/规则分组显示箭头，预设和无分组规则
+            // 用空槽占位，让所有一级文字都从同一列开始；组内规则已由 depth 缩进。
+            if (!root.item.preset && !(root.item.rule && root.item.depth > 0)) : Rectangle {
                 width: 14px;
                 height: 100%;
                 background: transparent;
 
-                Text {
+                arrow-ta := TouchArea {
                     width: 100%;
                     height: 100%;
-                    text: root.item.expanded ? "▼" : "▶";
-                    color: row-touch.has-hover ? Theme.text : Theme.text-dim;
-                    font-size: 9px;
-                    font-family: Theme.symbol-font-family;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
+                    enabled: root.item.has-children || root.item.rule-group;
+                    changed has-hover => { root.child-hover = self.has-hover; }
+                    clicked => {
+                        if (root.item.rule-group) {
+                            root.header-toggle(root.row-index);
+                        } else {
+                            root.toggled();
+                        }
+                    }
                 }
 
-                TouchArea {
-                    width: 100%;
-                    height: 100%;
-                    clicked => { root.header-toggle(root.row-index); }
+                if (root.item.has-children || root.item.rule-group) : Path {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    width: 10px;
+                    height: 10px;
+                    viewbox-width: 10;
+                    viewbox-height: 10;
+                    stroke: root.item.selected
+                        ? #ffffff
+                        : (arrow-ta.has-hover ? Theme.text : Theme.text-dim);
+                    stroke-width: 1.4px;
+                    stroke-line-cap: round;
+                    stroke-line-join: round;
+                    fill: transparent;
+                    commands: root.item.expanded
+                        ? "M 2.2 3.6 L 5 6.4 L 7.8 3.6"
+                        : "M 3.6 2.2 L 6.4 5 L 3.6 7.8";
                 }
             }
 
@@ -282,166 +337,12 @@ export component TreeRowView inherits Rectangle {
                 horizontal-stretch: 1;
                 text: root.item.label;
                 color: root.item.selected
-                    ? Theme.text
-                    : (row-touch.has-hover ? Theme.text : Theme.text-dim);
-                font-size: 12px;
-                font-weight: 600;
-                overflow: elide;
-                vertical-alignment: center;
-            }
-
-            Text {
-                width: self.preferred-width;
-                text: root.item.check-state == 2
-                    ? root.item.selected-count + "/" + root.item.count
-                    : (root.item.count > 0 ? root.item.count : "");
-                color: row-touch.has-hover ? Theme.text : Theme.text-dim;
-                font-size: 11px;
-                horizontal-alignment: right;
-                vertical-alignment: center;
-            }
-
-            Rectangle {
-                width: 18px;
-                height: 18px;
-                border-radius: 4px;
-                background: edit-ta.has-hover ? Theme.hover-bg : transparent;
-
-                Path {
-                    x: (parent.width - self.width) / 2;
-                    y: (parent.height - self.height) / 2;
-                    width: 10px;
-                    height: 10px;
-                    viewbox-width: 12;
-                    viewbox-height: 12;
-                    stroke: edit-ta.has-hover ? Theme.text : Theme.text-dim;
-                    stroke-width: 1.1px;
-                    stroke-line-cap: round;
-                    stroke-line-join: round;
-                    fill: transparent;
-                    commands: "M 2.2 9.8 L 2.8 7.2 L 8.2 1.8 L 10.2 3.8 L 4.8 9.2 Z M 7.6 2.4 L 9.6 4.4";
-                }
-
-                edit-ta := TouchArea {
-                    width: 100%;
-                    height: 100%;
-                    clicked => { root.group-edit(root.row-index); }
-                }
-            }
-        }
-
-        if (root.item.rule) : HorizontalLayout {
-            padding-left: 4px;
-            padding-right: 6px;
-            spacing: 4px;
-            cross-axis-alignment: center;
-
-            Rectangle {
-                width: root.item.depth * 14px;
-                height: 100%;
-                background: transparent;
-            }
-
-            if (root.show-checkbox) : CheckBox {
-                state: root.item.check-state;
-                toggled => { root.toggled_all(); }
-            }
-
-            Text {
-                min-width: 0px;
-                horizontal-stretch: 1;
-                text: root.item.label;
-                color: root.item.selected ? #ffffff : Theme.text;
-                font-size: 13px;
-                overflow: elide;
-                vertical-alignment: center;
-            }
-
-            Text {
-                width: self.preferred-width;
-                text: root.item.check-state == 2
-                    ? root.item.selected-count + "/" + root.item.count
-                    : (root.item.count > 0 ? root.item.count : "");
-                color: root.item.selected ? Theme.text : Theme.text-dim;
-                font-size: 11px;
-                horizontal-alignment: right;
-                vertical-alignment: center;
-            }
-
-            close-btn := Rectangle {
-                width: 18px;
-                height: 18px;
-                border-radius: 5px;
-                background: close-ta.has-hover ? Theme.close-hover : transparent;
-
-                Path {
-                    x: (parent.width - self.width) / 2;
-                    y: (parent.height - self.height) / 2;
-                    width: 8px;
-                    height: 8px;
-                    viewbox-width: 10;
-                    viewbox-height: 10;
-                    stroke: close-ta.has-hover ? #ffffff : Theme.text-dim;
-                    stroke-width: 1.1px;
-                    stroke-line-cap: round;
-                    commands: "M 1.2 1.2 L 8.8 8.8 M 8.8 1.2 L 1.2 8.8";
-                }
-
-                close-ta := TouchArea {
-                    width: 100%;
-                    height: 100%;
-                    clicked => { root.rule-close(root.row-index); }
-                }
-            }
-        }
-
-        if (!root.item.header && !root.item.rule && !root.item.rule-group) : HorizontalLayout {
-            padding-left: 4px;
-            padding-right: 8px;
-            spacing: 4px;
-
-            // 路径勾选：勾上 = 该目录下所有 .var 全选；小方块 = 只选了一部分。
-            // 预设分类勾选的是该分类下所有预设；规则勾选的是该规则命中的包。
-            if (root.show-checkbox) : CheckBox {
-                state: root.item.check-state;
-                toggled => { root.toggled_all(); }
-            }
-
-            Rectangle {
-                width: root.item.depth * 14px;
-                height: 100%;
-                background: transparent;
-            }
-
-            Rectangle {
-                width: 16px;
-                height: 100%;
-                background: transparent;
-
-                Text {
-                    width: 100%;
-                    height: 100%;
-                    text: root.item.has-children
-                        ? (root.item.expanded ? "▼" : "▶")
-                        : "";
-                    color: root.item.selected ? #ffffff : Theme.text-dim;
-                    font-size: 9px;
-                    font-family: Theme.symbol-font-family;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                }
-
-                TouchArea {
-                    clicked => { root.toggled(); }
-                }
-            }
-
-            Text {
-                min-width: 0px;
-                horizontal-stretch: 1;
-                text: root.item.label;
-                color: root.item.selected ? #ffffff : Theme.text;
-                font-size: 13px;
+                    ? #ffffff
+                    : (root.item.rule-group
+                        ? (root.row-hovered ? Theme.text : Theme.text-dim)
+                        : (root.row-hovered ? #ffffff : Theme.text));
+                font-size: 12.5px;
+                font-weight: root.item.rule-group ? 600 : (root.item.selected ? 500 : 400);
                 overflow: elide;
                 vertical-alignment: center;
             }
@@ -451,10 +352,83 @@ export component TreeRowView inherits Rectangle {
                 text: root.item.check-state == 2
                     ? root.item.selected-count + "/" + root.item.count
                     : ((root.item.count > 0 || root.show-zero-count) ? root.item.count : "");
-                color: root.item.selected ? Theme.text : Theme.text-dim;
+                color: root.item.check-state == 1
+                    ? Theme.accent
+                    : (root.item.check-state == 2
+                        ? Theme.accent.transparentize(0.18)
+                        : (root.item.selected ? Theme.text : Theme.text-dim));
                 font-size: 11px;
                 horizontal-alignment: right;
                 vertical-alignment: center;
+            }
+
+            // 统一右侧 18px 动作槽：让库目录、预设、规则的数字列完美对齐在同一垂直线上。
+            if (root.show-checkbox || root.item.rule || root.item.rule-group) : Rectangle {
+                width: 18px;
+                height: 100%;
+                background: transparent;
+
+                if (root.item.rule-group) : Rectangle {
+                    width: 18px;
+                    height: 18px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 5px;
+                    background: edit-ta.has-hover ? Theme.hover-bg : transparent;
+                    opacity: (root.row-hovered || edit-ta.has-hover) ? 1.0 : 0.45;
+                    animate opacity { duration: 120ms; easing: ease-out; }
+
+                    Path {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        width: 10px;
+                        height: 10px;
+                        viewbox-width: 12;
+                        viewbox-height: 12;
+                        stroke: edit-ta.has-hover ? Theme.text : Theme.text-dim;
+                        stroke-width: 1.15px;
+                        stroke-line-cap: round;
+                        stroke-line-join: round;
+                        fill: transparent;
+                        commands: "M 2.2 9.8 L 2.8 7.2 L 8.2 1.8 L 10.2 3.8 L 4.8 9.2 Z M 7.6 2.4 L 9.6 4.4";
+                    }
+
+                    edit-ta := TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        changed has-hover => { root.child-hover = self.has-hover; }
+                        clicked => { root.group-edit(root.row-index); }
+                    }
+                }
+
+                if (root.item.rule) : Rectangle {
+                    width: 18px;
+                    height: 18px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 5px;
+                    background: close-ta.has-hover ? Theme.close-hover : transparent;
+                    opacity: (root.row-hovered || close-ta.has-hover) ? 1.0 : 0.35;
+                    animate opacity { duration: 120ms; easing: ease-out; }
+
+                    Path {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        width: 8px;
+                        height: 8px;
+                        viewbox-width: 10;
+                        viewbox-height: 10;
+                        stroke: close-ta.has-hover ? #ffffff : Theme.text-dim;
+                        stroke-width: 1.2px;
+                        stroke-line-cap: round;
+                        commands: "M 1.4 1.4 L 8.6 8.6 M 8.6 1.4 L 1.4 8.6";
+                    }
+
+                    close-ta := TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        changed has-hover => { root.child-hover = self.has-hover; }
+                        clicked => { root.rule-close(root.row-index); }
+                    }
+                }
             }
         }
     }

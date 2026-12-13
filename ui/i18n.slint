@@ -217,50 +217,26 @@ export global I18n {
         return zh ? "依赖 " + n : "deps " + n;
     }
 
-    public pure function total_shown(total: int, shown: int) -> string {
-        return zh
-            ? "共 " + total + " 个包 · 当前显示 " + shown
-            : (total == 1 ? "1 VAR total" : total + " VARs total") + " · showing " + shown;
-    }
-
-    public pure function preset_total_shown(total: int, shown: int) -> string {
-        return zh
-            ? "共 " + total + " 个预设 · 当前显示 " + shown
-            : (total == 1 ? "1 preset total" : total + " presets total") + " · showing " + shown;
-    }
-
     public pure function cover_picker_title(name: string) -> string {
         return zh ? "为「" + name + "」选择封面" : "Choose a cover for \"" + name + "\"";
-    }
-
-    public pure function cover_picker_total(total: int, shown: int) -> string {
-        return zh
-            ? "共 " + total + " 张预览 · 当前显示 " + shown
-            : (total == 1 ? "1 preview" : total + " previews") + " · showing " + shown;
-    }
-
-    public pure function search_total_shown(total: int, shown: int) -> string {
-        return zh
-            ? "共 " + total + " 个结果 · 当前显示 " + shown
-            : (total == 1 ? "1 result" : total + " results") + " · showing " + shown;
     }
 
     public pure function page_size_text(size: int) -> string {
         return size + " / " + (zh ? "页" : "page");
     }
 
-    public pure function selected(n: int) -> string {
-        return zh ? "已选 " + n : "Selected " + n;
+    public pure function selection_summary(vars: int, deps: int, presets: int) -> string {
+        return (zh ? "共选VAR " : "VARs ")
+            + vars
+            + (deps > 0 ? " (+" + deps + ")" : "")
+            + (zh ? " · 预设 " : " · Presets ")
+            + presets;
     }
 
     public pure function sync_done(added: int, removed: int) -> string {
         return zh
-            ? "已同步：新增 " + added + " 个，移除 " + removed + " 个"
-            : "Synced: " + added + " added, " + removed + " removed";
-    }
-
-    public pure function sync_deps(n: int) -> string {
-        return zh ? "含 " + n + " 个依赖" : (n == 1 ? "1 dependency" : n + " dependencies");
+            ? "已同步：+ " + added + "，- " + removed
+            : "Synced: + " + added + ", - " + removed;
     }
 
     public pure function sync_cleared(n: int, removed_dir: bool) -> string {

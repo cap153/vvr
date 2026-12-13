@@ -16,8 +16,6 @@ use crate::var_pkg::VarPackage;
 pub struct Resolved {
     /// 所有“被别的包依赖到”的包路径（包括同时被手动勾选的那些，用来画粉框）。
     pub paths: Vec<PathBuf>,
-    /// 其中不在手动勾选里的数量，用于底栏“依赖 N”。
-    pub auto_count: usize,
 }
 
 struct Candidate {
@@ -109,7 +107,6 @@ pub fn resolve(
     let index = Index::new(packages, libraries);
     let mut cache: HashMap<String, Option<usize>> = HashMap::new();
 
-    let manual: HashSet<String> = selected.iter().map(|p| path_key(p)).collect();
     let mut queue: VecDeque<usize> = VecDeque::new();
     for p in selected {
         if let Some(&idx) = index.by_path.get(&path_key(p)) {
@@ -133,7 +130,7 @@ pub fn resolve(
         }
     }
 
-    collect(index, packages, marks, &manual)
+    collect(index, packages, marks)
 }
 
 /// 从一组包 ID（预设里引用的 `作者.包名.版本`）出发算依赖闭包。
@@ -173,23 +170,17 @@ pub fn resolve_dependencies(
         }
     }
 
-    collect(index, packages, marks, &HashSet::new())
+    collect(index, packages, marks)
 }
 
-fn collect(
-    index: Index,
-    packages: &[VarPackage],
-    marks: HashSet<String>,
-    manual: &HashSet<String>,
-) -> Resolved {
+fn collect(index: Index, packages: &[VarPackage], marks: HashSet<String>) -> Resolved {
     let mut paths: Vec<PathBuf> = marks
         .iter()
         .filter_map(|k| index.by_path.get(k))
         .map(|&idx| packages[idx].path.clone())
         .collect();
     paths.sort();
-    let auto_count = marks.iter().filter(|k| !manual.contains(*k)).count();
-    Resolved { paths, auto_count }
+    Resolved { paths }
 }
 
 fn identity_base(p: &VarPackage) -> String {
@@ -360,9 +351,8 @@ mod tests {
         ];
         let selected = HashSet::from([pkgs[0].path.clone()]);
         let r = resolve(&selected, &pkgs, &libs);
-        // B、C 被自动加入；B 又依赖回 Root，Root 也要画粉框，但它是手动勾选的，不计入依赖数。
+        // B、C 被自动加入；B 又依赖回 Root，Root 也要画粉框。
         assert_eq!(r.paths.len(), 3);
-        assert_eq!(r.auto_count, 2);
     }
 
     #[test]
@@ -377,7 +367,6 @@ mod tests {
         let selected = HashSet::from([pkgs[0].path.clone()]);
         let r = resolve(&selected, &pkgs, &libs);
         assert_eq!(r.paths.len(), 3); // B、C、D 各一次
-        assert_eq!(r.auto_count, 3);
     }
 
     #[test]
@@ -406,7 +395,6 @@ mod tests {
         let selected = HashSet::from([pkgs[0].path.clone(), pkgs[1].path.clone()]);
         let r = resolve(&selected, &pkgs, &libs);
         assert!(r.paths.contains(&pkgs[1].path));
-        assert_eq!(r.auto_count, 0);
     }
 
     #[test]

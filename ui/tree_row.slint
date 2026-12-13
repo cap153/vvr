@@ -282,6 +282,17 @@ export component TreeRowView inherits Rectangle {
                 vertical-alignment: center;
             }
 
+            Text {
+                width: self.preferred-width;
+                text: root.item.check-state == 2
+                    ? root.item.selected-count + "/" + root.item.count
+                    : (root.item.count > 0 ? root.item.count : "");
+                color: row-touch.has-hover ? Theme.text : Theme.text-dim;
+                font-size: 11px;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+            }
+
             Rectangle {
                 width: 18px;
                 height: 18px;

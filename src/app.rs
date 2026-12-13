@@ -165,7 +165,6 @@ struct TreeDrag {
 struct SyncFinish {
     outcome: link_sync::Outcome,
     marks: HashSet<String>,
-    dep_count: usize,
     selection_gen: u64,
 }
 
@@ -353,8 +352,7 @@ pub fn run() {
     app.rebuild_libraries();
     app.rebuild_games();
     // 恢复上次页面时可能不会经过预览页的重建，先把已保存的勾选数量同步到底栏。
-    app.ui
-        .set_selected_count(app.st.borrow().selection.len() as i32 + app.st.borrow().preset_selection.len() as i32);
+    app.sync_selection_counts(&app.st.borrow());
     app.ensure_selection();
     app.rebuild_tree();
     app.scan_all_presets();
@@ -741,7 +739,7 @@ impl App {
             return;
         }
 
-        let (root, selected, marks, dep_count, selection_gen) = {
+        let (root, selected, marks, selection_gen) = {
             let st = self.st.borrow();
             let selected_set = st.selection.clone();
             let preset_set = st.preset_selection.clone();
@@ -792,30 +790,20 @@ impl App {
                 .chain(preset.paths.iter())
                 .map(|p| crate::deps::path_key(p))
                 .collect();
-            // 预设引用的包里可能有些已经被手动勾选、或已经作为库依赖算过，不重复计数。
-            let dep_count = deps.auto_count
-                + preset
-                    .paths
-                    .iter()
-                    .filter(|p| !selected_set.contains(*p) && !deps.paths.contains(*p))
-                    .count();
             (
                 PathBuf::from(st.settings.sync_root()),
                 desired,
                 marks,
-                dep_count,
                 st.selection_gen,
             )
         };
 
         #[cfg(debug_assertions)]
         eprintln!(
-            "sync: {} manual + dependencies, {} deps marked, {} auto",
+            "sync: {} manual + dependencies, {} deps marked",
             selected.len(),
-            marks.len(),
-            dep_count
+            marks.len()
         );
-        self.ui.set_sync_deps(0);
         self.ui.set_sync_code(5);
         let (tx, rx) = channel();
         self.st.borrow_mut().sync_rx = Some(rx);
@@ -840,7 +828,6 @@ impl App {
             let _ = tx.send(SyncFinish {
                 outcome,
                 marks,
-                dep_count,
                 selection_gen,
             });
         });
@@ -850,7 +837,6 @@ impl App {
         self: &Rc<Self>,
         outcome: link_sync::Outcome,
         marks: HashSet<String>,
-        dep_count: usize,
         selection_gen: u64,
     ) {
         let success = matches!(
@@ -865,9 +851,8 @@ impl App {
             let mut st = self.st.borrow_mut();
             #[cfg(debug_assertions)]
             eprintln!(
-                "sync finish: marks={} deps={} gen={} current={}",
+                "sync finish: marks={} gen={} current={}",
                 marks.len(),
-                dep_count,
                 selection_gen,
                 st.selection_gen
             );
@@ -879,7 +864,7 @@ impl App {
             remember_dep_paths(&mut st);
             st.page
         };
-        self.ui.set_sync_deps(dep_count as i32);
+        self.sync_selection_counts(&self.st.borrow());
         if page == 1 {
             // 只更新当前页卡片的粉框，不重建卡片模型：重建会让 Flickable
             // 把滚动位置夹回顶部，用户点一次同步就丢掉浏览位置。
@@ -903,18 +888,38 @@ impl App {
     fn selection_changed(self: &Rc<Self>, st: &mut State) {
         st.selection_gen = st.selection_gen.wrapping_add(1);
         refresh_tree_checks(st);
-        if st.dep_paths.is_empty() {
-            return;
-        }
-        st.dep_paths.clear();
-        for i in 0..st.cards.row_count() {
-            if let Some(mut card) = st.cards.row_data(i)
-                && card.dependency
-            {
-                card.dependency = false;
-                st.cards.set_row_data(i, card);
+        if !st.dep_paths.is_empty() {
+            st.dep_paths.clear();
+            for i in 0..st.cards.row_count() {
+                if let Some(mut card) = st.cards.row_data(i)
+                    && card.dependency
+                {
+                    card.dependency = false;
+                    st.cards.set_row_data(i, card);
+                }
             }
         }
+        self.sync_selection_counts(st);
+    }
+
+    /// 底栏计数：勾选的 VAR / 额外粉色依赖 / 勾选的预设。
+    fn sync_selection_counts(&self, st: &State) {
+        let selected_keys: HashSet<String> = st
+            .selection
+            .iter()
+            .map(|p| crate::deps::path_key(p))
+            .collect();
+        let var_count = st.selection.len() as i32;
+        let preset_count = st.preset_selection.len() as i32;
+        let dep_extra = st
+            .dep_paths
+            .iter()
+            .filter(|key| !selected_keys.contains(*key))
+            .count() as i32;
+        self.ui.set_var_selected_count(var_count);
+        self.ui.set_dep_extra_count(dep_extra);
+        self.ui.set_preset_selected_count(preset_count);
+        self.ui.set_selected_count(var_count + preset_count);
     }
 
     fn save_sidebar_width(self: &Rc<Self>, width: f32) {
@@ -1107,17 +1112,9 @@ impl App {
             st.cover.paths = refs.iter().map(|p| p.path.clone()).collect();
             st.cover_options.set_vec(options);
             st.all = all;
-            page_info = (
-                total,
-                end.saturating_sub(start),
-                page_count,
-                st.cover.page + 1,
-                page_size,
-            );
+            page_info = (page_count, st.cover.page + 1, page_size);
         }
-        let (total, shown, page_count, page_index, page_size) = page_info;
-        self.ui.set_cover_total(total as i32);
-        self.ui.set_cover_shown(shown as i32);
+        let (page_count, page_index, page_size) = page_info;
         self.ui.set_cover_page_count(page_count as i32);
         self.ui.set_cover_page_index(page_index as i32);
         self.ui.set_cover_page_size(page_size as i32);
@@ -1428,12 +1425,11 @@ impl App {
         if st.search_active {
             self.refresh_search(&mut st);
         }
-        let selected = (st.selection.len() + st.preset_selection.len()) as i32;
         let cache = st.pkg_cache.clone();
         drop(st);
         cache::save_owned(cache);
 
-        self.ui.set_selected_count(selected);
+        self.sync_selection_counts(&self.st.borrow());
         self.rebuild_libraries();
         self.rebuild_tree();
         if self.st.borrow().page == 1 {
@@ -1540,7 +1536,7 @@ impl App {
         }
         if let Some(v) = finished {
             SYNCING.store(false, Ordering::SeqCst);
-            self.finish_sync(v.outcome, v.marks, v.dep_count, v.selection_gen);
+            self.finish_sync(v.outcome, v.marks, v.selection_gen);
         }
 
         let mut scanned = None;
@@ -1616,8 +1612,8 @@ impl App {
                     scroll_restore = cards_view_key(&st).map(|k| (k, st.card_page));
                 }
             }
-            if let Some(n) = selected_count {
-                self.ui.set_selected_count(n as i32);
+            if selected_count.is_some() {
+                self.sync_selection_counts(&self.st.borrow());
             }
             if let Some((key, page)) = scroll_restore {
                 self.schedule_cards_scroll(key, page);
@@ -1748,9 +1744,7 @@ impl App {
             }
         }
         self.ui.set_status_code(0);
-        self.ui.set_selected_count(
-            (self.st.borrow().selection.len() + self.st.borrow().preset_selection.len()) as i32,
-        );
+        self.sync_selection_counts(&self.st.borrow());
         self.ensure_selection();
         self.rebuild_libraries();
         self.rebuild_tree();
@@ -2095,10 +2089,8 @@ impl App {
                 }
         }
 
-        let total = list.len();
         st.cards.set_vec(cards);
         st.all = all;
-        let shown = end.saturating_sub(start);
         let selected = st.selection.len() + st.preset_selection.len();
         let page_index = st.card_page + 1;
         drop(st);
@@ -2107,8 +2099,6 @@ impl App {
             self.pool.submit(job);
         }
 
-        self.ui.set_shown_count(shown as i32);
-        self.ui.set_total_count(total as i32);
         self.ui.set_selected_count(selected as i32);
         self.ui.set_page_size(page_size as i32);
         self.ui.set_page_index(page_index as i32);
@@ -2184,8 +2174,6 @@ impl App {
             }
         }
 
-        let total = items.len();
-        let shown = end.saturating_sub(start);
         let selected = st.selection.len() + st.preset_selection.len();
         let page_index = st.card_page + 1;
         st.cards.set_vec(cards);
@@ -2195,8 +2183,6 @@ impl App {
             self.pool.submit(job);
         }
 
-        self.ui.set_shown_count(shown as i32);
-        self.ui.set_total_count(total as i32);
         self.ui.set_selected_count(selected as i32);
         self.ui.set_page_size(page_size as i32);
         self.ui.set_page_index(page_index as i32);
@@ -2475,7 +2461,6 @@ impl App {
             }
         }
 
-        let shown = cards.len();
         let selected = st.selection.len() + st.preset_selection.len();
         let page_index = st.card_page + 1;
         st.visible = st.search_hits.iter().map(|h| h.path.clone()).collect();
@@ -2485,8 +2470,6 @@ impl App {
         for job in jobs {
             self.pool.submit(job);
         }
-        self.ui.set_shown_count(shown as i32);
-        self.ui.set_total_count(total as i32);
         self.ui.set_selected_count(selected as i32);
         self.ui.set_page_size(page_size as i32);
         self.ui.set_page_index(page_index as i32);
@@ -3762,7 +3745,6 @@ impl App {
     }
 
     fn change_game(self: &Rc<Self>, i: i32) {
-        let count;
         {
             let mut st = self.st.borrow_mut();
             if st.settings.games.is_empty() {
@@ -3777,11 +3759,10 @@ impl App {
             st.preset_selection = load_preset_selection(&st.settings);
             self.selection_changed(&mut st);
             st.dep_paths = load_dep_paths(&st.settings);
-            count = st.selection.len() + st.preset_selection.len();
             crate::settings::save(&st.settings);
         }
         self.ui.set_game_index(i.max(0));
-        self.ui.set_selected_count(count as i32);
+        self.sync_selection_counts(&self.st.borrow());
         self.presets_game_changed();
         if self.st.borrow().page == 1 {
             self.rebuild_tree();
@@ -3822,7 +3803,6 @@ impl App {
                 return;
             }
 
-            let selection_count;
             {
                 let mut st = self.st.borrow_mut();
                 match kind {
@@ -3837,7 +3817,6 @@ impl App {
                         st.preset_selection = load_preset_selection(&st.settings);
                         self.selection_changed(&mut st);
                         st.dep_paths = load_dep_paths(&st.settings);
-                        selection_count = st.selection.len() + st.preset_selection.len();
                     }
                     DialogKind::EditGame(i) => {
                         let old_path = st.settings.games.get(i).map(|g| g.path.clone());
@@ -3867,7 +3846,6 @@ impl App {
                         st.preset_selection = load_preset_selection(&st.settings);
                         self.selection_changed(&mut st);
                         st.dep_paths = load_dep_paths(&st.settings);
-                        selection_count = st.selection.len() + st.preset_selection.len();
                     }
                     _ => return,
                 }
@@ -3877,7 +3855,7 @@ impl App {
             }
 
             self.ui.set_dialog_open(false);
-            self.ui.set_selected_count(selection_count as i32);
+            self.sync_selection_counts(&self.st.borrow());
             self.presets_game_changed();
             if self.st.borrow().page == 1 {
                 self.rebuild_tree();
@@ -3982,7 +3960,6 @@ impl App {
         }
 
         if let DialogKind::DeleteGame(i) = kind {
-            let count;
             {
                 let mut st = self.st.borrow_mut();
                 if i < st.settings.games.len() {
@@ -4003,15 +3980,12 @@ impl App {
                     st.preset_selection = load_preset_selection(&st.settings);
                     self.selection_changed(&mut st);
                     st.dep_paths = load_dep_paths(&st.settings);
-                    count = st.selection.len() + st.preset_selection.len();
                     crate::settings::save(&st.settings);
-                } else {
-                    count = st.selection.len() + st.preset_selection.len();
                 }
                 st.dialog = DialogKind::None;
             }
             self.ui.set_delete_open(false);
-            self.ui.set_selected_count(count as i32);
+            self.sync_selection_counts(&self.st.borrow());
             self.rebuild_games();
             self.presets_game_changed();
             if self.st.borrow().page == 1 {
@@ -4043,6 +4017,7 @@ impl App {
         }
 
         self.ui.set_delete_open(false);
+        self.sync_selection_counts(&self.st.borrow());
         self.rebuild_libraries();
         self.restart_watchers();
         self.ensure_selection();
@@ -5516,8 +5491,6 @@ mod tests {
             })
             .collect();
         ui.set_cards(ModelRc::from(Rc::new(VecModel::from(cards))));
-        ui.set_total_count(40);
-        ui.set_shown_count(40);
         ui.set_page_count(1);
         ui.set_page_index(1);
         let _ = ui.window().take_snapshot();
@@ -5556,8 +5529,6 @@ mod tests {
         ui.set_cover_page_count(1);
         ui.set_cover_page_tokens(ModelRc::from(Rc::new(VecModel::from(vec![1]))));
         ui.set_cover_page_size(50);
-        ui.set_cover_total(1);
-        ui.set_cover_shown(1);
         ui.set_cover_open(true);
         let snap = ui.window().take_snapshot().expect("cover picker snapshot");
         assert!(snap.width() > 0 && snap.height() > 0);
@@ -5587,8 +5558,6 @@ mod tests {
             tip_lines: Default::default(),
             tip_measure: String::new().into(),
         }]))));
-        ui.set_total_count(1);
-        ui.set_shown_count(1);
         let snap = ui.window().take_snapshot().expect("search card snapshot");
         assert!(snap.width() > 0 && snap.height() > 0);
         assert_eq!(ui.get_search_text().as_str(), "snow");

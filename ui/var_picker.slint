@@ -225,7 +225,10 @@ export component VarPicker inherits Rectangle {
 
                         GridLayout {
                             width: picker-scroll.grid-width;
-                            padding: 16px;
+                            padding-left: 16px;
+                            padding-right: 16px;
+                            padding-bottom: 16px;
+                            padding-top: 0px;
                             spacing: 14px;
 
                             for card[i] in root.cards : VarCardView {

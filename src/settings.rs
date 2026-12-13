@@ -29,6 +29,9 @@ pub struct PackageRule {
     pub id: u64,
     #[serde(default)]
     pub name: String,
+    /// 规则分组；空字符串表示不分组。
+    #[serde(default)]
+    pub group: String,
     #[serde(default)]
     pub conditions: Vec<RuleCondition>,
 }
@@ -89,6 +92,9 @@ pub struct Settings {
     /// 「规则」分区是否展开。
     #[serde(default = "default_true")]
     pub preview_rules_expanded: bool,
+    /// 收起的规则分组名（区分大小写）；默认展开，所以只记收起的。
+    #[serde(default)]
+    pub rule_groups_collapsed: Vec<String>,
     /// 全局保存的包规则。
     #[serde(default)]
     pub rules: Vec<PackageRule>,
@@ -149,6 +155,7 @@ impl Default for Settings {
             preview_libs_expanded: true,
             preview_presets_expanded: true,
             preview_rules_expanded: true,
+            rule_groups_collapsed: Vec::new(),
             rules: Vec::new(),
         }
     }
@@ -192,6 +199,24 @@ impl Settings {
             }
         }
         self.preview_sections = sections;
+        let mut groups: Vec<String> = Vec::new();
+        for rule in &self.rules {
+            let group = rule.group.trim();
+            if !group.is_empty() && !groups.iter().any(|g| g == group) {
+                groups.push(group.to_string());
+            }
+        }
+        let mut collapsed: Vec<String> = Vec::new();
+        for name in &self.rule_groups_collapsed {
+            let name = name.trim();
+            if !name.is_empty()
+                && groups.iter().any(|g| g == name)
+                && !collapsed.iter().any(|c| c == name)
+            {
+                collapsed.push(name.to_string());
+            }
+        }
+        self.rule_groups_collapsed = collapsed;
         if self.game_index >= self.games.len() {
             self.game_index = 0;
         }

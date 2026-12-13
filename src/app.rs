@@ -62,6 +62,7 @@ struct ScanOutput {
 struct RuleDraft {
     id: Option<u64>,
     name: String,
+    group: String,
     conditions: Vec<settings::RuleCondition>,
     new_kind: u8,
     path_open: Option<usize>,
@@ -131,6 +132,8 @@ struct State {
     active_rule: Option<u64>,
     /// 正在编辑的规则草稿。
     rule_draft: Option<RuleDraft>,
+    /// 正在重命名的规则分组（旧组名）。
+    group_edit: Option<String>,
     /// 已扫到的预设（按分类 key）；换游戏后整份作废。
     presets: HashMap<String, Vec<PresetItem>>,
     /// 已勾选的预设 `.vap` 路径。
@@ -331,6 +334,7 @@ pub fn run() {
             preset_cat: None,
             active_rule: None,
             rule_draft: None,
+            group_edit: None,
             presets: HashMap::new(),
             preset_selection: initial_preset_selection,
             preset_rx: HashMap::new(),
@@ -550,6 +554,10 @@ impl App {
             .on_rule_name_changed(move |text| a.set_rule_name(text.to_string()));
 
         let a = self.clone();
+        self.ui
+            .on_rule_group_changed(move |text| a.set_rule_group(text.to_string()));
+
+        let a = self.clone();
         self.ui.on_rule_condition_text(move |index, text| {
             a.set_rule_condition_text(index as usize, text.to_string())
         });
@@ -571,6 +579,16 @@ impl App {
 
         let a = self.clone();
         self.ui.on_rule_cancel(move || a.cancel_rule());
+
+        let a = self.clone();
+        self.ui
+            .on_group_edit_name_changed(move |text| a.set_group_edit_name(text.to_string()));
+
+        let a = self.clone();
+        self.ui.on_group_edit_save(move || a.save_group_edit());
+
+        let a = self.clone();
+        self.ui.on_group_edit_cancel(move || a.cancel_group_edit());
 
         let a = self.clone();
         self.ui.on_browse_path(move || a.browse_path());
@@ -607,6 +625,10 @@ impl App {
         let a = self.clone();
         self.ui
             .on_tree_header_add(move |index| a.add_rule_from_header(index as usize));
+
+        let a = self.clone();
+        self.ui
+            .on_tree_group_edit(move |index| a.open_group_edit(index as usize));
 
         let a = self.clone();
         self.ui
@@ -1020,6 +1042,7 @@ impl App {
                 header: false,
                 preset: false,
                 rule: false,
+                rule_group: false,
                 ancestor: false,
                 count: st
                     .all
@@ -1863,6 +1886,7 @@ impl App {
                 header: true,
                 preset: false,
                 rule: false,
+                rule_group: false,
                 ancestor: false,
                 count: 0,
                 selected_count: 0,
@@ -1904,6 +1928,7 @@ impl App {
                         header: false,
                         preset: true,
                         rule: false,
+                        rule_group: false,
                         ancestor: false,
                         count,
                         selected_count,
@@ -1911,8 +1936,30 @@ impl App {
                     });
                 }
             } else {
+                let mut ungrouped: Vec<&settings::PackageRule> = Vec::new();
+                let mut groups: Vec<(String, Vec<&settings::PackageRule>)> = Vec::new();
                 for rule in &st.settings.rules {
-                    let matched = rule_paths(&st, rule);
+                    let group = rule.group.trim();
+                    if group.is_empty() {
+                        ungrouped.push(rule);
+                    } else if let Some((_, list)) =
+                        groups.iter_mut().find(|(name, _)| name == group)
+                    {
+                        list.push(rule);
+                    } else {
+                        groups.push((group.to_string(), vec![rule]));
+                    }
+                }
+                for rule in ungrouped {
+                    rows.push(rule_tree_row(&st, rule, 0));
+                }
+                for (group, rules) in groups {
+                    let expanded = !st
+                        .settings
+                        .rule_groups_collapsed
+                        .iter()
+                        .any(|name| name == &group);
+                    let matched = rule_group_paths(&st, &group);
                     let count = matched.len() as i32;
                     let selected_count = matched
                         .iter()
@@ -1926,20 +1973,26 @@ impl App {
                         2
                     };
                     rows.push(TreeRow {
-                        label: rule.name.clone().into(),
-                        path: format!("rule:{}", rule.id).into(),
-                        depth: 1,
-                        has_children: false,
-                        expanded: false,
-                        selected: st.active_rule == Some(rule.id),
+                        label: group.clone().into(),
+                        path: format!("rule-group:{group}").into(),
+                        depth: 0,
+                        has_children: true,
+                        expanded,
+                        selected: false,
                         header: false,
                         preset: false,
-                        rule: true,
+                        rule: false,
+                        rule_group: true,
                         ancestor: false,
                         count,
                         selected_count,
                         check_state,
                     });
+                    if expanded {
+                        for rule in rules {
+                            rows.push(rule_tree_row(&st, rule, 1));
+                        }
+                    }
                 }
             }
         }
@@ -2756,6 +2809,26 @@ impl App {
             self.ui.set_selected_count(count as i32);
             return;
         }
+        if let Some(group) = dir.to_str().and_then(|s| s.strip_prefix("rule-group:")) {
+            let paths = {
+                let st = self.st.borrow();
+                rule_group_paths(&st, group)
+            };
+            if paths.is_empty() {
+                return;
+            }
+            let count = {
+                let mut st = self.st.borrow_mut();
+                toggle_all_paths(&mut st.selection, &paths);
+                self.selection_changed(&mut st);
+                forget_dep_paths(&mut st);
+                remember_selection(&mut st);
+                refresh_selected_cards(&mut st);
+                st.selection.len() + st.preset_selection.len()
+            };
+            self.ui.set_selected_count(count as i32);
+            return;
+        }
         if let Some(key) = dir.to_str().and_then(|s| s.strip_prefix("preset:")) {
             let count = {
                 let mut st = self.st.borrow_mut();
@@ -2810,7 +2883,8 @@ impl App {
         self.ui.set_selected_count(count as i32);
     }
 
-    /// 分区标题点击：切换展开/收起并持久化。拖完松手的那次点击会被丢掉。
+    /// 分区标题/规则分组标题点击：切换展开/收起并持久化。
+    /// 拖完松手的那次点击会被丢掉。
     fn toggle_tree_header(self: &Rc<Self>, index: usize) {
         {
             let mut st = self.st.borrow_mut();
@@ -2820,6 +2894,26 @@ impl App {
                 return;
             }
             let Some(row) = st.tree.row_data(index) else { return };
+            if row.rule_group {
+                let Some(group) = row.path.strip_prefix("rule-group:") else {
+                    return;
+                };
+                let group = group.to_string();
+                if let Some(pos) = st
+                    .settings
+                    .rule_groups_collapsed
+                    .iter()
+                    .position(|name| name == &group)
+                {
+                    st.settings.rule_groups_collapsed.remove(pos);
+                } else {
+                    st.settings.rule_groups_collapsed.push(group);
+                }
+                settings::save(&st.settings);
+                drop(st);
+                self.rebuild_tree();
+                return;
+            }
             if !row.header {
                 return;
             }
@@ -2851,6 +2945,87 @@ impl App {
         if ok {
             self.open_rule_dialog(None);
         }
+    }
+
+    /// 规则分组标题右侧的编辑按钮：打开重命名弹窗。
+    fn open_group_edit(self: &Rc<Self>, index: usize) {
+        let group = {
+            let st = self.st.borrow();
+            let Some(row) = st.tree.row_data(index) else {
+                return;
+            };
+            if !row.rule_group {
+                return;
+            }
+            let Some(group) = row.path.strip_prefix("rule-group:") else {
+                return;
+            };
+            group.to_string()
+        };
+        self.st.borrow_mut().group_edit = Some(group.clone());
+        self.ui.set_group_edit_name(group.into());
+        self.ui.set_group_edit_error(0);
+        self.ui.set_group_edit_open(true);
+    }
+
+    fn set_group_edit_name(self: &Rc<Self>, _text: String) {
+        if self.st.borrow().group_edit.is_none() {
+            return;
+        }
+        self.ui.set_group_edit_error(0);
+    }
+
+    fn save_group_edit(self: &Rc<Self>) {
+        let mut st = self.st.borrow_mut();
+        let Some(old) = st.group_edit.clone() else {
+            return;
+        };
+        let new = self.ui.get_group_edit_name().trim().to_string();
+        if new.is_empty() {
+            self.ui.set_group_edit_error(1);
+            return;
+        }
+        if new != old
+            && st
+                .settings
+                .rules
+                .iter()
+                .any(|rule| rule.group.trim() == new)
+        {
+            self.ui.set_group_edit_error(2);
+            return;
+        }
+        if new != old {
+            for rule in &mut st.settings.rules {
+                if rule.group.trim() == old {
+                    rule.group = new.clone();
+                }
+            }
+            let was_collapsed = st
+                .settings
+                .rule_groups_collapsed
+                .iter()
+                .any(|name| name == &old);
+            st.settings
+                .rule_groups_collapsed
+                .retain(|name| name != &old && name != &new);
+            if was_collapsed {
+                st.settings.rule_groups_collapsed.push(new);
+            }
+            prune_rule_groups(&mut st.settings);
+            settings::save(&st.settings);
+        }
+        st.group_edit = None;
+        drop(st);
+        self.ui.set_group_edit_open(false);
+        self.ui.set_group_edit_error(0);
+        self.rebuild_tree();
+    }
+
+    fn cancel_group_edit(self: &Rc<Self>) {
+        self.st.borrow_mut().group_edit = None;
+        self.ui.set_group_edit_open(false);
+        self.ui.set_group_edit_error(0);
     }
 
     /// 规则行右键：打开编辑弹窗。
@@ -2908,6 +3083,7 @@ impl App {
                     RuleDraft {
                         id: Some(id),
                         name: rule.name.clone(),
+                        group: rule.group.clone(),
                         conditions: rule.conditions.clone(),
                         new_kind: 0,
                         path_open: None,
@@ -2917,6 +3093,7 @@ impl App {
                 None => RuleDraft {
                     id: None,
                     name: String::new(),
+                    group: String::new(),
                     conditions: Vec::new(),
                     new_kind: 0,
                     path_open: None,
@@ -2948,6 +3125,8 @@ impl App {
                     .collect();
                 (
                     draft.name.clone(),
+                    draft.group.clone(),
+                    rule_group_options(&st),
                     draft.new_kind,
                     conditions,
                     draft.path_open,
@@ -2955,11 +3134,16 @@ impl App {
                 )
             })
         };
-        let Some((name, new_kind, conditions, path_open, path_tree)) = data else {
+        let Some((name, group, group_options, new_kind, conditions, path_open, path_tree)) = data
+        else {
             self.ui.set_rule_open(false);
             return;
         };
         self.ui.set_rule_name(name.into());
+        self.ui.set_rule_group(group.into());
+        self.ui.set_rule_group_options(ModelRc::from(Rc::new(VecModel::from(
+            group_options,
+        ))));
         self.ui.set_rule_new_kind(new_kind as i32);
         self.ui
             .set_rule_conditions(ModelRc::from(Rc::new(VecModel::from(conditions))));
@@ -3023,6 +3207,15 @@ impl App {
             return;
         };
         draft.name = text;
+        self.ui.set_rule_error(0);
+    }
+
+    fn set_rule_group(self: &Rc<Self>, text: String) {
+        let mut st = self.st.borrow_mut();
+        let Some(draft) = st.rule_draft.as_mut() else {
+            return;
+        };
+        draft.group = text;
         self.ui.set_rule_error(0);
     }
 
@@ -3095,6 +3288,7 @@ impl App {
             return;
         };
         let name = draft.name.trim().to_string();
+        let group = draft.group.trim().to_string();
         if name.is_empty() {
             self.ui.set_rule_error(1);
             return;
@@ -3134,6 +3328,7 @@ impl App {
             Some(id) => {
                 if let Some(rule) = st.settings.rules.iter_mut().find(|r| r.id == id) {
                     rule.name = name;
+                    rule.group = group;
                     rule.conditions = conditions;
                 }
             }
@@ -3142,11 +3337,13 @@ impl App {
                 st.settings.rules.push(settings::PackageRule {
                     id,
                     name,
+                    group,
                     conditions,
                 });
                 st.settings.preview_rules_expanded = true;
             }
         }
+        prune_rule_groups(&mut st.settings);
         settings::save(&st.settings);
         st.rule_draft = None;
         let refresh_rule = st.active_rule == draft.id && draft.id.is_some();
@@ -3173,7 +3370,6 @@ impl App {
     /// 分区标题右键：库目录 = 所有库的包，预设 = 所有分类的预设，
     /// 规则 = 所有规则命中包的并集。已全选则取消，否则全选；不弹菜单。
     fn toggle_tree_section(self: &Rc<Self>, index: usize) {
-        #[derive(Clone, Copy)]
         enum Section {
             Libs,
             Presets,
@@ -3765,6 +3961,7 @@ impl App {
             {
                 let mut st = self.st.borrow_mut();
                 st.settings.rules.retain(|r| r.id != id);
+                prune_rule_groups(&mut st.settings);
                 settings::save(&st.settings);
                 if st.active_rule == Some(id) {
                     st.active_rule = None;
@@ -4461,6 +4658,39 @@ fn rule_matches(rule: &settings::PackageRule, p: &VarPackage) -> bool {
     })
 }
 
+/// 规则分区里的一条规则行；depth 0 = 未分组，1 = 组内。
+fn rule_tree_row(st: &State, rule: &settings::PackageRule, depth: i32) -> TreeRow {
+    let matched = rule_paths(st, rule);
+    let count = matched.len() as i32;
+    let selected_count = matched
+        .iter()
+        .filter(|p| st.selection.contains(*p))
+        .count() as i32;
+    let check_state = if selected_count == 0 {
+        0
+    } else if selected_count >= count {
+        1
+    } else {
+        2
+    };
+    TreeRow {
+        label: rule.name.clone().into(),
+        path: format!("rule:{}", rule.id).into(),
+        depth,
+        has_children: false,
+        expanded: false,
+        selected: st.active_rule == Some(rule.id),
+        header: false,
+        preset: false,
+        rule: true,
+        rule_group: false,
+        ancestor: false,
+        count,
+        selected_count,
+        check_state,
+    }
+}
+
 /// 一条规则命中的库包路径。
 fn rule_paths(st: &State, rule: &settings::PackageRule) -> Vec<PathBuf> {
     st.all
@@ -4477,6 +4707,55 @@ fn rules_union_paths(st: &State) -> Vec<PathBuf> {
         .filter(|p| st.settings.rules.iter().any(|rule| rule_matches(rule, p)))
         .map(|p| p.path.clone())
         .collect()
+}
+
+/// 某分组内所有规则命中包的并集。
+fn rule_group_paths(st: &State, group: &str) -> Vec<PathBuf> {
+    st.all
+        .iter()
+        .filter(|p| {
+            st.settings
+                .rules
+                .iter()
+                .any(|rule| rule.group.trim() == group && rule_matches(rule, p))
+        })
+        .map(|p| p.path.clone())
+        .collect()
+}
+
+/// 规则分组下拉里已有的分组：按首次出现顺序，区分大小写。
+fn rule_group_options(st: &State) -> Vec<slint::SharedString> {
+    let mut options: Vec<slint::SharedString> = Vec::new();
+    for rule in &st.settings.rules {
+        let group = rule.group.trim();
+        if group.is_empty() || options.iter().any(|opt| opt.as_str() == group) {
+            continue;
+        }
+        options.push(group.into());
+    }
+    options
+}
+
+/// 组被删空/改名后，清掉它留下的折叠记录，避免同名新组继承旧状态。
+fn prune_rule_groups(settings: &mut settings::Settings) {
+    let mut groups: Vec<String> = Vec::new();
+    for rule in &settings.rules {
+        let group = rule.group.trim();
+        if !group.is_empty() && !groups.iter().any(|g| g == group) {
+            groups.push(group.to_string());
+        }
+    }
+    let mut collapsed: Vec<String> = Vec::new();
+    for name in &settings.rule_groups_collapsed {
+        let name = name.trim();
+        if !name.is_empty()
+            && groups.iter().any(|g| g == name)
+            && !collapsed.iter().any(|c| c == name)
+        {
+            collapsed.push(name.to_string());
+        }
+    }
+    settings.rule_groups_collapsed = collapsed;
 }
 
 /// 包的搜索分：名称和作者各自算分，取较高的一档（命中段都显示粉色）。
@@ -4674,6 +4953,7 @@ fn flatten_tree(
         header: false,
         preset: false,
         rule: false,
+        rule_group: false,
         ancestor: !is_selected
             && !ctx.selected.as_os_str().is_empty()
             && under(ctx.selected, dir),
@@ -4758,6 +5038,7 @@ fn push_rule_path_rows(
         header: false,
         preset: false,
         rule: false,
+        rule_group: false,
         ancestor: false,
         count: 0,
         selected_count: 0,
@@ -4926,6 +5207,24 @@ fn refresh_tree_checks(st: &mut State) {
             let row = st.tree.row_data(i)?;
             if row.header {
                 return None;
+            }
+            if row.rule_group {
+                let group = row.path.strip_prefix("rule-group:")?;
+                let matched = rule_group_paths(st, group);
+                let total = matched.len();
+                let selected = matched
+                    .iter()
+                    .filter(|p| st.selection.contains(*p))
+                    .count();
+                let state = if selected == 0 {
+                    0
+                } else if selected >= total {
+                    1
+                } else {
+                    2
+                };
+                return (row.check_state != state || row.selected_count != selected as i32)
+                    .then_some((i, selected as i32, state));
             }
             if row.rule {
                 let id = row
@@ -5108,6 +5407,7 @@ mod tests {
         let rule = settings::PackageRule {
             id: 1,
             name: "test".into(),
+            group: String::new(),
             conditions: vec![
                 settings::RuleCondition {
                     kind: 0,
@@ -5241,6 +5541,7 @@ mod tests {
             header: false,
             preset: false,
             rule: false,
+            rule_group: false,
             ancestor: false,
             count: 3,
             selected_count: 0,
@@ -5306,6 +5607,23 @@ mod tests {
                 header: true,
                 preset: false,
                 rule: false,
+                rule_group: false,
+                ancestor: false,
+                count: 0,
+                selected_count: 0,
+                check_state: 0,
+            },
+            TreeRow {
+                label: "Combat".into(),
+                path: "rule-group:Combat".into(),
+                depth: 0,
+                has_children: true,
+                expanded: true,
+                selected: false,
+                header: false,
+                preset: false,
+                rule: false,
+                rule_group: true,
                 ancestor: false,
                 count: 0,
                 selected_count: 0,
@@ -5321,6 +5639,7 @@ mod tests {
                 header: false,
                 preset: false,
                 rule: true,
+                rule_group: false,
                 ancestor: false,
                 count: 0,
                 selected_count: 0,
@@ -5329,6 +5648,11 @@ mod tests {
         ]))));
         ui.set_rule_edit_mode(true);
         ui.set_rule_name("Shadow Venom".into());
+        ui.set_rule_group("Combat".into());
+        ui.set_rule_group_options(ModelRc::from(Rc::new(VecModel::from(vec![
+            slint::SharedString::from("Combat"),
+            slint::SharedString::from("Utility"),
+        ]))));
         ui.set_rule_conditions(ModelRc::from(Rc::new(VecModel::from(vec![
             RuleConditionRow {
                 index: 0,
@@ -5354,6 +5678,7 @@ mod tests {
             header: false,
             preset: false,
             rule: false,
+            rule_group: false,
             ancestor: false,
             count: 0,
             selected_count: 0,
@@ -5361,6 +5686,13 @@ mod tests {
         }]))));
         ui.set_rule_open(true);
         let snap = ui.window().take_snapshot().expect("rule dialog snapshot");
+        assert!(snap.width() > 0 && snap.height() > 0);
+
+        // 分组重命名弹窗也要能正常渲染。
+        ui.set_rule_open(false);
+        ui.set_group_edit_name("Combat".into());
+        ui.set_group_edit_open(true);
+        let snap = ui.window().take_snapshot().expect("group dialog snapshot");
         assert!(snap.width() > 0 && snap.height() > 0);
     }
 

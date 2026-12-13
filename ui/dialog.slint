@@ -1,5 +1,6 @@
 import { Theme } from "theme.slint";
 import { I18n } from "i18n.slint";
+import { SingleLineEdit } from "single_line_edit.slint";
 
 component CloseButton inherits Rectangle {
     callback clicked();
@@ -366,6 +367,133 @@ export component DeleteDialog inherits Rectangle {
                 DialogButton {
                     text: I18n.delete;
                     warn: true;
+                    clicked => { root.confirm(); }
+                }
+            }
+        }
+    }
+}
+
+export component GroupDialog inherits Rectangle {
+    in-out property <string> group-name: "";
+    /// 0 无 / 1 名称为空 / 2 重名
+    in property <int> error-code: 0;
+    in property <bool> mouse-pressed: false;
+
+    callback confirm();
+    callback cancel();
+    callback name-changed(text: string);
+
+    init => {
+        name-input.focus-input();
+        name-input.select-all-text();
+    }
+
+    x: 0px;
+    y: 0px;
+    width: 100%;
+    height: 100%;
+    background: transparent;
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        background: #000000;
+        opacity: 0.45;
+
+        TouchArea {
+            width: 100%;
+            height: 100%;
+        }
+    }
+
+    Rectangle {
+        width: 420px;
+        height: card-layout.preferred-height;
+        x: (parent.width - self.width) / 2;
+        y: max(16px, (parent.height - self.height) / 2);
+        background: Theme.input-bg;
+        border-radius: 10px;
+        border-width: 1px;
+        border-color: Theme.card-border;
+
+        card-layout := VerticalLayout {
+            padding-left: 22px;
+            padding-right: 22px;
+            padding-top: 18px;
+            padding-bottom: 18px;
+            spacing: 12px;
+            alignment: start;
+
+            HorizontalLayout {
+                height: 24px;
+
+                Text {
+                    text: I18n.group_rename_title;
+                    color: Theme.text;
+                    font-size: 16px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+
+                CloseButton {
+                    clicked => { root.cancel(); }
+                }
+            }
+
+            Rectangle {
+                height: 34px;
+                border-radius: 6px;
+                background: Theme.bg;
+                border-width: 1px;
+                border-color: name-input.has-focus ? Theme.accent : Theme.card-border;
+
+                if (root.group-name == "") : Text {
+                    x: 10px;
+                    width: parent.width - 20px;
+                    height: 100%;
+                    text: I18n.group_rename_hint;
+                    color: Theme.text-disabled;
+                    font-size: 12.5px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                name-input := SingleLineEdit {
+                    x: 10px;
+                    width: parent.width - 20px;
+                    height: 100%;
+                    text <=> root.group-name;
+                    font-size: 12.5px;
+                    text-color: Theme.text;
+                    selection-background: Theme.accent;
+                    selection-foreground: Theme.accent-text;
+                    mouse-pressed: root.mouse-pressed;
+                    text-changed(text) => { root.name-changed(text); }
+                }
+            }
+
+            if (root.error-code != 0) : Text {
+                text: root.error-code == 1 ? I18n.group_err_name : I18n.group_err_dup;
+                color: Theme.danger;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+
+            HorizontalLayout {
+                height: 34px;
+                spacing: 12px;
+                alignment: end;
+
+                DialogButton {
+                    text: I18n.cancel;
+                    clicked => { root.cancel(); }
+                }
+
+                DialogButton {
+                    text: I18n.save;
+                    primary: true;
                     clicked => { root.confirm(); }
                 }
             }

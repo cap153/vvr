@@ -2,7 +2,7 @@ import { ScrollView } from "std-widgets.slint";
 import { Theme, VarCard, TreeRow, LibraryRow, CoverOption, TipLine, RuleConditionRow, ToolButton, TabButton } from "theme.slint";
 import { VarCardView } from "var_card.slint";
 import { TreeRowView } from "tree_row.slint";
-import { LibDialog, DeleteDialog } from "dialog.slint";
+import { LibDialog, DeleteDialog, GroupDialog } from "dialog.slint";
 import { RuleDialog } from "rule_dialog.slint";
 import { SingleLineEdit } from "single_line_edit.slint";
 import { I18n } from "i18n.slint";
@@ -572,6 +572,8 @@ export component MainWindow inherits Window {
     in-out property <bool> rule-open: false;
     in property <bool> rule-edit-mode: false;
     in-out property <string> rule-name: "";
+    in-out property <string> rule-group: "";
+    in property <[string]> rule-group-options: [];
     in property <[RuleConditionRow]> rule-conditions: [];
     in-out property <int> rule-new-kind: 0;
     in property <int> rule-error: 0;
@@ -650,6 +652,10 @@ export component MainWindow inherits Window {
     in property <string> delete-target: "";
     in property <int> delete-kind: 0;
 
+    in-out property <bool> group-edit-open: false;
+    in-out property <string> group-edit-name: "";
+    in property <int> group-edit-error: 0;
+
     in property <[string]> game-names: [];
     in property <bool> has-games: false;
     in-out property <int> game-index: 0;
@@ -690,6 +696,7 @@ export component MainWindow inherits Window {
     callback tree-header-toggle(index: int);
     callback tree-header-context(index: int);
     callback tree-header-add(index: int);
+    callback tree-group-edit(index: int);
     callback tree-rule-context(index: int);
     callback tree-rule-delete(index: int);
     callback tree-row-pointer(index: int, phase: int, y: length);
@@ -708,12 +715,16 @@ export component MainWindow inherits Window {
     callback rule-remove-condition(index: int);
     callback rule-kind-changed(kind: int);
     callback rule-name-changed(text: string);
+    callback rule-group-changed(text: string);
     callback rule-condition-text(index: int, text: string);
     callback rule-path-request(index: int);
     callback rule-path-toggle(path: string);
     callback rule-path-picked(path: string);
     callback rule-save();
     callback rule-cancel();
+    callback group-edit-name-changed(text: string);
+    callback group-edit-save();
+    callback group-edit-cancel();
 
     /// 卡片模型要重建时由 Rust 调用，避免悬停浮层停在旧内容上。
     public function clear-name-tip() {
@@ -1111,6 +1122,7 @@ export component MainWindow inherits Window {
                                     header-toggle(index) => { root.tree-header-toggle(index); }
                                     header-context(index) => { root.tree-header-context(index); }
                                     header-add(index) => { root.tree-header-add(index); }
+                                    group-edit(index) => { root.tree-group-edit(index); }
                                     rule-context(index) => { root.tree-rule-context(index); }
                                     rule-close(index) => { root.tree-rule-delete(index); }
                                     row-pointer(index, phase, y) => { root.tree-row-pointer(index, phase, y); }
@@ -1429,6 +1441,8 @@ export component MainWindow inherits Window {
     if (root.rule-open) : RuleDialog {
         edit-mode: root.rule-edit-mode;
         rule-name <=> root.rule-name;
+        rule-group <=> root.rule-group;
+        group-options: root.rule-group-options;
         conditions: root.rule-conditions;
         new-kind <=> root.rule-new-kind;
         error-code: root.rule-error;
@@ -1440,6 +1454,7 @@ export component MainWindow inherits Window {
         condition-remove(index) => { root.rule-remove-condition(index); }
         kind-changed(kind) => { root.rule-kind-changed(kind); }
         name-changed(text) => { root.rule-name-changed(text); }
+        group-changed(text) => { root.rule-group-changed(text); }
         condition-text(index, text) => { root.rule-condition-text(index, text); }
         path-open-requested(index) => { root.rule-path-request(index); }
         path-toggle(path) => { root.rule-path-toggle(path); }
@@ -1453,6 +1468,15 @@ export component MainWindow inherits Window {
         target: root.delete-target;
         confirm => { root.confirm-delete(); }
         cancel => { root.cancel-delete(); }
+    }
+
+    if (root.group-edit-open) : GroupDialog {
+        group-name <=> root.group-edit-name;
+        error-code: root.group-edit-error;
+        mouse-pressed: root.mouse-left-pressed;
+        name-changed(text) => { root.group-edit-name-changed(text); }
+        confirm => { root.group-edit-save(); }
+        cancel => { root.group-edit-cancel(); }
     }
 
     if (root.cover-open) : CoverPicker {

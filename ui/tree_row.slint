@@ -81,6 +81,8 @@ export component TreeRowView inherits Rectangle {
     callback header-context(int);
     /// 规则分区标题右侧的添加按钮。
     callback header-add(int);
+    /// 规则分组标题右侧的编辑按钮：重命名分组。
+    callback group-edit(int);
     /// 规则行右键：直接打开编辑弹窗，不弹菜单。
     callback rule-context(int);
     /// 规则行右侧关闭按钮：删除该规则。
@@ -96,7 +98,7 @@ export component TreeRowView inherits Rectangle {
         height: 100%;
         changed has-hover => { root.hover = row-touch.has-hover; }
         clicked => {
-            if (root.item.header) {
+            if (root.item.header || root.item.rule-group) {
                 root.header-toggle(root.row-index);
             } else {
                 root.selected();
@@ -240,11 +242,86 @@ export component TreeRowView inherits Rectangle {
             }
         }
 
+        // 规则分组标题：勾选框 + 展开箭头 + 组名，组名与组内规则文字对齐。
+        if (root.item.rule-group) : HorizontalLayout {
+            padding-left: 4px;
+            padding-right: 6px;
+            spacing: 2px;
+            cross-axis-alignment: center;
+
+            if (root.show-checkbox) : CheckBox {
+                state: root.item.check-state;
+                toggled => { root.toggled_all(); }
+            }
+
+            Rectangle {
+                width: 14px;
+                height: 100%;
+                background: transparent;
+
+                Text {
+                    width: 100%;
+                    height: 100%;
+                    text: root.item.expanded ? "▼" : "▶";
+                    color: row-touch.has-hover ? Theme.text : Theme.text-dim;
+                    font-size: 9px;
+                    font-family: Theme.symbol-font-family;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            Text {
+                min-width: 0px;
+                horizontal-stretch: 1;
+                text: root.item.label;
+                color: row-touch.has-hover ? Theme.text : Theme.text-dim;
+                font-size: 12px;
+                font-weight: 600;
+                overflow: elide;
+                vertical-alignment: center;
+            }
+
+            Rectangle {
+                width: 18px;
+                height: 18px;
+                border-radius: 4px;
+                background: edit-ta.has-hover ? Theme.hover-bg : transparent;
+
+                Path {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    width: 10px;
+                    height: 10px;
+                    viewbox-width: 12;
+                    viewbox-height: 12;
+                    stroke: edit-ta.has-hover ? Theme.text : Theme.text-dim;
+                    stroke-width: 1.1px;
+                    stroke-line-cap: round;
+                    stroke-line-join: round;
+                    fill: transparent;
+                    commands: "M 2.2 9.8 L 2.8 7.2 L 8.2 1.8 L 10.2 3.8 L 4.8 9.2 Z M 7.6 2.4 L 9.6 4.4";
+                }
+
+                edit-ta := TouchArea {
+                    width: 100%;
+                    height: 100%;
+                    clicked => { root.group-edit(root.row-index); }
+                }
+            }
+        }
+
         if (root.item.rule) : HorizontalLayout {
             padding-left: 4px;
             padding-right: 6px;
             spacing: 4px;
             cross-axis-alignment: center;
+
+            Rectangle {
+                width: root.item.depth * 14px;
+                height: 100%;
+                background: transparent;
+            }
 
             if (root.show-checkbox) : CheckBox {
                 state: root.item.check-state;
@@ -299,7 +376,7 @@ export component TreeRowView inherits Rectangle {
             }
         }
 
-        if (!root.item.header && !root.item.rule) : HorizontalLayout {
+        if (!root.item.header && !root.item.rule && !root.item.rule-group) : HorizontalLayout {
             padding-left: 4px;
             padding-right: 8px;
             spacing: 4px;

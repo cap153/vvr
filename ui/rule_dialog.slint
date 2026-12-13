@@ -113,6 +113,8 @@ component KindRadio inherits Rectangle {
 export component RuleDialog inherits Rectangle {
     in property <bool> edit-mode: false;
     in-out property <string> rule-name: "";
+    in-out property <string> rule-group: "";
+    in property <[string]> group-options: [];
     in property <[RuleConditionRow]> conditions: [];
     in-out property <int> new-kind: 0;
     /// 0 无 / 1 名称为空 / 2 没有条件 / 3 条件为空 / 4 重名 / 5 路径无效
@@ -136,6 +138,13 @@ export component RuleDialog inherits Rectangle {
         46px,
         Math.min(220px, 14px + root.path-tree.length * 33px)
     );
+    private property <bool> group-open: false;
+    private property <length> group-anchor-x:
+        group-box.absolute-position.x - root.absolute-position.x;
+    private property <length> group-anchor-y:
+        group-box.absolute-position.y - root.absolute-position.y + group-box.height + 4px;
+    private property <length> group-dropdown-h:
+        min(160px, 8px + (root.group-options.length + 1) * 30px);
     /// 鼠标左键按下状态（由主窗口从 winit 回填），供单行输入框拖选贴边滚动。
     in property <bool> mouse-pressed: false;
 
@@ -143,6 +152,7 @@ export component RuleDialog inherits Rectangle {
     callback condition-remove(index: int);
     callback kind-changed(kind: int);
     callback name-changed(text: string);
+    callback group-changed(text: string);
     callback condition-text(index: int, text: string);
     callback path-open-requested(index: int);
     callback path-toggle(path: string);
@@ -243,6 +253,65 @@ export component RuleDialog inherits Rectangle {
 
                 CloseButton {
                     clicked => { root.cancel(); }
+                }
+            }
+
+            // 分组：留空 = 不分组；右侧箭头列出已有分组。
+            group-box := Rectangle {
+                height: 32px;
+                border-radius: 6px;
+                background: Theme.bg;
+                border-width: 1px;
+                border-color: group-input.has-focus || root.group-open
+                    ? Theme.accent
+                    : Theme.card-border;
+
+                group-input := SingleLineEdit {
+                    mouse-pressed: root.mouse-pressed;
+                    x: 10px;
+                    width: parent.width - 36px;
+                    height: parent.height;
+                    text <=> root.rule-group;
+                    font-size: 12.5px;
+                    text-color: Theme.text;
+                    selection-background: Theme.accent;
+                    selection-foreground: Theme.accent-text;
+                    text-changed(text) => { root.group-changed(text); }
+                }
+
+                if (root.rule-group == "" && !group-input.has-focus) : Text {
+                    x: 10px;
+                    width: parent.width - 36px;
+                    height: parent.height;
+                    text: I18n.rule_group_hint;
+                    font-size: 12.5px;
+                    color: Theme.text-disabled;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                Rectangle {
+                    x: parent.width - 26px;
+                    width: 22px;
+                    height: 100%;
+                    background: transparent;
+
+                    Text {
+                        text: root.group-open ? "▲" : "▼";
+                        color: Theme.text-dim;
+                        font-size: 8px;
+                        font-family: Theme.symbol-font-family;
+                        width: 100%;
+                        height: 100%;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        clicked => { root.group-open = !root.group-open; }
+                    }
                 }
             }
 
@@ -376,7 +445,7 @@ export component RuleDialog inherits Rectangle {
                                     x: parent.width - 22px;
                                     width: 14px;
                                     height: 100%;
-                                    text: root.path-open == cond.index ? "▼" : "▶";
+                                    text: root.path-open == cond.index ? "▲" : "▼";
                                     color: root.path-open == cond.index ? Theme.accent : Theme.text-dim;
                                     font-size: 9px;
                                     font-family: Theme.symbol-font-family;
@@ -512,6 +581,120 @@ export component RuleDialog inherits Rectangle {
                     text: I18n.save;
                     primary: true;
                     clicked => { root.save(); }
+                }
+            }
+        }
+    }
+
+    // 分组下拉：挂在根节点上，避开布局裁切；空间不够时向上翻。
+    if (root.group-open) : Rectangle {
+        width: 100%;
+        height: 100%;
+        background: transparent;
+
+        TouchArea {
+            width: 100%;
+            height: 100%;
+            clicked => { root.group-open = false; }
+        }
+
+        Rectangle {
+            x: root.group-anchor-x;
+            y: (root.group-anchor-y + root.group-dropdown-h <= root.height - 16px)
+                ? root.group-anchor-y
+                : max(
+                    16px,
+                    group-box.absolute-position.y - root.absolute-position.y
+                        - root.group-dropdown-h - 4px
+                );
+            width: group-box.width;
+            height: root.group-dropdown-h;
+            border-radius: 7px;
+            background: Theme.bg;
+            border-width: 1px;
+            border-color: Theme.accent;
+            drop-shadow-blur: 14px;
+            drop-shadow-offset-y: 4px;
+            drop-shadow-color: #00000080;
+
+            TouchArea {
+                width: 100%;
+                height: 100%;
+            }
+
+            Rectangle {
+                width: 100%;
+                height: 100%;
+                border-radius: 7px;
+                clip: true;
+
+                ScrollView {
+                    width: 100%;
+                    height: 100%;
+                    content-width: self.visible-width;
+
+                    VerticalLayout {
+                        padding: 4px;
+                        spacing: 0px;
+
+                        Rectangle {
+                            height: 30px;
+                            background: none-ta.has-hover
+                                ? Theme.hover-bg
+                                : (root.rule-group == "" ? Theme.accent-soft : transparent);
+
+                            Text {
+                                x: 10px;
+                                width: parent.width - 20px;
+                                height: 100%;
+                                text: I18n.rule_group_none;
+                                color: root.rule-group == "" ? Theme.accent : Theme.text;
+                                font-size: 12px;
+                                font-weight: root.rule-group == "" ? 600 : 400;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+
+                            none-ta := TouchArea {
+                                width: 100%;
+                                height: 100%;
+                                clicked => {
+                                    root.rule-group = "";
+                                    root.group-changed("");
+                                    root.group-open = false;
+                                }
+                            }
+                        }
+
+                        for opt in root.group-options : Rectangle {
+                            height: 30px;
+                            background: opt-ta.has-hover
+                                ? Theme.hover-bg
+                                : (root.rule-group == opt ? Theme.accent-soft : transparent);
+
+                            Text {
+                                x: 10px;
+                                width: parent.width - 20px;
+                                height: 100%;
+                                text: opt;
+                                color: root.rule-group == opt ? Theme.accent : Theme.text;
+                                font-size: 12px;
+                                font-weight: root.rule-group == opt ? 600 : 400;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+
+                            opt-ta := TouchArea {
+                                width: 100%;
+                                height: 100%;
+                                clicked => {
+                                    root.rule-group = opt;
+                                    root.group-changed(opt);
+                                    root.group-open = false;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

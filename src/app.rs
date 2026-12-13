@@ -2285,6 +2285,7 @@ impl App {
                 size_text: var_pkg::human_size(p.size).into(),
                 deps: p.dependencies.len() as i32,
                 preset: false,
+                preset_kind: -1,
                 name_parts,
                 creator_parts,
                 tip_lines,
@@ -2369,6 +2370,7 @@ impl App {
                 size_text: "".into(),
                 deps: p.deps.len() as i32,
                 preset: true,
+                preset_kind: -1,
                 name_parts,
                 creator_parts: Default::default(),
                 tip_lines,
@@ -2562,17 +2564,25 @@ impl App {
 
         for (idx, hit) in page_hits.iter().enumerate() {
             if hit.preset {
-                let Some(item) = st
-                    .presets
-                    .values()
-                    .flatten()
-                    .find(|p| p.vap == hit.path)
-                    .cloned()
+                let Some((cat_idx, item)) =
+                    presets::CATEGORIES
+                        .iter()
+                        .enumerate()
+                        .find_map(|(idx, cat)| {
+                            st.presets.get(cat.key).and_then(|items| {
+                                items
+                                    .iter()
+                                    .find(|p| p.vap == hit.path)
+                                    .cloned()
+                                    .map(|item| (idx, item))
+                            })
+                        })
                 else {
                     continue;
                 };
                 let cached = st.cache.get(&item.key).cloned();
                 let has = cached.is_some();
+                let (r, g, b) = preset_kind_rgb(cat_idx);
                 let name_hl = mark_dot_hits(
                     &crate::search::highlight_parts(&item.name, &item.pinyin, &hl_query),
                     &st.search_text,
@@ -2586,7 +2596,7 @@ impl App {
                     name: item.name.clone().into(),
                     version: "".into(),
                     kind: 0,
-                    badge_color: slint::Color::from_rgb_u8(0, 0, 0),
+                    badge_color: slint::Color::from_rgb_u8(r, g, b),
                     selected: st.preset_selection.contains(&item.vap),
                     dependency: false,
                     has_preview: has,
@@ -2594,6 +2604,7 @@ impl App {
                     size_text: "".into(),
                     deps: item.deps.len() as i32,
                     preset: true,
+                    preset_kind: cat_idx as i32,
                     name_parts,
                     creator_parts: Default::default(),
                     tip_lines,
@@ -2656,6 +2667,7 @@ impl App {
                     size_text: var_pkg::human_size(p.size).into(),
                     deps: p.dependencies.len() as i32,
                     preset: false,
+                    preset_kind: -1,
                     name_parts,
                     creator_parts: text_parts(&creator),
                     tip_lines,
@@ -4204,6 +4216,7 @@ impl App {
                     size_text: var_pkg::human_size(p.size).into(),
                     deps: p.dependencies.len() as i32,
                     preset: false,
+                    preset_kind: -1,
                     name_parts,
                     creator_parts: text_parts(&creator),
                     tip_lines,
@@ -5147,6 +5160,16 @@ fn validate_var_picker_dir(picker: &mut VarPickerState, roots: &[PathBuf]) {
     {
         picker.selected_dir.clear();
         picker.page = 0;
+    }
+}
+
+fn preset_kind_rgb(index: usize) -> (u8, u8, u8) {
+    match index {
+        0 => (236, 72, 153),
+        1 => (245, 158, 11),
+        2 => (59, 130, 246),
+        3 => (139, 92, 246),
+        _ => (107, 114, 128),
     }
 }
 
@@ -6432,6 +6455,7 @@ mod tests {
                 size_text: "".into(),
                 deps: 0,
                 preset: false,
+                preset_kind: -1,
                 name_parts: Default::default(),
                 creator_parts: Default::default(),
                 tip_lines: Default::default(),
@@ -6499,6 +6523,7 @@ mod tests {
             size_text: "1 MB".into(),
             deps: 1,
             preset: false,
+            preset_kind: -1,
             name_parts: text_parts(&[("Snow".to_string(), true)]),
             creator_parts: text_parts(
                 &[("FRK".to_string(), true), (".".to_string(), false)],

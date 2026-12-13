@@ -52,6 +52,8 @@ export struct VarCard {
     deps: int,
     /// 人物预设：只显示名字和依赖数，不显示作者/版本/大小；可勾选后同步其引用的包。
     preset: bool,
+    /// 搜索时预设卡片的分类标签（0 皮肤 / 1 发型 / 2 服装 / 3 外观）；-1 不显示。
+    preset-kind: int,
     /// 搜索高亮分段；普通视图也填单段，统一用于截断测量。
     name-parts: [TextPart],
     creator-parts: [TextPart],

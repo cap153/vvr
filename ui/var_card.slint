@@ -81,20 +81,22 @@ export component VarCardView inherits Rectangle {
                 }
             }
 
-            if (!card.preset) : Rectangle {
+            if (!card.preset || card.preset-kind >= 0) : Rectangle {
                 x: parent.width - self.width - 8px;
                 y: 8px;
                 height: 21px;
                 width: badge-text.preferred-width + 14px;
                 border-radius: 4px;
-                background: card.badge-color;
+                background: card.badge-color.transparentize(0.6);
 
                 badge-text := Text {
                     x: 7px;
                     width: parent.width - 14px;
                     height: parent.height;
-                    text: I18n.package_kinds[card.kind];
-                    color: #ffffff;
+                    text: (card.preset && card.preset-kind >= 0)
+                        ? I18n.preset_kinds[card.preset-kind]
+                        : I18n.package_kinds[card.kind];
+                    color: #ffffff.transparentize(0.3);
                     font-size: 11px;
                     vertical-alignment: center;
                 }

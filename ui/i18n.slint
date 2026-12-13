@@ -208,6 +208,9 @@ export global I18n {
     out property <[string]> package_kinds: zh
         ? ["场景", "人物", "服装", "插件", "资源", "其它"]
         : ["Scene", "Look", "Clothing", "Plugin", "Asset", "Other"];
+    out property <[string]> preset_kinds: zh
+        ? ["皮肤", "发型", "服装", "外观"]
+        : ["Skin", "Hair", "Clothing", "Appearance"];
 
     public pure function packages(n: int) -> string {
         return zh ? n + " 个包" : (n == 1 ? "1 VAR" : n + " VARs");

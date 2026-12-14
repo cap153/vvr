@@ -75,6 +75,8 @@ struct State {
     all: Vec<VarPackage>,
     expanded: HashSet<PathBuf>,
     selected_dir: PathBuf,
+    /// 当前选中的库目录属于哪个库（用于区分嵌套库的同路径节点）。
+    selected_lib: Option<usize>,
     /// 卡片顺序对应的包路径（下标 -> 路径）。
     visible: Vec<PathBuf>,
     selection: HashSet<PathBuf>,
@@ -355,6 +357,7 @@ pub fn run() {
             all: Vec::new(),
             expanded: initial_expanded,
             selected_dir: initial_dir,
+            selected_lib: None,
             visible: Vec::new(),
             selection: initial_selection,
             dep_paths: initial_dep_paths,
@@ -729,8 +732,9 @@ impl App {
         });
 
         let a = self.clone();
-        self.ui
-            .on_tree_select(move |path| a.select_dir(PathBuf::from(path.as_str())));
+        self.ui.on_tree_select(move |path, index| {
+            a.select_dir(PathBuf::from(path.as_str()), Some(index as usize))
+        });
 
         let a = self.clone();
         self.ui
@@ -1616,7 +1620,11 @@ impl App {
             map.insert(p.path.clone(), p.clone());
         }
 
-        st.all = map.into_values().collect();
+        let mut by_path: HashMap<String, VarPackage> = HashMap::new();
+        for pkg in map.into_values() {
+            by_path.entry(path_key(&pkg.path)).or_insert(pkg);
+        }
+        st.all = by_path.into_values().collect();
         st.all.sort_by(|a, b| a.path.cmp(&b.path));
         st.pkg_cache = st.all.iter().map(|p| (p.key, p.clone())).collect();
 
@@ -1957,7 +1965,14 @@ impl App {
         let checkpoints = out.usn.clone();
         {
             let mut st = self.st.borrow_mut();
-            st.all = out.parts.into_iter().flat_map(|(_, v)| v).collect();
+            let mut by_path: HashMap<String, VarPackage> = HashMap::new();
+            for (_, list) in out.parts {
+                for pkg in list {
+                    by_path.entry(path_key(&pkg.path)).or_insert(pkg);
+                }
+            }
+            st.all = by_path.into_values().collect();
+            st.all.sort_by(|a, b| a.path.cmp(&b.path));
             st.pkg_cache = st.all.iter().map(|p| (p.key, p.clone())).collect();
             if let Some(cps) = out.usn {
                 st.usn = cps;
@@ -2128,10 +2143,23 @@ impl App {
         } else {
             &st.selected_dir
         };
+        let selected_lib = if st.selected_dir.as_os_str().is_empty() {
+            None
+        } else {
+            st.selected_lib
+                .filter(|i| {
+                    st.libs
+                        .get(*i)
+                        .is_some_and(|lib| under(&st.selected_dir, &lib.path))
+                })
+                .or_else(|| library_index_for_path(&st.libs, &st.selected_dir))
+        };
         let ctx = TreeCtx {
             all: &st.all,
             expanded: &st.expanded,
             selected,
+            selected_lib,
+            select_within_lib: true,
             selection: &st.selection,
         };
         for key in &st.settings.preview_sections {
@@ -2192,11 +2220,11 @@ impl App {
                     selected_count,
                     check_state,
                 });
-                for lib in &st.libs {
+                for (i, lib) in st.libs.iter().enumerate() {
                     if lib.path.as_os_str().is_empty() {
                         continue;
                     }
-                    flatten_tree(&lib.path, 0, &lib.name, &ctx, &mut rows);
+                    flatten_tree(&lib.path, 0, &lib.name, i, &ctx, &mut rows);
                 }
             } else if key == "presets" {
                 let all_items: Vec<&PresetItem> = st.presets.values().flatten().collect();
@@ -2946,7 +2974,7 @@ impl App {
 
     // ── 目录树 / 卡片交互 ─────────────────────────────────────
 
-    fn select_dir(self: &Rc<Self>, mut dir: PathBuf) {
+    fn select_dir(self: &Rc<Self>, mut dir: PathBuf, row_index: Option<usize>) {
         {
             let mut st = self.st.borrow_mut();
             // 拖动分区标题松手后的那次点击要丢掉，避免顺带选中别的目录。
@@ -2981,7 +3009,9 @@ impl App {
         }
         {
             let mut st = self.st.borrow_mut();
+            let selected_lib = row_index.and_then(|index| tree_library_root(&st, index));
             if st.selected_dir == dir
+                && st.selected_lib == selected_lib
                 && st.preset_cat.is_none()
                 && st.active_rule.is_none()
                 && st.active_rule_group.is_none()
@@ -2992,6 +3022,7 @@ impl App {
             save_cards_scroll(&self.ui, &mut st);
             save_cards_page(&mut st);
             self.clear_search(&mut st);
+            st.selected_lib = selected_lib;
             st.selected_dir = dir;
             st.preset_cat = None;
             st.active_rule = None;
@@ -4292,6 +4323,8 @@ impl App {
             all: &st.all,
             expanded: &st.var_picker.expanded,
             selected: &st.var_picker.selected_dir,
+            selected_lib: None,
+            select_within_lib: false,
             selection: &st.var_picker.selection,
         };
         let mut rows = Vec::new();
@@ -4324,11 +4357,11 @@ impl App {
             selected_count,
             check_state,
         });
-        for lib in &st.libs {
+        for (i, lib) in st.libs.iter().enumerate() {
             if lib.path.as_os_str().is_empty() {
                 continue;
             }
-            flatten_tree(&lib.path, 0, &lib.name, &ctx, &mut rows);
+            flatten_tree(&lib.path, 0, &lib.name, i, &ctx, &mut rows);
         }
         st.var_picker_tree.set_vec(rows);
     }
@@ -6660,6 +6693,8 @@ struct TreeCtx<'a> {
     all: &'a [VarPackage],
     expanded: &'a HashSet<PathBuf>,
     selected: &'a Path,
+    selected_lib: Option<usize>,
+    select_within_lib: bool,
     selection: &'a HashSet<PathBuf>,
 }
 
@@ -6667,6 +6702,7 @@ fn flatten_tree(
     dir: &Path,
     depth: usize,
     label: &str,
+    lib_index: usize,
     ctx: &TreeCtx<'_>,
     rows: &mut Vec<TreeRow>,
 ) {
@@ -6685,7 +6721,8 @@ fn flatten_tree(
         2
     };
 
-    let is_selected = dir == ctx.selected;
+    let in_selected_lib = !ctx.select_within_lib || ctx.selected_lib == Some(lib_index);
+    let is_selected = in_selected_lib && dir == ctx.selected;
     rows.push(TreeRow {
         label: label.into(),
         path: dir.display().to_string().into(),
@@ -6697,7 +6734,9 @@ fn flatten_tree(
         preset: false,
         rule: false,
         rule_group: false,
-        ancestor: !is_selected
+        ancestor: in_selected_lib
+            && !is_selected
+            && dir != ctx.selected
             && !ctx.selected.as_os_str().is_empty()
             && under(ctx.selected, dir),
         count: total as i32,
@@ -6713,7 +6752,7 @@ fn flatten_tree(
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
-        flatten_tree(&child, depth + 1, &child_label, ctx, rows);
+        flatten_tree(&child, depth + 1, &child_label, lib_index, ctx, rows);
     }
 }
 
@@ -6734,6 +6773,34 @@ fn child_dirs(all: &[VarPackage], dir: &Path) -> Vec<PathBuf> {
             .unwrap_or_default()
     });
     v
+}
+
+/// 从点击行向上找到所属库根，用于区分嵌套库产生的同路径行。
+fn tree_library_root(st: &State, mut index: usize) -> Option<usize> {
+    loop {
+        let row = st.tree.row_data(index)?;
+        if row.depth == 0 {
+            let path = Path::new(row.path.as_str());
+            return st
+                .libs
+                .iter()
+                .position(|lib| path_key(&lib.path) == path_key(path));
+        }
+        index = index.checked_sub(1)?;
+    }
+}
+
+fn library_index_for_path(libs: &[Library], path: &Path) -> Option<usize> {
+    let key = path_key(path);
+    libs.iter()
+        .position(|lib| path_key(&lib.path) == key)
+        .or_else(|| {
+            libs.iter()
+                .enumerate()
+                .filter(|(_, lib)| under(path, &lib.path))
+                .max_by_key(|(_, lib)| lib.path.components().count())
+                .map(|(i, _)| i)
+        })
 }
 
 fn rule_path_rows(st: &State, draft: &RuleDraft) -> Vec<TreeRow> {

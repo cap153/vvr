@@ -186,7 +186,7 @@ export component MainWindow inherits Window {
     callback sidebar-width-changed(width: float);
     callback sync-links();
 
-    callback tree-select(path: string);
+    callback tree-select(path: string, index: int);
     callback tree-toggle(path: string);
     callback tree-toggle-all(path: string);
     callback tree-header-toggle(index: int);
@@ -373,7 +373,7 @@ export component MainWindow inherits Window {
                                     z: root.tree-drag-row == i
                                         ? 20
                                         : (root.tree-row-follow.length > i && root.tree-row-follow[i] ? 19 : 0);
-                                    selected => { root.tree-select(root.tree[i].path); }
+                                    selected => { root.tree-select(root.tree[i].path, i); }
                                     toggled => { root.tree-toggle(root.tree[i].path); }
                                     toggled_all => { root.tree-toggle-all(root.tree[i].path); }
                                     header-toggle(index) => { root.tree-header-toggle(index); }

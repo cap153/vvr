@@ -82,6 +82,8 @@ struct State {
     dep_paths: HashSet<String>,
     /// 每个「视图 + 页码」的卡片滚动位置，切换目录/预设分类后各自恢复。
     scroll_memo: HashMap<(String, usize), f32>,
+    /// 每个视图上次停留的页码。
+    card_page_memo: HashMap<String, usize>,
     /// 等卡片布局稳定后再应用到 ScrollView 的滚动位置。
     pending_scroll: Option<PendingScroll>,
     /// 预览页搜索词 / 是否有有效搜索 / 当前完整命中。
@@ -237,6 +239,8 @@ struct CoverPickerState {
     paths: Vec<PathBuf>,
     /// 「来源 + 页码」的滚动位置。
     scroll_memo: HashMap<(String, usize), f32>,
+    /// 每个来源上次停留的页码。
+    page_memo: HashMap<String, usize>,
 }
 
 /// 规则弹窗里的 VAR 包多选器；选择只在确认后写回规则草稿。
@@ -254,6 +258,8 @@ struct VarPickerState {
     paths: Vec<PathBuf>,
     /// 「视图 + 页码」的滚动位置。
     scroll_memo: HashMap<(String, usize), f32>,
+    /// 每个视图上次停留的页码。
+    page_memo: HashMap<String, usize>,
 }
 
 struct App {
@@ -353,6 +359,7 @@ pub fn run() {
             selection: initial_selection,
             dep_paths: initial_dep_paths,
             scroll_memo: HashMap::new(),
+            card_page_memo: HashMap::new(),
             pending_scroll: None,
             search_text: String::new(),
             search_active: false,
@@ -381,6 +388,7 @@ pub fn run() {
                 page_size: cfg.page_size.max(1) as usize,
                 paths: Vec::new(),
                 scroll_memo: HashMap::new(),
+                page_memo: HashMap::new(),
             },
             cover_tree,
             cover_options,
@@ -1080,6 +1088,20 @@ impl App {
         self.ui.set_cover_scroll_token(token);
     }
 
+    fn save_cover_page(self: &Rc<Self>) {
+        let (source, page) = {
+            let st = self.st.borrow();
+            if !st.cover.open {
+                return;
+            }
+            let Some(source) = cover_scroll_key(&st) else {
+                return;
+            };
+            (source, st.cover.page)
+        };
+        self.st.borrow_mut().cover.page_memo.insert(source, page);
+    }
+
     fn save_cover_scroll(self: &Rc<Self>) {
         let key_page = {
             let st = self.st.borrow();
@@ -1141,10 +1163,14 @@ impl App {
             index
         };
         self.save_cover_scroll();
+        self.save_cover_page();
         {
             let mut st = self.st.borrow_mut();
+            let page = cover_source_key(&st, source)
+                .and_then(|key| st.cover.page_memo.get(&key).copied())
+                .unwrap_or(0);
             st.cover.source = source;
-            st.cover.page = 0;
+            st.cover.page = page;
         }
         self.rebuild_cover_tree();
         self.rebuild_cover_options();
@@ -2965,24 +2991,25 @@ impl App {
                 return;
             }
             save_cards_scroll(&self.ui, &mut st);
+            save_cards_page(&mut st);
             self.clear_search(&mut st);
             st.selected_dir = dir;
             st.preset_cat = None;
             st.active_rule = None;
             st.active_rule_group = None;
-            st.card_page = 0;
+            restore_cards_page(&mut st);
             self.refresh_search(&mut st);
             remember_nav(&mut st);
         }
         self.sync_search_box();
         self.rebuild_tree();
         self.rebuild_cards();
-        let key = {
+        let (key, page) = {
             let st = self.st.borrow();
-            cards_view_key(&st)
+            (cards_view_key(&st), st.card_page)
         };
         if let Some(key) = key {
-            self.schedule_cards_scroll(key, 0);
+            self.schedule_cards_scroll(key, page);
         }
     }
 
@@ -2998,6 +3025,7 @@ impl App {
                 && st.active_rule_group.is_none();
             // 切换或重扫都可能让 ScrollView 跳顶，先记下当前位置。
             save_cards_scroll(&self.ui, &mut st);
+            save_cards_page(&mut st);
             self.clear_search(&mut st);
             st.active_rule = None;
             st.active_rule_group = None;
@@ -3007,7 +3035,7 @@ impl App {
                 }
             } else {
                 st.preset_cat = Some(key.clone());
-                st.card_page = 0;
+                restore_cards_page(&mut st);
                 self.refresh_search(&mut st);
                 restore = cards_view_key(&st).map(|k| (k, st.card_page));
             }
@@ -3044,21 +3072,22 @@ impl App {
                 return;
             }
             save_cards_scroll(&self.ui, &mut st);
+            save_cards_page(&mut st);
             self.clear_search(&mut st);
             st.active_rule = Some(id);
             st.active_rule_group = None;
             st.preset_cat = None;
-            st.card_page = 0;
+            restore_cards_page(&mut st);
         }
         self.sync_search_box();
         self.rebuild_tree();
         self.rebuild_cards();
-        let key = {
+        let (key, page) = {
             let st = self.st.borrow();
-            cards_view_key(&st)
+            (cards_view_key(&st), st.card_page)
         };
         if let Some(key) = key {
-            self.schedule_cards_scroll(key, 0);
+            self.schedule_cards_scroll(key, page);
         }
     }
 
@@ -3076,21 +3105,22 @@ impl App {
                 return;
             }
             save_cards_scroll(&self.ui, &mut st);
+            save_cards_page(&mut st);
             self.clear_search(&mut st);
             st.active_rule = None;
             st.active_rule_group = Some(ALL_RULE_GROUP.to_string());
             st.preset_cat = None;
-            st.card_page = 0;
+            restore_cards_page(&mut st);
         }
         self.sync_search_box();
         self.rebuild_tree();
         self.rebuild_cards();
-        let key = {
+        let (key, page) = {
             let st = self.st.borrow();
-            cards_view_key(&st)
+            (cards_view_key(&st), st.card_page)
         };
         if let Some(key) = key {
-            self.schedule_cards_scroll(key, 0);
+            self.schedule_cards_scroll(key, page);
         }
     }
 
@@ -3113,21 +3143,22 @@ impl App {
                 return;
             }
             save_cards_scroll(&self.ui, &mut st);
+            save_cards_page(&mut st);
             self.clear_search(&mut st);
             st.active_rule = None;
             st.active_rule_group = Some(group);
             st.preset_cat = None;
-            st.card_page = 0;
+            restore_cards_page(&mut st);
         }
         self.sync_search_box();
         self.rebuild_tree();
         self.rebuild_cards();
-        let key = {
+        let (key, page) = {
             let st = self.st.borrow();
-            cards_view_key(&st)
+            (cards_view_key(&st), st.card_page)
         };
         if let Some(key) = key {
-            self.schedule_cards_scroll(key, 0);
+            self.schedule_cards_scroll(key, page);
         }
     }
 
@@ -4016,6 +4047,21 @@ impl App {
         self.ui.set_var_picker_scroll_token(token);
     }
 
+    fn save_var_picker_page(self: &Rc<Self>) {
+        let key_page = {
+            let st = self.st.borrow();
+            if !st.var_picker.open {
+                return;
+            }
+            (var_picker_view_key(&st.var_picker), st.var_picker.page)
+        };
+        self.st
+            .borrow_mut()
+            .var_picker
+            .page_memo
+            .insert(key_page.0, key_page.1);
+    }
+
     fn save_var_picker_scroll(self: &Rc<Self>) {
         let key_page = {
             let st = self.st.borrow();
@@ -4057,6 +4103,7 @@ impl App {
             st.var_picker.search.clear();
             st.var_picker.page = 0;
             st.var_picker.scroll_memo.clear();
+            st.var_picker.page_memo.clear();
             st.var_picker.selection.clear();
             st.var_picker.expanded.clear();
             st.var_picker.expanded_seeded = false;
@@ -4121,11 +4168,13 @@ impl App {
             }
         }
         self.save_var_picker_scroll();
+        self.save_var_picker_page();
         {
             let mut st = self.st.borrow_mut();
             st.var_picker.selected_dir = dir;
             st.var_picker.search.clear();
-            st.var_picker.page = 0;
+            let key = var_picker_view_key(&st.var_picker);
+            st.var_picker.page = st.var_picker.page_memo.get(&key).copied().unwrap_or(0);
         }
         self.ui.set_var_picker_search_text("".into());
         self.rebuild_var_picker_tree();
@@ -6209,7 +6258,11 @@ const ALL_RULE_GROUP: &str = "\u{0}all:rules";
 
 /// 封面选择器按来源库区分滚动位置。
 fn cover_scroll_key(st: &State) -> Option<String> {
-    st.libs.get(st.cover.source).map(|lib| path_key(&lib.path))
+    cover_source_key(st, st.cover.source)
+}
+
+fn cover_source_key(st: &State, source: usize) -> Option<String> {
+    st.libs.get(source).map(|lib| path_key(&lib.path))
 }
 
 fn var_picker_view_key(picker: &VarPickerState) -> String {
@@ -6220,6 +6273,19 @@ fn var_picker_view_key(picker: &VarPickerState) -> String {
     } else {
         picker.selected_dir.to_string_lossy().to_string()
     }
+}
+
+fn save_cards_page(st: &mut State) {
+    if let Some(key) = cards_view_key(st) {
+        st.card_page_memo.insert(key, st.card_page);
+    }
+}
+
+fn restore_cards_page(st: &mut State) {
+    let page = cards_view_key(st)
+        .and_then(|key| st.card_page_memo.get(&key).copied())
+        .unwrap_or(0);
+    st.card_page = page;
 }
 
 /// 当前卡片视图的稳定键：搜索、预设分类或库目录。

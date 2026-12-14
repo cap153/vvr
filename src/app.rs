@@ -5112,7 +5112,7 @@ impl App {
     // ── 游戏本体 ─────────────────────────────────────────────
 
     fn rebuild_games(self: &Rc<Self>) {
-        let (names, index) = {
+        let (names, index, path) = {
             let st = self.st.borrow();
             let mut names: Vec<slint::SharedString> = st
                 .settings
@@ -5123,11 +5123,17 @@ impl App {
             if names.is_empty() {
                 names.push(self.ui.global::<I18n>().get_game_none());
             }
-            (names, st.settings.game_index as i32)
+            let path = st
+                .settings
+                .selected_game()
+                .map(|g| g.path.clone())
+                .unwrap_or_default();
+            (names, st.settings.game_index as i32, path)
         };
         self.st.borrow().games_model.set_vec(names);
         self.ui.set_has_games(!self.st.borrow().settings.games.is_empty());
         self.ui.set_game_index(index);
+        self.ui.set_game_path(path.into());
     }
 
     fn add_game(self: &Rc<Self>) {
@@ -5184,7 +5190,7 @@ impl App {
             st.dep_paths = load_dep_paths(&st.settings);
             crate::settings::save(&st.settings);
         }
-        self.ui.set_game_index(i.max(0));
+        self.rebuild_games();
         self.sync_selection_counts(&self.st.borrow());
         self.presets_game_changed();
         if self.st.borrow().page == 1 {

@@ -152,6 +152,7 @@ export component MainWindow inherits Window {
     in property <int> group-edit-error: 0;
 
     in property <[string]> game-names: [];
+    in property <string> game-path: "";
     in property <bool> has-games: false;
     in-out property <int> game-index: 0;
     in-out property <bool> auto-dependencies: true;
@@ -628,6 +629,7 @@ export component MainWindow inherits Window {
             language-index <=> root.language-index;
             language_changed(i) => { root.language-changed(i); }
             game-names: root.game-names;
+            game-path: root.game-path;
             has-games: root.has-games;
             game-index: root.game-index;
             auto-dependencies <=> root.auto-dependencies;

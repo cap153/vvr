@@ -192,8 +192,7 @@ export component MainWindow inherits Window {
     callback tree-header-toggle(index: int);
     callback tree-header-add(index: int);
     callback tree-group-edit(index: int);
-    callback tree-rule-context(index: int);
-    callback tree-rule-delete(index: int);
+    callback tree-rule-edit(index: int);
     callback tree-row-pointer(index: int, phase: int, y: length);
 
     in property <int> tree-drag-row: -1;
@@ -217,6 +216,7 @@ export component MainWindow inherits Window {
     callback rule-path-picked(path: string);
     callback rule-save();
     callback rule-cancel();
+    callback rule-delete();
     callback group-edit-name-changed(text: string);
     callback group-edit-save();
     callback group-edit-cancel();
@@ -379,8 +379,7 @@ export component MainWindow inherits Window {
                                     header-toggle(index) => { root.tree-header-toggle(index); }
                                     header-add(index) => { root.tree-header-add(index); }
                                     group-edit(index) => { root.tree-group-edit(index); }
-                                    rule-context(index) => { root.tree-rule-context(index); }
-                                    rule-close(index) => { root.tree-rule-delete(index); }
+                                    rule-edit(index) => { root.tree-rule-edit(index); }
                                     row-pointer(index, phase, y) => { root.tree-row-pointer(index, phase, y); }
                                 }
                             }
@@ -725,6 +724,7 @@ export component MainWindow inherits Window {
         path-picked(path) => { root.rule-path-picked(path); }
         save => { root.rule-save(); }
         cancel => { root.rule-cancel(); }
+        delete => { root.rule-delete(); }
     }
 
     if (root.delete-open) : DeleteDialog {

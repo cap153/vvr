@@ -35,22 +35,27 @@ component CloseButton inherits Rectangle {
 component DialogButton inherits Rectangle {
     in property <string> text: "";
     in property <bool> primary: false;
+    in property <bool> danger: false;
     callback clicked();
 
     width: 84px;
     height: 34px;
     border-radius: 6px;
     border-width: primary ? 0px : 1px;
-    border-color: Theme.card-border;
+    border-color: danger ? Theme.danger.transparentize(0.45) : Theme.card-border;
     background: primary
         ? (ta.has-hover ? Theme.accent-hover : Theme.accent)
-        : (ta.has-hover ? Theme.hover-bg : transparent);
+        : (ta.has-hover
+            ? (danger ? Theme.close-hover : Theme.hover-bg)
+            : transparent);
 
     Text {
         width: 100%;
         height: 100%;
         text: root.text;
-        color: primary ? Theme.accent-text : Theme.text;
+        color: primary
+            ? Theme.accent-text
+            : (danger ? (ta.has-hover ? #ffffff : Theme.danger) : Theme.text);
         font-size: 12.5px;
         font-weight: primary ? 600 : 400;
         horizontal-alignment: center;
@@ -162,6 +167,7 @@ export component RuleDialog inherits Rectangle {
     callback add-vars();
     callback save();
     callback cancel();
+    callback delete();
 
     x: 0px;
     y: 0px;
@@ -601,6 +607,12 @@ export component RuleDialog inherits Rectangle {
                 height: 34px;
                 spacing: 12px;
                 alignment: end;
+
+                if (root.edit-mode) : DialogButton {
+                    text: I18n.delete;
+                    danger: true;
+                    clicked => { root.delete(); }
+                }
 
                 DialogButton {
                     text: I18n.cancel;

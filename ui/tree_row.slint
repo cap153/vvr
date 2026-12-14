@@ -99,10 +99,8 @@ export component TreeRowView inherits Rectangle {
     callback header-add(int);
     /// 规则分组标题右侧的编辑按钮：重命名分组。
     callback group-edit(int);
-    /// 规则行右键：直接打开编辑弹窗，不弹菜单。
-    callback rule-context(int);
-    /// 规则行右侧关闭按钮：删除该规则。
-    callback rule-close(int);
+    /// 规则行右侧编辑按钮：打开规则编辑弹窗。
+    callback rule-edit(int);
     callback row-pointer(int, int, length);
 
     height: 30px;
@@ -121,12 +119,6 @@ export component TreeRowView inherits Rectangle {
             }
         }
         pointer-event(event) => {
-            if (event.kind == PointerEventKind.down
-                && event.button == PointerEventButton.right
-                && root.item.rule) {
-                root.rule-context(root.row-index);
-                return EventResult.accept;
-            }
             if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
                 root.row-pointer(root.row-index, 0, self.mouse-y);
             } else if (event.kind == PointerEventKind.up && event.button == PointerEventButton.left) {
@@ -450,28 +442,30 @@ export component TreeRowView inherits Rectangle {
                     height: 18px;
                     y: (parent.height - self.height) / 2;
                     border-radius: 5px;
-                    background: close-ta.has-hover ? Theme.close-hover : transparent;
-                    opacity: (root.row-hovered || close-ta.has-hover) ? 1.0 : 0.35;
+                    background: rule-edit-ta.has-hover ? Theme.hover-bg : transparent;
+                    opacity: (root.row-hovered || rule-edit-ta.has-hover) ? 1.0 : 0.45;
                     animate opacity { duration: 120ms; easing: ease-out; }
 
                     Path {
                         x: (parent.width - self.width) / 2;
                         y: (parent.height - self.height) / 2;
-                        width: 8px;
-                        height: 8px;
-                        viewbox-width: 10;
-                        viewbox-height: 10;
-                        stroke: close-ta.has-hover ? #ffffff : Theme.text-dim;
-                        stroke-width: 1.2px;
+                        width: 10px;
+                        height: 10px;
+                        viewbox-width: 12;
+                        viewbox-height: 12;
+                        stroke: rule-edit-ta.has-hover ? Theme.text : Theme.text-dim;
+                        stroke-width: 1.15px;
                         stroke-line-cap: round;
-                        commands: "M 1.4 1.4 L 8.6 8.6 M 8.6 1.4 L 1.4 8.6";
+                        stroke-line-join: round;
+                        fill: transparent;
+                        commands: "M 2.2 9.8 L 2.8 7.2 L 8.2 1.8 L 10.2 3.8 L 4.8 9.2 Z M 7.6 2.4 L 9.6 4.4";
                     }
 
-                    close-ta := TouchArea {
+                    rule-edit-ta := TouchArea {
                         width: 100%;
                         height: 100%;
                         changed has-hover => { root.child-hover = self.has-hover; }
-                        clicked => { root.rule-close(root.row-index); }
+                        clicked => { root.rule-edit(root.row-index); }
                     }
                 }
             }

@@ -308,51 +308,6 @@ export component SettingsPage inherits Rectangle {
             delete_item(i) => { root.delete_game(i); }
         }
 
-        Rectangle {
-            height: 58px;
-            background: auto-ta.has-hover ? Theme.card-bg-hover : Theme.card-bg;
-            border-radius: 10px;
-            border-width: 1px;
-            border-color: Theme.card-border;
-
-            auto-ta := TouchArea {
-                width: 100%;
-                height: 100%;
-                clicked => {
-                    root.auto-dependencies = !root.auto-dependencies;
-                    root.auto_dependencies_changed(root.auto-dependencies);
-                }
-            }
-
-            VerticalLayout {
-                x: 16px;
-                width: parent.width - 90px;
-                height: 100%;
-                alignment: center;
-                spacing: 2px;
-
-                Text {
-                    text: I18n.auto_deps;
-                    color: Theme.text;
-                    font-size: 13px;
-                    overflow: elide;
-                }
-
-                Text {
-                    text: I18n.auto_deps_hint;
-                    color: Theme.text-disabled;
-                    font-size: 11px;
-                    overflow: elide;
-                }
-            }
-
-            Switch {
-                x: parent.width - 16px - self.width;
-                y: (parent.height - self.height) / 2;
-                checked: root.auto-dependencies;
-            }
-        }
-
         cache-row := Rectangle {
             height: 58px;
             background: Theme.card-bg;
@@ -472,6 +427,51 @@ export component SettingsPage inherits Rectangle {
                         }
                     }
                 }
+            }
+        }
+
+        Rectangle {
+            height: 58px;
+            background: auto-ta.has-hover ? Theme.card-bg-hover : Theme.card-bg;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.card-border;
+
+            auto-ta := TouchArea {
+                width: 100%;
+                height: 100%;
+                clicked => {
+                    root.auto-dependencies = !root.auto-dependencies;
+                    root.auto_dependencies_changed(root.auto-dependencies);
+                }
+            }
+
+            VerticalLayout {
+                x: 16px;
+                width: parent.width - 90px;
+                height: 100%;
+                alignment: center;
+                spacing: 2px;
+
+                Text {
+                    text: I18n.auto_deps;
+                    color: Theme.text;
+                    font-size: 13px;
+                    overflow: elide;
+                }
+
+                Text {
+                    text: I18n.auto_deps_hint;
+                    color: Theme.text-disabled;
+                    font-size: 11px;
+                    overflow: elide;
+                }
+            }
+
+            Switch {
+                x: parent.width - 16px - self.width;
+                y: (parent.height - self.height) / 2;
+                checked: root.auto-dependencies;
             }
         }
 

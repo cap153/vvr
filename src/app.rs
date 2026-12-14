@@ -664,6 +664,9 @@ impl App {
         self.ui.on_rule_save(move || a.save_rule());
 
         let a = self.clone();
+        self.ui.on_rule_delete(move || a.delete_rule_dialog());
+
+        let a = self.clone();
         self.ui.on_rule_cancel(move || a.cancel_rule());
 
         let a = self.clone();
@@ -751,11 +754,7 @@ impl App {
 
         let a = self.clone();
         self.ui
-            .on_tree_rule_context(move |index| a.edit_rule_at(index as usize));
-
-        let a = self.clone();
-        self.ui
-            .on_tree_rule_delete(move |index| a.delete_rule_at(index as usize));
+            .on_tree_rule_edit(move |index| a.edit_rule_at(index as usize));
 
         let a = self.clone();
         self.ui.on_tree_row_pointer(move |index, phase, y| {
@@ -3557,7 +3556,7 @@ impl App {
         self.ui.set_group_edit_error(0);
     }
 
-    /// 规则行右键：打开编辑弹窗。
+    /// 规则行编辑按钮：打开编辑弹窗。
     fn edit_rule_at(self: &Rc<Self>, index: usize) {
         let id = {
             let st = self.st.borrow();
@@ -3576,24 +3575,17 @@ impl App {
         }
     }
 
-    /// 规则行关闭按钮：弹出确认框。
-    fn delete_rule_at(self: &Rc<Self>, index: usize) {
+    /// 规则编辑弹窗里的删除按钮：复用确认框，取消时保留编辑弹窗。
+    fn delete_rule_dialog(self: &Rc<Self>) {
         let target = {
             let st = self.st.borrow();
-            let Some(row) = st.tree.row_data(index) else {
+            let Some(draft) = st.rule_draft.as_ref() else {
                 return;
             };
-            if !row.rule {
-                return;
-            }
-            let Some(id) = row.path.strip_prefix("rule:").and_then(|s| s.parse::<u64>().ok())
-            else {
+            let Some(id) = draft.id else {
                 return;
             };
-            let Some(rule) = st.settings.rules.iter().find(|r| r.id == id) else {
-                return;
-            };
-            (id, rule.name.clone())
+            (id, draft.name.clone())
         };
         self.st.borrow_mut().dialog = DialogKind::DeleteRule(target.0);
         self.ui.set_delete_kind(2);
@@ -5407,6 +5399,7 @@ impl App {
                 st.dialog = DialogKind::None;
             }
             self.ui.set_delete_open(false);
+            self.cancel_rule();
             self.rebuild_tree();
             if refresh && self.st.borrow().page == 1 {
                 self.rebuild_cards();

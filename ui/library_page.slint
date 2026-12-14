@@ -162,7 +162,9 @@ export component LibraryPage inherits Rectangle {
                             Text {
                                 text: root.libraries[i].missing
                                     ? I18n.folder_missing
-                                    : I18n.packages(root.libraries[i].vars);
+                                    : (root.libraries[i].scanning
+                                        ? I18n.scanning
+                                        : I18n.packages(root.libraries[i].vars));
                                 color: root.libraries[i].missing ? Theme.danger : Theme.text;
                                 font-size: 11px;
                                 vertical-alignment: center;

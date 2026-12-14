@@ -17,6 +17,7 @@ export global Theme {
     out property <color> accent-hover: #b8a0fc;
     out property <color> accent-text: #16151e;
     out property <color> accent-soft: #a78bfa24;
+    out property <color> new-lib: #8fdfae;
     out property <color> creator: #a78bfa;
     out property <color> danger: #f26d6d;
     out property <color> dependency: #ec4899;
@@ -79,6 +80,8 @@ export struct TreeRow {
     rule-group: bool,
     /// 是当前选中目录的上级路径：画虚线框提示层级。
     ancestor: bool,
+    /// 刚添加、尚未点击过的库根：左侧箭头/圆点显示淡绿色。
+    fresh: bool,
     count: int,
     /// 已选中的包数量（部分选择时显示 已选/总数）
     selected-count: int,
@@ -98,6 +101,7 @@ export struct LibraryRow {
     name: string,
     path: string,
     vars: int,
+    scanning: bool,
     missing: bool,
     has-cover: bool,
     cover: image,

@@ -1,4 +1,5 @@
 import { Theme, TreeRow } from "theme.slint";
+import { I18n } from "i18n.slint";
 
 component CheckBox inherits Rectangle {
     in property <int> state: 0;
@@ -337,7 +338,9 @@ export component TreeRowView inherits Rectangle {
                     height: 10px;
                     viewbox-width: 10;
                     viewbox-height: 10;
-                    stroke: arrow-ta.has-hover ? #ffffff : #ffffff24;
+                    stroke: root.item.fresh
+                        ? (arrow-ta.has-hover ? #c2f2d4 : Theme.new-lib)
+                        : (arrow-ta.has-hover ? #ffffff : #ffffff24);
                     stroke-width: 1.4px;
                     stroke-line-cap: round;
                     stroke-line-join: round;
@@ -354,7 +357,7 @@ export component TreeRowView inherits Rectangle {
                     width: 3px;
                     height: 3px;
                     border-radius: 1.5px;
-                    background: #ffffff24;
+                    background: root.item.fresh ? Theme.new-lib : #ffffff24;
                 }
 
                 // 展开时从向下箭头尖端下方接出 1px 短线到底部，与子项引导线连贯对接。
@@ -388,7 +391,9 @@ export component TreeRowView inherits Rectangle {
                 width: self.preferred-width;
                 text: root.item.check-state == 2
                     ? root.item.selected-count + "/" + root.item.count
-                    : ((root.item.count > 0 || root.show-zero-count) ? root.item.count : "");
+                    : (root.item.count < 0
+                        ? I18n.scanning
+                        : ((root.item.count > 0 || root.show-zero-count) ? root.item.count : ""));
                 color: root.item.check-state == 1
                     ? Theme.accent
                     : (root.item.check-state == 2

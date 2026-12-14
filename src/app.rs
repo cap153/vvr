@@ -51,10 +51,22 @@ enum DeltaResult {
     RescanAll,
 }
 
-/// 一次完整扫描的产物：每个库的结果 + 这次之后各卷的 USN 位置。
+/// 一次完整扫描的产物：所有库合并后的包 + 这次之后各卷的 USN 位置。
 struct ScanOutput {
-    parts: Vec<(usize, Vec<VarPackage>)>,
+    packages: Vec<VarPackage>,
     usn: Option<HashMap<String, UsnCheckpoint>>,
+}
+
+/// 后台扫描结果：全量扫描，或只扫一个新加入的库。
+enum ScanJobResult {
+    All(ScanOutput),
+    Root(Vec<VarPackage>),
+}
+
+/// 当前扫描范围：用于库卡片在还没有结果时显示“扫描中”。
+enum ScanScope {
+    All,
+    Root(PathBuf),
 }
 
 /// 规则编辑弹窗的草稿；关闭弹窗后丢弃。
@@ -77,6 +89,8 @@ struct State {
     selected_dir: PathBuf,
     /// 当前选中的库目录属于哪个库（用于区分嵌套库的同路径节点）。
     selected_lib: Option<usize>,
+    /// 刚添加、尚未点击过的库根；用于把左侧箭头/圆点标成淡绿色。
+    new_libs: HashSet<String>,
     /// 卡片顺序对应的包路径（下标 -> 路径）。
     visible: Vec<PathBuf>,
     selection: HashSet<PathBuf>,
@@ -124,8 +138,9 @@ struct State {
     var_picker_cards: Rc<VecModel<VarCard>>,
     /// VAR 选择器当前页缩略图 key -> 当前页下标。
     var_picker_key_index: HashMap<u64, usize>,
-    scan_rx: Option<Receiver<(u64, ScanOutput)>>,
+    scan_rx: Option<Receiver<(u64, ScanJobResult)>>,
     scan_gen: u64,
+    scan_scope: Option<ScanScope>,
     usn: HashMap<String, UsnCheckpoint>,
     /// 包元数据缓存（按 key），启动扫描和增量刷新共用。
     pkg_cache: HashMap<u64, VarPackage>,
@@ -358,6 +373,7 @@ pub fn run() {
             expanded: initial_expanded,
             selected_dir: initial_dir,
             selected_lib: None,
+            new_libs: HashSet::new(),
             visible: Vec::new(),
             selection: initial_selection,
             dep_paths: initial_dep_paths,
@@ -405,6 +421,7 @@ pub fn run() {
             var_picker_key_index: HashMap::new(),
             scan_rx: None,
             scan_gen: 0,
+            scan_scope: None,
             pkg_cache,
             usn: usn_checkpoints,
             watchers: None,
@@ -1254,6 +1271,7 @@ impl App {
                 rule: false,
                 rule_group: false,
                 ancestor: false,
+                fresh: false,
                 count: st
                     .all
                     .iter()
@@ -1675,20 +1693,20 @@ impl App {
             st.watch_due = None;
             st.scan_gen
         };
-        let roots: Vec<(usize, PathBuf)> = self
+        let roots: Vec<PathBuf> = self
             .st
             .borrow()
             .libs
             .iter()
-            .enumerate()
-            .filter(|(_, l)| l.path.is_dir())
-            .map(|(i, l)| (i, l.path.clone()))
+            .filter(|l| l.path.is_dir())
+            .map(|l| l.path.clone())
             .collect();
 
         if roots.is_empty() {
             {
                 let mut st = self.st.borrow_mut();
                 st.scan_rx = None;
+                st.scan_scope = None;
                 st.all.clear();
                 st.pkg_cache.clear();
                 st.visible.clear();
@@ -1711,8 +1729,17 @@ impl App {
             let st = self.st.borrow();
             (st.pkg_cache.clone(), st.usn.clone())
         };
-        self.st.borrow_mut().scan_rx = Some(rx);
+        {
+            let mut st = self.st.borrow_mut();
+            st.scan_rx = Some(rx);
+            st.scan_scope = Some(ScanScope::All);
+        }
         self.ui.set_status_code(1);
+        self.rebuild_libraries();
+        self.rebuild_tree();
+        if self.st.borrow().page == 1 {
+            self.rebuild_cards();
+        }
 
         std::thread::spawn(move || {
             let started = Instant::now();
@@ -1721,10 +1748,46 @@ impl App {
             eprintln!(
                 "scan: {:?}, {} packages (usn: {})",
                 started.elapsed(),
-                out.parts.iter().map(|(_, v)| v.len()).sum::<usize>(),
+                out.packages.len(),
                 out.usn.is_some()
             );
-            let _ = tx.send((generation, out));
+            let _ = tx.send((generation, ScanJobResult::All(out)));
+        });
+    }
+
+    /// 新加入的库只扫自己：其他库继续使用现有缓存，不因添加一个库整体重扫。
+    fn start_scan_new_root(self: &Rc<Self>, root: PathBuf) {
+        // 已有全量扫描 / 增量任务时不能只扫新库，否则会丢掉它们的结果。
+        if self.st.borrow().scan_rx.is_some() || self.st.borrow().delta_rx.is_some() {
+            self.start_scan_all(false);
+            return;
+        }
+        let generation = {
+            let mut st = self.st.borrow_mut();
+            st.scan_gen = st.scan_gen.wrapping_add(1);
+            st.scan_gen
+        };
+        let cache = self.st.borrow().pkg_cache.clone();
+        let (tx, rx) = channel();
+        {
+            let mut st = self.st.borrow_mut();
+            st.scan_rx = Some(rx);
+            st.scan_scope = Some(ScanScope::Root(root.clone()));
+        }
+        self.ui.set_status_code(1);
+        self.rebuild_libraries();
+        self.rebuild_tree();
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let packages = var_pkg::scan_cached(&root, &cache);
+            #[cfg(debug_assertions)]
+            eprintln!(
+                "scan root {:?}: {:?}, {} packages",
+                root,
+                started.elapsed(),
+                packages.len()
+            );
+            let _ = tx.send((generation, ScanJobResult::Root(packages)));
         });
     }
 
@@ -1803,19 +1866,27 @@ impl App {
             if let Some(rx) = st.scan_rx.take() {
                 match rx.try_recv() {
                     Ok((generation, v)) if generation == st.scan_gen => scanned = Some(v),
-                    Ok(_) => {}
+                    Ok(_) => {
+                        st.scan_scope = None;
+                        dead_scan = true;
+                    }
                     Err(TryRecvError::Empty) => st.scan_rx = Some(rx),
                     Err(TryRecvError::Disconnected) => {
-                        // 扫描线程崩了：别让底栏永远停在「扫描中…」。
+                        // 扫描线程崩了：别让底栏和库卡片永远停在「扫描中…」。
+                        st.scan_scope = None;
                         dead_scan = true;
                     }
                 }
             }
         }
-        if let Some(out) = scanned {
-            self.apply_scan(out);
-        } else if dead_scan {
+        match scanned {
+            Some(ScanJobResult::All(out)) => self.apply_scan(out),
+            Some(ScanJobResult::Root(packages)) => self.apply_root_scan(packages),
+            None => {}
+        }
+        if dead_scan {
             self.ui.set_status_code(0);
+            self.rebuild_libraries();
         }
 
         // 预设扫描完成：代不对（换过游戏）的结果直接丢。
@@ -1965,19 +2036,13 @@ impl App {
         let checkpoints = out.usn.clone();
         {
             let mut st = self.st.borrow_mut();
-            let mut by_path: HashMap<String, VarPackage> = HashMap::new();
-            for (_, list) in out.parts {
-                for pkg in list {
-                    by_path.entry(path_key(&pkg.path)).or_insert(pkg);
-                }
-            }
-            st.all = by_path.into_values().collect();
-            st.all.sort_by(|a, b| a.path.cmp(&b.path));
+            st.all = out.packages;
             st.pkg_cache = st.all.iter().map(|p| (p.key, p.clone())).collect();
             if let Some(cps) = out.usn {
                 st.usn = cps;
             }
             st.scan_rx = None;
+            st.scan_scope = None;
 
             // 全量扫描会丢掉已删除的包，勾选也要跟着失效，否则同步会一直带着幽灵路径。
             let known: HashSet<String> = st.all.iter().map(|p| path_key(&p.path)).collect();
@@ -2030,6 +2095,80 @@ impl App {
             self.rebuild_cover_options();
         }
         self.refresh_var_picker();
+    }
+
+    /// 应用“只扫新库”的结果：合并进现有包列表，保留其他库和 USN 检查点。
+    fn apply_root_scan(self: &Rc<Self>, packages: Vec<VarPackage>) {
+        let scroll_restore = {
+            let mut st = self.st.borrow_mut();
+            if st.page == 1 && st.pending_scroll.is_none() {
+                save_cards_scroll(&self.ui, &mut st);
+                cards_view_key(&st).map(|key| (key, st.card_page))
+            } else {
+                None
+            }
+        };
+        {
+            let mut st = self.st.borrow_mut();
+            let mut by_path: HashMap<String, VarPackage> = std::mem::take(&mut st.all)
+                .into_iter()
+                .map(|pkg| (path_key(&pkg.path), pkg))
+                .collect();
+            for pkg in packages {
+                by_path.insert(path_key(&pkg.path), pkg);
+            }
+            st.all = by_path.into_values().collect();
+            st.all.sort_by(|a, b| a.path.cmp(&b.path));
+            st.pkg_cache = st.all.iter().map(|p| (p.key, p.clone())).collect();
+            st.scan_rx = None;
+            st.scan_scope = None;
+
+            let known: HashSet<String> = st.all.iter().map(|p| path_key(&p.path)).collect();
+            let before = st.selection.len();
+            st.selection.retain(|p| known.contains(&path_key(p)));
+            let dropped = st.selection.len() != before;
+            let deps_before = st.dep_paths.len();
+            st.dep_paths.retain(|k| known.contains(k));
+            let dropped_deps = st.dep_paths.len() != deps_before;
+
+            let mut cleared_dir = false;
+            if !st.selected_dir.as_os_str().is_empty() {
+                let ok = st.libs.iter().any(|l| under(&st.selected_dir, &l.path));
+                if !ok {
+                    st.selected_dir.clear();
+                    st.selection.clear();
+                    cleared_dir = true;
+                }
+            }
+            if dropped || cleared_dir {
+                self.selection_changed(&mut st);
+                forget_dep_paths(&mut st);
+                remember_selection(&mut st);
+            } else if dropped_deps {
+                remember_dep_paths(&mut st);
+            }
+            if st.search_active {
+                self.refresh_search(&mut st);
+            }
+        }
+        let cache_snapshot = self.st.borrow().pkg_cache.clone();
+        cache::save_owned(cache_snapshot);
+        self.ui.set_status_code(0);
+        self.sync_selection_counts(&self.st.borrow());
+        self.ensure_selection();
+        self.rebuild_libraries();
+        self.rebuild_tree();
+        if self.st.borrow().page == 1 {
+            self.rebuild_cards();
+        }
+        if self.st.borrow().cover.open {
+            self.rebuild_cover_tree();
+            self.rebuild_cover_options();
+        }
+        self.refresh_var_picker();
+        if let Some((key, page)) = scroll_restore {
+            self.schedule_cards_scroll(key, page);
+        }
     }
 
     // ── 模型重建 ─────────────────────────────────────────────
@@ -2090,10 +2229,19 @@ impl App {
                     st.cover_index.entry(key).or_default().push(idx);
                 }
 
+                let vars = count_in(&all, path);
+                let scanning = vars == 0
+                    && !missing
+                    && match &st.scan_scope {
+                        Some(ScanScope::All) => true,
+                        Some(ScanScope::Root(root)) => path_key(root) == path_key(path),
+                        None => false,
+                    };
                 rows.push(LibraryRow {
                     name: name.clone().into(),
                     path: path.display().to_string().into(),
-                    vars: count_in(&all, path) as i32,
+                    vars: vars as i32,
+                    scanning,
                     missing,
                     has_cover: cover_img.is_some(),
                     cover: cover_img.unwrap_or_default(),
@@ -2180,6 +2328,7 @@ impl App {
                 rule: false,
                 rule_group: false,
                 ancestor: false,
+                fresh: false,
                 count: 0,
                 selected_count: 0,
                 check_state: 0,
@@ -2216,6 +2365,7 @@ impl App {
                     rule: false,
                     rule_group: false,
                     ancestor: false,
+                    fresh: false,
                     count,
                     selected_count,
                     check_state,
@@ -2224,7 +2374,16 @@ impl App {
                     if lib.path.as_os_str().is_empty() {
                         continue;
                     }
-                    flatten_tree(&lib.path, 0, &lib.name, i, &ctx, &mut rows);
+                    let scanning = match &st.scan_scope {
+                        Some(ScanScope::All) => true,
+                        Some(ScanScope::Root(root)) => path_key(root) == path_key(&lib.path),
+                        None => false,
+                    };
+                    let mark = RootMark {
+                        scanning,
+                        fresh: st.new_libs.contains(&path_key(&lib.path)),
+                    };
+                    flatten_tree(&lib.path, 0, &lib.name, i, mark, &ctx, &mut rows);
                 }
             } else if key == "presets" {
                 let all_items: Vec<&PresetItem> = st.presets.values().flatten().collect();
@@ -2254,6 +2413,7 @@ impl App {
                     rule: false,
                     rule_group: false,
                     ancestor: false,
+                    fresh: false,
                     count,
                     selected_count,
                     check_state,
@@ -2286,6 +2446,7 @@ impl App {
                         rule: false,
                         rule_group: false,
                         ancestor: false,
+                        fresh: false,
                         count,
                         selected_count,
                         check_state,
@@ -2336,6 +2497,7 @@ impl App {
                     rule: false,
                     rule_group: false,
                     ancestor: false,
+                    fresh: false,
                     count,
                     selected_count,
                     check_state,
@@ -2374,6 +2536,7 @@ impl App {
                         rule: false,
                         rule_group: true,
                         ancestor: active_rule_parent.as_deref() == Some(group.as_str()),
+                        fresh: false,
                         count,
                         selected_count,
                         check_state,
@@ -3007,9 +3170,11 @@ impl App {
             self.select_rule_group(group.to_string());
             return;
         }
+        let mut tree_only = false;
         {
             let mut st = self.st.borrow_mut();
             let selected_lib = row_index.and_then(|index| tree_library_root(&st, index));
+            let cleared_new = st.new_libs.remove(&path_key(&dir));
             if st.selected_dir == dir
                 && st.selected_lib == selected_lib
                 && st.preset_cat.is_none()
@@ -3017,22 +3182,29 @@ impl App {
                 && st.active_rule_group.is_none()
                 && !st.search_active
             {
-                return;
+                if !cleared_new {
+                    return;
+                }
+                tree_only = true;
+            } else {
+                save_cards_scroll(&self.ui, &mut st);
+                save_cards_page(&mut st);
+                self.clear_search(&mut st);
+                st.selected_lib = selected_lib;
+                st.selected_dir = dir;
+                st.preset_cat = None;
+                st.active_rule = None;
+                st.active_rule_group = None;
+                restore_cards_page(&mut st);
+                self.refresh_search(&mut st);
+                remember_nav(&mut st);
             }
-            save_cards_scroll(&self.ui, &mut st);
-            save_cards_page(&mut st);
-            self.clear_search(&mut st);
-            st.selected_lib = selected_lib;
-            st.selected_dir = dir;
-            st.preset_cat = None;
-            st.active_rule = None;
-            st.active_rule_group = None;
-            restore_cards_page(&mut st);
-            self.refresh_search(&mut st);
-            remember_nav(&mut st);
+        }
+        self.rebuild_tree();
+        if tree_only {
+            return;
         }
         self.sync_search_box();
-        self.rebuild_tree();
         self.rebuild_cards();
         let (key, page) = {
             let st = self.st.borrow();
@@ -3265,6 +3437,7 @@ impl App {
         }
         {
             let mut st = self.st.borrow_mut();
+            st.new_libs.remove(&path_key(&dir));
             if !st.expanded.remove(&dir) {
                 st.expanded.insert(dir);
             }
@@ -4353,6 +4526,7 @@ impl App {
             rule: false,
             rule_group: false,
             ancestor: false,
+            fresh: false,
             count,
             selected_count,
             check_state,
@@ -4361,7 +4535,15 @@ impl App {
             if lib.path.as_os_str().is_empty() {
                 continue;
             }
-            flatten_tree(&lib.path, 0, &lib.name, i, &ctx, &mut rows);
+            flatten_tree(
+                &lib.path,
+                0,
+                &lib.name,
+                i,
+                RootMark { scanning: false, fresh: false },
+                &ctx,
+                &mut rows,
+            );
         }
         st.var_picker_tree.set_vec(rows);
     }
@@ -5334,6 +5516,7 @@ impl App {
             return;
         }
 
+        let mut new_root_scan = None;
         {
             let mut st = self.st.borrow_mut();
             match kind {
@@ -5345,8 +5528,8 @@ impl App {
                         path: path.clone(),
                         cover: None,
                     });
-                    st.expanded.insert(path.clone());
-                    st.selected_dir = path;
+                    st.new_libs.insert(path_key(&path));
+                    new_root_scan = Some(path);
                     // 「库目录」分区收着时新库看不见，容易以为添加失败。
                     st.settings.preview_libs_expanded = true;
                 }
@@ -5358,6 +5541,9 @@ impl App {
                         // 改名保留封面；换路径后旧封面没有意义，退回自动封面。
                         if path_key(&old) != path_key(&path) {
                             l.cover = None;
+                            if st.new_libs.remove(&path_key(&old)) {
+                                st.new_libs.insert(path_key(&path));
+                            }
                         }
                         if let Some(rel) = strip_prefix_ci(&st.selected_dir, &old) {
                             st.selected_dir = path.join(rel);
@@ -5377,7 +5563,11 @@ impl App {
         self.ui.set_dialog_open(false);
         self.rebuild_libraries();
         self.restart_watchers();
-        self.start_scan_all(true);
+        if let Some(root) = new_root_scan {
+            self.start_scan_new_root(root);
+        } else {
+            self.start_scan_all(true);
+        }
     }
 
     fn cancel_dialog(self: &Rc<Self>) {
@@ -5486,6 +5676,7 @@ impl App {
             if i < st.libs.len() {
                 let lib = st.libs.remove(i);
                 st.expanded.remove(&lib.path);
+                st.new_libs.remove(&path_key(&lib.path));
                 if under(&st.selected_dir, &lib.path) {
                     st.selected_dir.clear();
                     st.selection.clear();
@@ -5523,19 +5714,16 @@ fn volume_of(path: &Path) -> Option<String> {
 
 /// 启动扫描：能读 USN 的卷只应用日志增量，其余卷才遍历目录。
 fn scan_roots(
-    roots: Vec<(usize, PathBuf)>,
+    roots: Vec<PathBuf>,
     cache: HashMap<u64, VarPackage>,
     checkpoints: HashMap<String, UsnCheckpoint>,
     force_full: bool,
 ) -> ScanOutput {
     let root_strs: Vec<String> = roots
         .iter()
-        .map(|(_, p)| p.to_string_lossy().to_string())
+        .map(|p| p.to_string_lossy().to_string())
         .collect();
-    let mut volumes: Vec<String> = roots
-        .iter()
-        .filter_map(|(_, p)| volume_of(p))
-        .collect();
+    let mut volumes: Vec<String> = roots.iter().filter_map(|p| volume_of(p)).collect();
     volumes.sort();
     volumes.dedup();
 
@@ -5572,7 +5760,7 @@ fn scan_roots(
 
     let mut map: HashMap<PathBuf, VarPackage> = cache
         .values()
-        .filter(|p| roots.iter().any(|(_, r)| under(&p.path, r)))
+        .filter(|p| roots.iter().any(|r| under(&p.path, r)))
         .map(|p| {
             // 旧版本缓存没有修改时间 / 拼音：这里补齐，避免按时间排序或搜索失效。
             let mut pkg = if p.modified.is_none() {
@@ -5606,7 +5794,7 @@ fn scan_roots(
         }
     }
 
-    for (_, root) in &roots {
+    for root in &roots {
         // 缓存里这个库是空的（首次运行 / 缓存被删）时不能只信增量：
         // 否则只有「自上次以来变过的那几个包」会显示出来。
         let has_cached = cache.values().any(|p| under(&p.path, root));
@@ -5624,21 +5812,15 @@ fn scan_roots(
         }
     }
 
-    let parts = roots
-        .iter()
-        .map(|(idx, root)| {
-            let mut list: Vec<VarPackage> = map
-                .values()
-                .filter(|p| under(&p.path, root))
-                .cloned()
-                .collect();
-            list.sort_by(|a, b| a.path.cmp(&b.path));
-            (*idx, list)
-        })
-        .collect();
+    let mut by_path: HashMap<String, VarPackage> = HashMap::new();
+    for pkg in map.into_values() {
+        by_path.entry(path_key(&pkg.path)).or_insert(pkg);
+    }
+    let mut packages: Vec<VarPackage> = by_path.into_values().collect();
+    packages.sort_by(|a, b| a.path.cmp(&b.path));
 
     ScanOutput {
-        parts,
+        packages,
         usn: results.map(|_| new_checkpoints),
     }
 }
@@ -6189,6 +6371,7 @@ fn rule_tree_row(st: &State, rule: &settings::PackageRule, depth: i32) -> TreeRo
         rule: true,
         rule_group: false,
         ancestor: false,
+        fresh: false,
         count,
         selected_count,
         check_state,
@@ -6689,6 +6872,12 @@ fn tree_group_slides(
     out
 }
 
+#[derive(Clone, Copy)]
+struct RootMark {
+    scanning: bool,
+    fresh: bool,
+}
+
 struct TreeCtx<'a> {
     all: &'a [VarPackage],
     expanded: &'a HashSet<PathBuf>,
@@ -6703,6 +6892,7 @@ fn flatten_tree(
     depth: usize,
     label: &str,
     lib_index: usize,
+    mark: RootMark,
     ctx: &TreeCtx<'_>,
     rows: &mut Vec<TreeRow>,
 ) {
@@ -6739,7 +6929,8 @@ fn flatten_tree(
             && dir != ctx.selected
             && !ctx.selected.as_os_str().is_empty()
             && under(ctx.selected, dir),
-        count: total as i32,
+        count: if mark.scanning && total == 0 { -1 } else { total as i32 },
+        fresh: depth == 0 && mark.fresh,
         selected_count: selected_count as i32,
         check_state,
     });
@@ -6752,7 +6943,15 @@ fn flatten_tree(
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
-        flatten_tree(&child, depth + 1, &child_label, lib_index, ctx, rows);
+        flatten_tree(
+            &child,
+            depth + 1,
+            &child_label,
+            lib_index,
+            RootMark { scanning: false, fresh: false },
+            ctx,
+            rows,
+        );
     }
 }
 
@@ -6850,6 +7049,7 @@ fn push_rule_path_rows(
         rule: false,
         rule_group: false,
         ancestor: false,
+        fresh: false,
         count: 0,
         selected_count: 0,
         check_state: 0,
@@ -7439,6 +7639,7 @@ mod tests {
             rule: false,
             rule_group: false,
             ancestor: false,
+            fresh: false,
             count: 3,
             selected_count: 0,
             check_state: 0,
@@ -7502,6 +7703,7 @@ mod tests {
                 rule: false,
                 rule_group: false,
                 ancestor: false,
+                fresh: false,
                 count: 0,
                 selected_count: 0,
                 check_state: 0,
@@ -7518,6 +7720,7 @@ mod tests {
                 rule: false,
                 rule_group: true,
                 ancestor: false,
+                fresh: false,
                 count: 0,
                 selected_count: 0,
                 check_state: 0,
@@ -7534,6 +7737,7 @@ mod tests {
                 rule: true,
                 rule_group: false,
                 ancestor: false,
+                fresh: false,
                 count: 0,
                 selected_count: 0,
                 check_state: 0,
@@ -7573,6 +7777,7 @@ mod tests {
             rule: false,
             rule_group: false,
             ancestor: false,
+            fresh: false,
             count: 0,
             selected_count: 0,
             check_state: 0,

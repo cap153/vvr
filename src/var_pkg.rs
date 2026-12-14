@@ -89,22 +89,64 @@ pub fn scan_cached(root: &Path, cache: &std::collections::HashMap<u64, VarPackag
     let mut files = Vec::new();
     let mut seen = std::collections::HashSet::new();
     collect_vars(root, 0, &mut files, &mut seen);
-    files.sort();
-    files
-        .into_iter()
-        .map(|path| {
-            let key = cache_key(&path);
-            match cache.get(&key) {
-                // 旧缓存没有修改时间 / 拼音：重新补齐后再用。
-                Some(pkg) if pkg.modified.is_some() => {
-                    let mut pkg = pkg.clone();
-                    pkg.ensure_pinyin();
-                    pkg
+
+    // 新库通常是几千个未进缓存的包，ZIP 检查是主要耗时。
+    // 小目录没必要起线程；大目录按 CPU 核数并行检查，结果顺序不变。
+    let threads = scan_thread_count().min(files.len());
+    if files.len() < 16 || threads <= 1 {
+        let mut out: Vec<VarPackage> = files.iter().map(|path| load_package(path, cache)).collect();
+        out.sort_by(|a, b| a.path.cmp(&b.path));
+        return out;
+    }
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let next = AtomicUsize::new(0);
+    let results: std::sync::Mutex<Vec<Option<VarPackage>>> =
+        std::sync::Mutex::new((0..files.len()).map(|_| None).collect());
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(path) = files.get(i) else {
+                    break;
+                };
+                let pkg = load_package(path, cache);
+                if let Ok(mut slots) = results.lock() {
+                    slots[i] = Some(pkg);
                 }
-                _ => inspect_file(&path),
-            }
-        })
-        .collect()
+            });
+        }
+    });
+    let mut out: Vec<VarPackage> = results
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner())
+        .into_iter()
+        .map(|pkg| pkg.expect("package scan slot filled"))
+        .collect();
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out
+}
+
+/// 线程数随 CPU 核数自适应：扫描主要等磁盘，留 1 个逻辑核给 UI。
+/// 实测机械盘冷读时线程越多反而越快，热扫描在 12–16 线程附近到顶。
+fn scan_thread_count() -> usize {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    cores.saturating_sub(1).clamp(2, 16)
+}
+
+fn load_package(path: &Path, cache: &std::collections::HashMap<u64, VarPackage>) -> VarPackage {
+    let (key, meta) = cache_key_parts(path);
+    match cache.get(&key) {
+        // 旧缓存没有修改时间 / 拼音：重新补齐后再用。
+        Some(pkg) if pkg.modified.is_some() => {
+            let mut pkg = pkg.clone();
+            pkg.ensure_pinyin();
+            pkg
+        }
+        _ => inspect_file_with(path, key, meta),
+    }
 }
 
 fn collect_vars(
@@ -151,10 +193,17 @@ fn collect_vars(
 
 /// 只读取单个 `.var`（增量刷新用）。
 pub fn inspect_file(path: &Path) -> VarPackage {
-    let meta = std::fs::metadata(path).ok();
+    let (key, meta) = cache_key_parts(path);
+    inspect_file_with(path, key, meta)
+}
+
+fn inspect_file_with(
+    path: &Path,
+    key: u64,
+    meta: Option<std::fs::Metadata>,
+) -> VarPackage {
     let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
     let modified = meta.as_ref().and_then(|m| m.modified().ok());
-    let key = cache_key(path);
     let stem = path
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
@@ -167,10 +216,9 @@ pub fn inspect_file(path: &Path) -> VarPackage {
 
     if let Ok(file) = File::open(path)
         && let Ok(mut zip) = zip::ZipArchive::new(file) {
-            let names: Vec<String> = zip.file_names().map(|s| s.to_string()).collect();
-
-            kind = classify(&names);
-            preview = pick_preview(&names).map(Preview::Entry);
+            let (zip_kind, zip_preview) = classify_and_preview(&mut zip);
+            kind = zip_kind;
+            preview = zip_preview.map(Preview::Entry);
 
             if let Ok(mut meta) = zip.by_name("meta.json") {
                 // meta.json 正常只有几 KB；限制一下，避免恶意/损坏的包把内存吃光。
@@ -249,59 +297,86 @@ fn parse_stem(stem: &str) -> (String, String, String) {
     }
 }
 
-fn classify(names: &[String]) -> VarKind {
-    let has = |prefix: &str| names.iter().any(|n| n.starts_with(prefix));
-    if has("Saves/scene/") {
+fn classify_and_preview<R: Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+) -> (VarKind, Option<String>) {
+    let mut has_scene = false;
+    let mut has_look = false;
+    let mut has_clothing = false;
+    let mut has_addon = false;
+    let mut has_saves = false;
+    let mut has_custom = false;
+    let mut previews: [Option<String>; 5] = Default::default();
+
+    for name in zip.file_names() {
+        has_scene |= name.starts_with("Saves/scene/");
+        has_look |= name.starts_with("Saves/Person/");
+        has_clothing |= name.starts_with("Custom/Clothing/");
+        has_addon |= name.starts_with("AddonPackages/");
+        has_saves |= name.starts_with("Saves/");
+        has_custom |= name.starts_with("Custom/");
+
+        if is_image(name) {
+            let slot = if name.starts_with("Saves/scene/") {
+                0
+            } else if name.starts_with("Saves/Person/") {
+                1
+            } else if name.starts_with("Saves/") {
+                2
+            } else if name.starts_with("Custom/Images/") {
+                3
+            } else if !name.contains("/Textures/")
+                && !name.starts_with("Custom/Atom/")
+                && !name.starts_with("Custom/Clothing/")
+            {
+                4
+            } else {
+                continue;
+            };
+            if previews[slot].is_none() {
+                previews[slot] = Some(name.to_string());
+            }
+        }
+    }
+
+    let kind = if has_scene {
         VarKind::Scene
-    } else if has("Saves/Person/") {
+    } else if has_look {
         VarKind::Look
-    } else if has("Custom/Clothing/") {
+    } else if has_clothing {
         VarKind::Clothing
-    } else if has("AddonPackages/") && !has("Saves/") && !has("Custom/") {
+    } else if has_addon && !has_saves && !has_custom {
         VarKind::Plugin
-    } else if has("Custom/") || has("Saves/") {
+    } else if has_custom || has_saves {
         VarKind::Asset
     } else {
         VarKind::Other
-    }
+    };
+    (kind, previews.into_iter().flatten().next())
 }
 
 fn is_image(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    [".jpg", ".jpeg", ".png", ".webp", ".bmp"]
-        .iter()
-        .any(|e| lower.ends_with(e))
-}
-
-fn pick_preview(names: &[String]) -> Option<String> {
-    let find = |prefix: &str| {
-        names
-            .iter()
-            .find(|n| n.starts_with(prefix) && is_image(n))
-            .cloned()
+    let Some((_, ext)) = name.rsplit_once('.') else {
+        return false;
     };
-    find("Saves/scene/")
-        .or_else(|| find("Saves/Person/"))
-        .or_else(|| find("Saves/"))
-        .or_else(|| find("Custom/Images/"))
-        .or_else(|| {
-            names
-                .iter()
-                .find(|n| {
-                    is_image(n)
-                        && !n.contains("/Textures/")
-                        && !n.starts_with("Custom/Atom/")
-                        && !n.starts_with("Custom/Clothing/")
-                })
-                .cloned()
-        })
+    ext.eq_ignore_ascii_case("jpg")
+        || ext.eq_ignore_ascii_case("jpeg")
+        || ext.eq_ignore_ascii_case("png")
+        || ext.eq_ignore_ascii_case("webp")
+        || ext.eq_ignore_ascii_case("bmp")
 }
 
 pub fn cache_key(path: &Path) -> u64 {
+    cache_key_parts(path).0
+}
+
+/// 同时返回缓存键和主文件元数据，避免扫描时对同一个 `.var` 重复 `metadata`。
+fn cache_key_parts(path: &Path) -> (u64, Option<std::fs::Metadata>) {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     path.hash(&mut h);
-    if let Ok(m) = std::fs::metadata(path) {
+    let meta = std::fs::metadata(path).ok();
+    if let Some(m) = &meta {
         m.len().hash(&mut h);
         if let Ok(t) = m.modified() {
             t.duration_since(std::time::UNIX_EPOCH)
@@ -324,7 +399,7 @@ pub fn cache_key(path: &Path) -> u64 {
             }
         }
     }
-    h.finish()
+    (h.finish(), meta)
 }
 
 /// 解出预览图并缩放到 max 范围内，返回 RGBA8。

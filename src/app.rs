@@ -235,6 +235,8 @@ struct CoverPickerState {
     page_size: usize,
     /// 来源库的全部候选包路径，已按修改时间排序。
     paths: Vec<PathBuf>,
+    /// 「来源 + 页码」的滚动位置。
+    scroll_memo: HashMap<(String, usize), f32>,
 }
 
 /// 规则弹窗里的 VAR 包多选器；选择只在确认后写回规则草稿。
@@ -378,6 +380,7 @@ pub fn run() {
                 page: 0,
                 page_size: cfg.page_size.max(1) as usize,
                 paths: Vec::new(),
+                scroll_memo: HashMap::new(),
             },
             cover_tree,
             cover_options,
@@ -1067,6 +1070,51 @@ impl App {
         self.rebuild_cover_options();
         self.ui.set_cover_target_name(name.into());
         self.ui.set_cover_open(true);
+        self.reset_cover_scroll();
+    }
+
+    fn reset_cover_scroll(self: &Rc<Self>) {
+        self.ui.set_cover_scroll_target(0.0);
+        self.ui.set_cover_scroll_pos(0.0);
+        let token = self.ui.get_cover_scroll_token().wrapping_add(1);
+        self.ui.set_cover_scroll_token(token);
+    }
+
+    fn save_cover_scroll(self: &Rc<Self>) {
+        let key_page = {
+            let st = self.st.borrow();
+            if !st.cover.open {
+                return;
+            }
+            let Some(source) = cover_scroll_key(&st) else {
+                return;
+            };
+            (source, st.cover.page)
+        };
+        let y = self.ui.get_cover_scroll_pos().max(0.0);
+        self.st
+            .borrow_mut()
+            .cover
+            .scroll_memo
+            .insert(key_page, y);
+    }
+
+    fn restore_cover_scroll(self: &Rc<Self>) {
+        let y = {
+            let st = self.st.borrow();
+            let Some(source) = cover_scroll_key(&st) else {
+                return;
+            };
+            st.cover
+                .scroll_memo
+                .get(&(source, st.cover.page))
+                .copied()
+                .unwrap_or(0.0)
+        };
+        self.ui.set_cover_scroll_target(y);
+        self.ui.set_cover_scroll_pos(y);
+        let token = self.ui.get_cover_scroll_token().wrapping_add(1);
+        self.ui.set_cover_scroll_token(token);
     }
 
     fn close_cover_picker(self: &Rc<Self>) {
@@ -1081,8 +1129,8 @@ impl App {
     }
 
     fn cover_source_selected(self: &Rc<Self>, path: String) {
-        {
-            let mut st = self.st.borrow_mut();
+        let source = {
+            let st = self.st.borrow();
             let key = path_key(Path::new(&path));
             let Some(index) = st.libs.iter().position(|l| path_key(&l.path) == key) else {
                 return;
@@ -1090,11 +1138,17 @@ impl App {
             if st.cover.source == index {
                 return;
             }
-            st.cover.source = index;
+            index
+        };
+        self.save_cover_scroll();
+        {
+            let mut st = self.st.borrow_mut();
+            st.cover.source = source;
             st.cover.page = 0;
         }
         self.rebuild_cover_tree();
         self.rebuild_cover_options();
+        self.restore_cover_scroll();
     }
 
     fn cover_page_selected(self: &Rc<Self>, page: i32) {
@@ -1110,8 +1164,10 @@ impl App {
         if page == current {
             return;
         }
+        self.save_cover_scroll();
         self.st.borrow_mut().cover.page = page;
         self.rebuild_cover_options();
+        self.restore_cover_scroll();
     }
 
     fn cover_page_size_changed(self: &Rc<Self>, size: i32) {
@@ -1125,6 +1181,7 @@ impl App {
             st.cover.page = 0;
         }
         self.rebuild_cover_options();
+        self.reset_cover_scroll();
     }
 
     fn cover_picked(self: &Rc<Self>, index: usize) {
@@ -6149,6 +6206,11 @@ const ALL_PRESETS: &str = "all:presets";
 const ALL_RULES: &str = "all:rules";
 /// `active_rule_group` 里的虚拟「全部规则」页标记；用 NUL 前缀避免和真实分组重名。
 const ALL_RULE_GROUP: &str = "\u{0}all:rules";
+
+/// 封面选择器按来源库区分滚动位置。
+fn cover_scroll_key(st: &State) -> Option<String> {
+    st.libs.get(st.cover.source).map(|lib| path_key(&lib.path))
+}
 
 fn var_picker_view_key(picker: &VarPickerState) -> String {
     if !search_terms(&picker.search).is_empty() {

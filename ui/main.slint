@@ -56,6 +56,9 @@ export component MainWindow inherits Window {
     in property <int> cover-page-count: 1;
     in property <[int]> cover-page-tokens: [];
     in property <int> cover-page-size: 50;
+    in-out property <int> cover-scroll-token: 0;
+    in property <length> cover-scroll-target: 0px;
+    in-out property <length> cover-scroll-pos: 0px;
     /// 预览页正在看人物预设（而不是库目录）。
     in property <bool> preset-mode: false;
     /// 预览页正在看规则命中的包。
@@ -771,6 +774,9 @@ export component MainWindow inherits Window {
         page-count: root.cover-page-count;
         page-tokens: root.cover-page-tokens;
         page-size: root.cover-page-size;
+        scroll-token <=> root.cover-scroll-token;
+        scroll-target: root.cover-scroll-target;
+        scroll-changed(y) => { root.cover-scroll-pos = y; }
         closed => { root.cover-close(); }
         source-selected(path) => { root.cover-source-selected(path); }
         picked(index) => { root.cover-picked(index); }

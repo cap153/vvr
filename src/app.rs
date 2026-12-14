@@ -158,6 +158,8 @@ struct State {
     tree_drag: Option<TreeDrag>,
     /// 规则行拖动（只在拖动期间有值）。
     rule_drag: Option<RuleDrag>,
+    /// 规则分组标题拖动（只在拖动期间有值）。
+    rule_group_drag: Option<RuleGroupDrag>,
     /// 拖完松手后的那次 clicked 要丢掉，否则会顺带切换展开状态。
     suppress_tree_click: Option<Instant>,
     /// 拖动期间模型被要求重建时先记下来，拖完再补一次。
@@ -189,6 +191,16 @@ struct RuleDrop {
     group: String,
     /// 在完整规则显示顺序里的插入下标。
     index: usize,
+}
+
+/// 规则分组标题拖动：整组（标题 + 展开的规则）一起移动。
+struct RuleGroupDrag {
+    from: usize,
+    members: Vec<usize>,
+    tops: Vec<f32>,
+    section_end: usize,
+    start_y: f32,
+    moved: bool,
 }
 
 struct SyncFinish {
@@ -402,6 +414,7 @@ pub fn run() {
             preset_game: String::new(),
             tree_drag: None,
             rule_drag: None,
+            rule_group_drag: None,
             suppress_tree_click: None,
             tree_dirty: false,
             settings: cfg,
@@ -2001,7 +2014,10 @@ impl App {
 
     fn rebuild_tree(&self) {
         let st_ref = self.st.borrow();
-        if st_ref.tree_drag.is_some() || st_ref.rule_drag.is_some() {
+        if st_ref.tree_drag.is_some()
+            || st_ref.rule_drag.is_some()
+            || st_ref.rule_group_drag.is_some()
+        {
             drop(st_ref);
             self.st.borrow_mut().tree_dirty = true;
             return;
@@ -4346,14 +4362,18 @@ impl App {
             return;
         };
         let pointer_y = row_top + y_in_row;
-        let is_rule = self
+        let (is_rule, is_rule_group) = self
             .st
             .borrow()
             .tree
             .row_data(index)
-            .is_some_and(|row| row.rule);
+            .map_or((false, false), |row| (row.rule, row.rule_group));
         if is_rule {
             self.tree_rule_pointer(index, phase, pointer_y, &metrics);
+            return;
+        }
+        if is_rule_group {
+            self.tree_rule_group_pointer(index, phase, pointer_y, &metrics);
             return;
         }
 
@@ -4381,6 +4401,7 @@ impl App {
                     }
                     let tops = members.iter().map(|i| metrics[*i].0).collect();
                     st.rule_drag = None;
+                    st.rule_group_drag = None;
                     st.tree_drag = Some(TreeDrag {
                         from: index,
                         members,
@@ -4468,6 +4489,7 @@ impl App {
                         return;
                     }
                     st.tree_drag = None;
+                    st.rule_group_drag = None;
                     let display = rule_display_order(&st);
                     st.rule_drag = Some(RuleDrag {
                         from: index,
@@ -4543,6 +4565,152 @@ impl App {
         }
     }
 
+    fn tree_rule_group_pointer(
+        self: &Rc<Self>,
+        index: usize,
+        phase: i32,
+        pointer_y: f32,
+        metrics: &[(f32, f32)],
+    ) {
+        match phase {
+            0 => {
+                let follow;
+                {
+                    let mut st = self.st.borrow_mut();
+                    let Some(row) = st.tree.row_data(index) else {
+                        return;
+                    };
+                    if !row.rule_group {
+                        return;
+                    }
+                    let n = st.tree.row_count();
+                    let Some(header) = (0..n).find(|i| {
+                        st.tree
+                            .row_data(*i)
+                            .is_some_and(|row| row.header && row.path == "header:rules")
+                    }) else {
+                        return;
+                    };
+                    let section_end = (header + 1..n)
+                        .find(|i| st.tree.row_data(*i).is_some_and(|row| row.header))
+                        .unwrap_or(n);
+                    let members: Vec<usize> = (header + 1..section_end)
+                        .filter(|i| {
+                            st.tree
+                                .row_data(*i)
+                                .is_some_and(|row| row.rule_group)
+                        })
+                        .collect();
+                    if members.len() < 2 || !members.contains(&index) {
+                        return;
+                    }
+                    let tops = members.iter().map(|i| metrics[*i].0).collect();
+                    let mut marks = vec![false; n];
+                    for (j, mark) in marks
+                        .iter_mut()
+                        .enumerate()
+                        .take(section_end)
+                        .skip(index + 1)
+                    {
+                        let Some(row) = st.tree.row_data(j) else {
+                            break;
+                        };
+                        if row.rule_group {
+                            break;
+                        }
+                        *mark = true;
+                    }
+                    st.tree_drag = None;
+                    st.rule_drag = None;
+                    st.rule_group_drag = Some(RuleGroupDrag {
+                        from: index,
+                        members,
+                        tops,
+                        section_end,
+                        start_y: pointer_y,
+                        moved: false,
+                    });
+                    follow = marks;
+                }
+                self.ui
+                    .set_tree_row_follow(ModelRc::from(Rc::new(VecModel::from(follow))));
+            }
+            1 => {
+                let visual;
+                {
+                    let mut st = self.st.borrow_mut();
+                    let Some(mut drag) = st.rule_group_drag.take() else {
+                        return;
+                    };
+                    drag.moved = drag.moved || (pointer_y - drag.start_y).abs() > 4.0;
+                    visual = drag.moved.then(|| {
+                        st.suppress_tree_click = Some(Instant::now());
+                        let from_pos = drag
+                            .members
+                            .iter()
+                            .position(|i| *i == drag.from)
+                            .unwrap_or(0);
+                        let slot = rule_group_drop_slot(
+                            metrics,
+                            &drag.members,
+                            drag.from,
+                            pointer_y,
+                            drag.section_end,
+                        );
+                        let mut slides = tree_group_slides(
+                            metrics,
+                            &drag.members,
+                            &drag.tops,
+                            from_pos,
+                            slot,
+                            drag.section_end,
+                        );
+                        slides.resize(metrics.len(), 0.0);
+                        (
+                            drag.from as i32,
+                            pointer_y - drag.start_y,
+                            slides,
+                        )
+                    });
+                    st.rule_group_drag = Some(drag);
+                }
+                if let Some((row, dy, slides)) = visual {
+                    self.ui.set_tree_drag_row(row);
+                    self.ui.set_tree_drag_dy(dy);
+                    self.ui
+                        .set_tree_row_slides(ModelRc::from(Rc::new(VecModel::from(slides))));
+                }
+            }
+            2 => {
+                let finish;
+                {
+                    let mut st = self.st.borrow_mut();
+                    let drag = st.rule_group_drag.take();
+                    finish = drag.and_then(|drag| {
+                        if !drag.moved {
+                            return None;
+                        }
+                        st.suppress_tree_click = Some(Instant::now());
+                        let slot = rule_group_drop_slot(
+                            metrics,
+                            &drag.members,
+                            drag.from,
+                            pointer_y,
+                            drag.section_end,
+                        );
+                        Some((drag.from, slot))
+                    });
+                }
+                self.clear_tree_drag_visuals();
+                if let Some((from, slot)) = finish {
+                    self.apply_rule_group_order(from, slot);
+                }
+                self.rebuild_tree_if_dirty();
+            }
+            _ => {}
+        }
+    }
+
     fn clear_tree_drag_visuals(&self) {
         self.ui.set_tree_drag_row(-1);
         self.ui.set_tree_drag_dy(0.0);
@@ -4555,6 +4723,7 @@ impl App {
             let mut st = self.st.borrow_mut();
             st.tree_drag = None;
             st.rule_drag = None;
+            st.rule_group_drag = None;
         }
         self.clear_tree_drag_visuals();
         self.rebuild_tree_if_dirty();
@@ -4662,6 +4831,59 @@ impl App {
         self.rebuild_tree();
         if refresh_cards && self.st.borrow().page == 1 {
             self.rebuild_cards();
+        }
+    }
+
+    fn apply_rule_group_order(self: &Rc<Self>, from_row: usize, slot: usize) {
+        let changed;
+        {
+            let mut st = self.st.borrow_mut();
+            let Some(row) = st.tree.row_data(from_row) else {
+                return;
+            };
+            let Some(group) = row.path.strip_prefix("rule-group:") else {
+                return;
+            };
+            let group = group.to_string();
+            let mut groups: Vec<String> = Vec::new();
+            for rule in &st.settings.rules {
+                let name = rule.group.trim();
+                if !name.is_empty() && !groups.iter().any(|g| g == name) {
+                    groups.push(name.to_string());
+                }
+            }
+            let Some(from_pos) = groups.iter().position(|g| *g == group) else {
+                return;
+            };
+            let mut order = groups.clone();
+            order.remove(from_pos);
+            let slot = slot.min(order.len());
+            order.insert(slot, group);
+            changed = order != groups;
+            if changed {
+                let mut rules = Vec::with_capacity(st.settings.rules.len());
+                rules.extend(
+                    st.settings
+                        .rules
+                        .iter()
+                        .filter(|rule| rule.group.trim().is_empty())
+                        .cloned(),
+                );
+                for name in &order {
+                    rules.extend(
+                        st.settings
+                            .rules
+                            .iter()
+                            .filter(|rule| rule.group.trim() == name)
+                            .cloned(),
+                    );
+                }
+                st.settings.rules = rules;
+                settings::save(&st.settings);
+            }
+        }
+        if changed {
+            self.rebuild_tree();
         }
     }
 
@@ -6004,6 +6226,36 @@ fn header_drop_slot(
         .last()
         .map(|(top, height)| top + height + 3.0)
         .unwrap_or(0.0);
+    block_drop_slot(metrics, members, from, pointer_y, list_end)
+}
+
+/// 规则分组落点：只比较分组标题，最后一个分组的底部止于规则分区末尾。
+fn rule_group_drop_slot(
+    metrics: &[(f32, f32)],
+    members: &[usize],
+    from: usize,
+    pointer_y: f32,
+    section_end: usize,
+) -> usize {
+    let list_end = metrics
+        .get(section_end)
+        .map(|(top, _)| *top)
+        .unwrap_or_else(|| {
+            metrics
+                .last()
+                .map(|(top, height)| top + height + 3.0)
+                .unwrap_or(0.0)
+        });
+    block_drop_slot(metrics, members, from, pointer_y, list_end)
+}
+
+fn block_drop_slot(
+    metrics: &[(f32, f32)],
+    members: &[usize],
+    from: usize,
+    pointer_y: f32,
+    list_end: f32,
+) -> usize {
     let section_end = |start: usize| -> f32 {
         members
             .iter()

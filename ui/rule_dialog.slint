@@ -779,6 +779,7 @@ export component RuleDialog inherits Rectangle {
                         for row[j] in root.path-tree : TreeRowView {
                             item: root.path-tree[j];
                             row-index: j;
+                            guide-gap: 2px;
                             show-checkbox: false;
                             show-zero-count: false;
                             selected => { root.path-picked(root.path-tree[j].path); }

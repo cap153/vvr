@@ -187,6 +187,7 @@ export component VarPicker inherits Rectangle {
                             for row[i] in root.tree : TreeRowView {
                                 item: root.tree[i];
                                 row-index: i;
+                                guide-gap: 2px;
                                 show-checkbox: true;
                                 show-zero-count: true;
                                 selected => { root.tree-select(root.tree[i].path); }

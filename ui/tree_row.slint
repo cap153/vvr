@@ -10,18 +10,21 @@ component CheckBox inherits Rectangle {
     background: transparent;
 
     Rectangle {
-        width: 15px;
-        height: 15px;
+        width: 14px;
+        height: 14px;
+        x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
         border-radius: 4px;
-        border-width: 1.4px;
-        border-color: root.state > 0
-            ? Theme.accent
-            : (cb-ta.has-hover ? Theme.accent.transparentize(0.25) : Theme.text-disabled.transparentize(0.15));
-        background: root.state == 1
-            ? Theme.accent
+        border-width: 1.25px;
+        border-color: root.state == 1
+            ? Theme.accent.transparentize(0.28)
             : (root.state == 2
-                ? Theme.accent.transparentize(0.84)
+                ? Theme.accent.transparentize(0.45)
+                : (cb-ta.has-hover ? Theme.accent.transparentize(0.35) : Theme.text-disabled.transparentize(0.15)));
+        background: root.state == 1
+            ? Theme.accent.transparentize(0.72)
+            : (root.state == 2
+                ? Theme.accent.transparentize(0.88)
                 : (cb-ta.has-hover ? Theme.accent.transparentize(0.92) : transparent));
         animate border-color, background { duration: 100ms; easing: ease-out; }
 
@@ -31,20 +34,20 @@ component CheckBox inherits Rectangle {
             viewbox-width: 16;
             viewbox-height: 16;
             commands: "M 3.8 8.3 L 6.8 11.3 L 12.4 5.0";
-            stroke: #ffffff;
-            stroke-width: 1.8px;
+            stroke: Theme.accent.transparentize(0.08);
+            stroke-width: 1.5px;
             stroke-line-cap: round;
             stroke-line-join: round;
             fill: transparent;
         }
 
         if (root.state == 2) : Rectangle {
-            width: 7px;
-            height: 2.4px;
+            width: 6px;
+            height: 1.8px;
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
-            border-radius: 1.2px;
-            background: Theme.accent;
+            border-radius: 0.9px;
+            background: Theme.accent.transparentize(0.22);
         }
     }
 
@@ -59,6 +62,8 @@ component CheckBox inherits Rectangle {
 export component TreeRowView inherits Rectangle {
     in property <TreeRow> item;
     in property <int> row-index;
+    /// 行与行之间的垂直间距；树形引导线用它桥接上一行。
+    in property <length> guide-gap: 3px;
     in property <int> tree-drag-row: -1;
     in property <length> tree-drag-dy: 0px;
     in property <[bool]> tree-row-follow: [];
@@ -151,7 +156,7 @@ export component TreeRowView inherits Rectangle {
                     ? Theme.accent.transparentize(0.86)
                     : (root.row-hovered
                         ? Theme.hover-bg
-                        : (root.item.ancestor ? #ffffff06 : transparent))));
+                        : ((root.item.ancestor && !root.item.expanded) ? #ffffff06 : transparent))));
         border-width: root.dragging
             ? 1px
             : (!root.item.header && root.item.selected ? 1px : 0px);
@@ -163,16 +168,14 @@ export component TreeRowView inherits Rectangle {
         drop-shadow-offset-y: root.dragging ? 2px : 0px;
         animate background { duration: 80ms; easing: ease-out; }
 
-        // 左侧指示条：替代生硬的粗边框和虚线框，清晰区分当前选中项与上级目录。
-        if (!root.item.header && (root.item.selected || root.item.ancestor)) : Rectangle {
+        // 上级目录用细紫线提示层级；选中项本身依靠背景和边框，不再加粗线。
+        if (!root.item.header && !root.item.selected && root.item.ancestor && !root.item.expanded) : Rectangle {
             x: 1px;
-            y: root.item.selected ? 8px : 10px;
-            width: root.item.selected ? 3px : 2px;
-            height: root.item.selected ? 14px : 10px;
-            border-radius: 1.5px;
-            background: root.item.selected
-                ? Theme.accent
-                : Theme.accent.transparentize(0.5);
+            y: 10px;
+            width: 2px;
+            height: 10px;
+            border-radius: 1px;
+            background: Theme.accent.transparentize(0.5);
         }
 
         // ── 1. 分区标题（库目录 / 预设 / 规则）──────────────────────
@@ -279,15 +282,44 @@ export component TreeRowView inherits Rectangle {
             }
 
             // 仅在 depth > 0 时生成缩进块（避免 0px 矩形在 HorizontalLayout 里多算两次 spacing）。
-            if (root.item.depth > 0) : Rectangle {
+            // 预设分类的 depth 只用于缩进，不参与树形层级。
+            if (root.item.depth > 0 && !root.item.preset) : Rectangle {
                 width: root.item.depth * 18px - 4px;
                 height: 100%;
                 background: transparent;
+
+                // 按层级在每个父级折叠箭头正下方画 1px 极淡引导线（规则与库目录通用）。
+                for level in root.item.depth : Rectangle {
+                    x: 6.5px + level * 18px;
+                    y: 0px;
+                    width: 1px;
+                    height: parent.height;
+                    background: transparent;
+
+                    // 行内主体线：有 1px 边框时上下避让 1px；无边框时向上桥接行间距。
+                    Rectangle {
+                        x: 0px;
+                        y: (root.item.selected || root.dragging) ? 1px : -root.guide-gap;
+                        width: 100%;
+                        height: (root.item.selected || root.dragging)
+                            ? parent.height - 2px
+                            : parent.height + root.guide-gap;
+                        background: #ffffff16;
+                    }
+
+                    // 选中行有 1px 边框时，在顶边框外侧补一段线连接上一行。
+                    if (!root.dragging && root.item.selected) : Rectangle {
+                        x: 0px;
+                        y: -root.guide-gap;
+                        width: 100%;
+                        height: root.guide-gap;
+                        background: #ffffff16;
+                    }
+                }
             }
 
-            // 一级行统一保留 14px 箭头槽：库目录/规则分组显示箭头，预设和无分组规则
-            // 用空槽占位，让所有一级文字都从同一列开始；组内规则已由 depth 缩进。
-            if (!root.item.preset && !(root.item.rule && root.item.depth > 0)) : Rectangle {
+            // 保留 14px 箭头槽，使组内规则与库目录二级项一样稳定向右缩进 18px。
+            if (!root.item.preset) : Rectangle {
                 width: 14px;
                 height: 100%;
                 background: transparent;
@@ -313,9 +345,7 @@ export component TreeRowView inherits Rectangle {
                     height: 10px;
                     viewbox-width: 10;
                     viewbox-height: 10;
-                    stroke: root.item.selected
-                        ? #ffffff
-                        : (arrow-ta.has-hover ? Theme.text : Theme.text-dim);
+                    stroke: arrow-ta.has-hover ? #ffffff : #ffffff24;
                     stroke-width: 1.4px;
                     stroke-line-cap: round;
                     stroke-line-join: round;
@@ -324,19 +354,40 @@ export component TreeRowView inherits Rectangle {
                         ? "M 2.2 3.6 L 5 6.4 L 7.8 3.6"
                         : "M 3.6 2.2 L 6.4 5 L 3.6 7.8";
                 }
+
+                // 叶子行在箭头槽中央放一个 3px 圆点，常态与选中状态均保持 14% 透明度。
+                if (!(root.item.has-children || root.item.rule-group)) : Rectangle {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    width: 3px;
+                    height: 3px;
+                    border-radius: 1.5px;
+                    background: #ffffff24;
+                }
+
+                // 展开时从向下箭头尖端下方接出 1px 短线到底部，与子项引导线连贯对接。
+                if (root.item.expanded && (root.item.has-children || root.item.rule-group)) : Rectangle {
+                    x: 6.5px;
+                    y: 20px;
+                    width: 1px;
+                    height: (root.item.selected || root.dragging)
+                        ? parent.height - 21px
+                        : parent.height - 20px;
+                    background: #ffffff16;
+                }
             }
 
             Text {
                 min-width: 0px;
                 horizontal-stretch: 1;
                 text: root.item.label;
-                color: root.item.selected
+                color: (root.item.selected || root.row-hovered)
                     ? #ffffff
-                    : (root.item.rule-group
-                        ? (root.row-hovered ? Theme.text : Theme.text-dim)
-                        : (root.row-hovered ? #ffffff : Theme.text));
+                    : (root.item.rule && root.item.depth > 0
+                        ? Theme.text.transparentize(0.12)
+                        : Theme.text);
                 font-size: 12.5px;
-                font-weight: root.item.rule-group ? 600 : (root.item.selected ? 500 : 400);
+                font-weight: (root.item.rule-group || root.item.selected) ? 500 : 400;
                 overflow: elide;
                 vertical-alignment: center;
             }

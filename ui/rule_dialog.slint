@@ -7,10 +7,11 @@ import { SingleLineEdit } from "single_line_edit.slint";
 component CloseButton inherits Rectangle {
     callback clicked();
 
-    width: 24px;
-    height: 24px;
-    border-radius: 4px;
+    width: 26px;
+    height: 26px;
+    border-radius: 6px;
     background: ta.has-hover ? Theme.close-hover : transparent;
+    animate background { duration: 100ms; easing: ease-out; }
 
     Path {
         x: (parent.width - self.width) / 2;
@@ -20,9 +21,66 @@ component CloseButton inherits Rectangle {
         viewbox-width: 10;
         viewbox-height: 10;
         stroke: ta.has-hover ? #ffffff : Theme.text-dim;
-        stroke-width: 1.1px;
+        stroke-width: 1.25px;
         stroke-line-cap: round;
-        commands: "M 1.2 1.2 L 8.8 8.8 M 8.8 1.2 L 1.2 8.8";
+        commands: "M 1.4 1.4 L 8.6 8.6 M 8.6 1.4 L 1.4 8.6";
+    }
+
+    ta := TouchArea {
+        width: 100%;
+        height: 100%;
+        clicked => { root.clicked(); }
+    }
+}
+
+component DropdownChevron inherits Rectangle {
+    in property <bool> open: false;
+    in property <bool> active: false;
+
+    width: 18px;
+    height: 100%;
+    background: transparent;
+
+    Path {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 10px;
+        height: 10px;
+        viewbox-width: 10;
+        viewbox-height: 10;
+        stroke: root.open ? Theme.accent : (root.active ? Theme.text : Theme.text-dim);
+        stroke-width: 1.4px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        fill: transparent;
+        commands: root.open
+            ? "M 2.2 6.4 L 5 3.6 L 7.8 6.4"
+            : "M 2.2 3.6 L 5 6.4 L 7.8 3.6";
+    }
+}
+
+component TrashButton inherits Rectangle {
+    callback clicked();
+
+    width: 30px;
+    height: 30px;
+    border-radius: 6px;
+    background: ta.has-hover ? Theme.close-hover : transparent;
+    animate background { duration: 100ms; easing: ease-out; }
+
+    Path {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 13px;
+        height: 13px;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        stroke: ta.has-hover ? #ffffff : Theme.text-dim;
+        stroke-width: 1.25px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        fill: transparent;
+        commands: "M 3.5 4.5 L 12.5 4.5 M 6 4.5 L 6 3 L 10 3 L 10 4.5 M 5 4.5 L 5.5 12.5 L 10.5 12.5 L 11 4.5 M 7 7 L 7 10.5 M 9 7 L 9 10.5";
     }
 
     ta := TouchArea {
@@ -38,26 +96,33 @@ component DialogButton inherits Rectangle {
     in property <bool> danger: false;
     callback clicked();
 
-    width: 84px;
-    height: 34px;
-    border-radius: 6px;
-    border-width: primary ? 0px : 1px;
-    border-color: danger ? Theme.danger.transparentize(0.45) : Theme.card-border;
+    width: 82px;
+    height: 32px;
+    border-radius: 7px;
+    border-width: 1px;
+    border-color: primary
+        ? (ta.has-hover ? Theme.accent.darker(0.15) : Theme.accent.transparentize(0.45))
+        : (danger
+            ? (ta.has-hover ? Theme.close-hover : Theme.danger.transparentize(0.55))
+            : Theme.card-border);
     background: primary
-        ? (ta.has-hover ? Theme.accent-hover : Theme.accent)
-        : (ta.has-hover
-            ? (danger ? Theme.close-hover : Theme.hover-bg)
-            : transparent);
+        ? (ta.has-hover ? Theme.accent.darker(0.2) : Theme.accent.transparentize(0.92))
+        : (danger
+            ? (ta.has-hover ? Theme.close-hover : Theme.danger.transparentize(0.92))
+            : (ta.has-hover ? Theme.hover-bg : transparent));
+    animate background, border-color { duration: 100ms; easing: ease-out; }
 
     Text {
         width: 100%;
         height: 100%;
         text: root.text;
         color: primary
-            ? Theme.accent-text
-            : (danger ? (ta.has-hover ? #ffffff : Theme.danger) : Theme.text);
+            ? (ta.has-hover ? #ffffff : Theme.accent)
+            : (danger
+                ? (ta.has-hover ? #ffffff : Theme.danger)
+                : (ta.has-hover ? #ffffff : Theme.text-dim));
         font-size: 12.5px;
-        font-weight: primary ? 600 : 400;
+        font-weight: 400;
         horizontal-alignment: center;
         vertical-alignment: center;
     }
@@ -69,49 +134,81 @@ component DialogButton inherits Rectangle {
     }
 }
 
-component KindRadio inherits Rectangle {
+component KindSegmented inherits Rectangle {
     in property <int> current: 0;
-    in property <int> value: 0;
-    in property <string> text: "";
-    callback picked();
+    in property <string> left-text: "";
+    in property <string> right-text: "";
+    callback picked(int);
 
-    width: radio-text.preferred-width + 28px;
-    height: 26px;
-    background: transparent;
+    width: seg-layout.preferred-width;
+    height: 30px;
+    border-radius: 6px;
+    background: Theme.bg;
+    border-width: 1px;
+    border-color: Theme.card-border;
 
-    HorizontalLayout {
-        spacing: 6px;
-        cross-axis-alignment: center;
+    seg-layout := HorizontalLayout {
+        padding: 3px;
+        spacing: 2px;
+        height: 100%;
 
         Rectangle {
-            width: 16px;
-            height: 16px;
-            border-radius: 8px;
-            border-width: 1.5px;
-            border-color: root.current == root.value ? Theme.accent : Theme.text-disabled;
+            width: left-lbl.preferred-width + 18px;
+            height: 100%;
+            border-radius: 4px;
+            border-width: root.current == 0 ? 1px : 0px;
+            border-color: Theme.accent.transparentize(0.5);
+            background: root.current == 0
+                ? Theme.accent.transparentize(0.84)
+                : (left-ta.has-hover ? Theme.hover-bg : transparent);
+            animate background { duration: 100ms; easing: ease-out; }
 
-            if (root.current == root.value) : Rectangle {
-                width: 8px;
-                height: 8px;
-                x: (parent.width - self.width) / 2;
-                y: (parent.height - self.height) / 2;
-                border-radius: 4px;
-                background: Theme.accent;
+            left-lbl := Text {
+                width: 100%;
+                height: 100%;
+                text: root.left-text;
+                color: root.current == 0 ? #ffffff : (left-ta.has-hover ? Theme.text : Theme.text-dim);
+                font-size: 12px;
+                font-weight: root.current == 0 ? 500 : 400;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            left-ta := TouchArea {
+                width: 100%;
+                height: 100%;
+                clicked => { root.picked(0); }
             }
         }
 
-        radio-text := Text {
-            text: root.text;
-            color: Theme.text;
-            font-size: 12.5px;
-            vertical-alignment: center;
-        }
-    }
+        Rectangle {
+            width: right-lbl.preferred-width + 18px;
+            height: 100%;
+            border-radius: 4px;
+            border-width: root.current == 1 ? 1px : 0px;
+            border-color: Theme.accent.transparentize(0.5);
+            background: root.current == 1
+                ? Theme.accent.transparentize(0.84)
+                : (right-ta.has-hover ? Theme.hover-bg : transparent);
+            animate background { duration: 100ms; easing: ease-out; }
 
-    TouchArea {
-        width: 100%;
-        height: 100%;
-        clicked => { root.picked(); }
+            right-lbl := Text {
+                width: 100%;
+                height: 100%;
+                text: root.right-text;
+                color: root.current == 1 ? #ffffff : (right-ta.has-hover ? Theme.text : Theme.text-dim);
+                font-size: 12px;
+                font-weight: root.current == 1 ? 500 : 400;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            right-ta := TouchArea {
+                width: 100%;
+                height: 100%;
+                clicked => { root.picked(1); }
+            }
+        }
     }
 }
 
@@ -131,16 +228,21 @@ export component RuleDialog inherits Rectangle {
     /// 每次新增条件后 +1，用于把条件列表滚到底部。
     in property <int> scroll-token: 0;
     private property <bool> scroll-pending: false;
+    private property <bool> has-scroll: false;
     private property <length> list-scroll-y: 0px;
-    private property <length> anchor-x: type-box.absolute-position.x - root.absolute-position.x
-        + 60px + match-path-probe.preferred-width;
+    private property <length> match-label-w: max(
+        match-text-probe.preferred-width,
+        match-path-probe.preferred-width
+    );
+    private property <length> anchor-x: conditions-panel.absolute-position.x - root.absolute-position.x
+        + 78px + root.match-label-w;
     private property <length> anchor-w: max(
         120px,
-        type-box.width - 152px - match-path-probe.preferred-width
+        conditions-panel.width - (root.has-scroll ? 142px : 132px) - root.match-label-w
     );
-    private property <length> anchor-top: type-box.absolute-position.y - root.absolute-position.y
-        + type-box.height + 12px + root.list-scroll-y + max(0, root.path-open) * 48px + 3px;
-    private property <length> anchor-bottom: self.anchor-top + 34px + 4px;
+    private property <length> anchor-top: conditions-panel.absolute-position.y - root.absolute-position.y
+        + 10px + root.list-scroll-y + max(0, root.path-open) * 44px + 3px;
+    private property <length> anchor-bottom: self.anchor-top + 32px + 4px;
     private property <length> dropdown-h: max(
         46px,
         Math.min(220px, 14px + root.path-tree.length * 33px)
@@ -181,7 +283,7 @@ export component RuleDialog inherits Rectangle {
         width: 100%;
         height: 100%;
         background: #000000;
-        opacity: 0.45;
+        opacity: 0.52;
 
         TouchArea {
             width: 100%;
@@ -190,14 +292,23 @@ export component RuleDialog inherits Rectangle {
     }
 
     card := Rectangle {
-        width: min(700px, parent.width - 32px);
+        width: min(680px, parent.width - 32px);
         height: card-layout.preferred-height;
         x: (parent.width - self.width) / 2;
         y: max(16px, (parent.height - self.height) / 2);
         background: Theme.input-bg;
-        border-radius: 10px;
+        border-radius: 12px;
         border-width: 1px;
         border-color: Theme.card-border;
+        drop-shadow-blur: 28px;
+        drop-shadow-offset-y: 10px;
+        drop-shadow-color: #00000080;
+
+        match-text-probe := Text {
+            visible: false;
+            text: I18n.rule_match_text;
+            font-size: 12px;
+        }
 
         match-path-probe := Text {
             visible: false;
@@ -209,46 +320,74 @@ export component RuleDialog inherits Rectangle {
             padding-left: 22px;
             padding-right: 22px;
             padding-top: 18px;
-            padding-bottom: 18px;
+            padding-bottom: 20px;
             spacing: 12px;
             alignment: start;
 
+            // ── 1. 弹窗标题栏 ──────────────────────────────────────────
             HorizontalLayout {
-                height: 32px;
-                spacing: 14px;
+                height: 28px;
+                spacing: 10px;
                 cross-axis-alignment: center;
 
                 Text {
+                    horizontal-stretch: 1;
                     text: edit-mode ? I18n.rule_dialog_edit : I18n.rule_dialog_new;
                     color: Theme.text;
-                    font-size: 16px;
+                    font-size: 15.5px;
                     font-weight: 600;
                     vertical-alignment: center;
                 }
 
-                Rectangle {
-                    horizontal-stretch: 1;
-                    height: 32px;
-                    border-radius: 6px;
+                CloseButton {
+                    clicked => { root.cancel(); }
+                }
+            }
+
+            // ── 2. 规则名称 & 所属分组（并排两栏，内置图标区分字段）──────
+            HorizontalLayout {
+                height: 34px;
+                spacing: 10px;
+
+                name-box := Rectangle {
+                    horizontal-stretch: 3;
+                    height: 34px;
+                    border-radius: 7px;
                     background: Theme.bg;
                     border-width: 1px;
                     border-color: name-input.has-focus ? Theme.accent : Theme.card-border;
+                    animate border-color { duration: 100ms; easing: ease-out; }
+
+                    Path {
+                        x: 11px;
+                        y: (parent.height - self.height) / 2;
+                        width: 13px;
+                        height: 13px;
+                        viewbox-width: 16;
+                        viewbox-height: 16;
+                        stroke: name-input.has-focus ? Theme.accent : Theme.text-dim;
+                        stroke-width: 1.3px;
+                        stroke-line-cap: round;
+                        stroke-line-join: round;
+                        fill: transparent;
+                        commands: "M 2.8 8.2 L 2.8 2.8 L 8.2 2.8 L 13.5 8.1 L 8.1 13.5 Z M 5.6 5.6 L 6.0 6.0";
+                    }
 
                     if (root.rule-name == "") : Text {
-                        x: 10px;
-                        width: parent.width - 20px;
+                        x: 31px;
+                        width: parent.width - 41px;
                         height: 100%;
                         text: I18n.rule_name;
-                        color: Theme.text-dim;
+                        color: Theme.text-disabled;
                         font-size: 12.5px;
                         vertical-alignment: center;
                         overflow: elide;
                     }
 
                     name-input := SingleLineEdit {
-                        x: 10px;
+                        x: 31px;
                         y: 0px;
-                        width: parent.width - 20px;
+                        width: parent.width - 41px;
                         height: 100%;
                         text <=> root.rule-name;
                         font-size: 12.5px;
@@ -260,359 +399,420 @@ export component RuleDialog inherits Rectangle {
                     }
                 }
 
-                CloseButton {
-                    clicked => { root.cancel(); }
-                }
-            }
+                // 分组：留空 = 不分组；右侧箭头列出已有分组。
+                group-box := Rectangle {
+                    horizontal-stretch: 2;
+                    height: 34px;
+                    border-radius: 7px;
+                    background: Theme.bg;
+                    border-width: 1px;
+                    border-color: group-input.has-focus || root.group-open
+                        ? Theme.accent
+                        : Theme.card-border;
+                    animate border-color { duration: 100ms; easing: ease-out; }
 
-            // 分组：留空 = 不分组；右侧箭头列出已有分组。
-            group-box := Rectangle {
-                height: 32px;
-                border-radius: 6px;
-                background: Theme.bg;
-                border-width: 1px;
-                border-color: group-input.has-focus || root.group-open
-                    ? Theme.accent
-                    : Theme.card-border;
+                    Path {
+                        x: 11px;
+                        y: (parent.height - self.height) / 2;
+                        width: 13px;
+                        height: 13px;
+                        viewbox-width: 16;
+                        viewbox-height: 16;
+                        stroke: (group-input.has-focus || root.group-open) ? Theme.accent : Theme.text-dim;
+                        stroke-width: 1.3px;
+                        stroke-line-cap: round;
+                        stroke-line-join: round;
+                        fill: transparent;
+                        commands: "M 2.2 4.2 L 2.2 12.5 L 13.8 12.5 L 13.8 5.8 L 8.2 5.8 L 6.6 4.2 Z";
+                    }
 
-                group-input := SingleLineEdit {
-                    mouse-pressed: root.mouse-pressed;
-                    x: 10px;
-                    width: parent.width - 36px;
-                    height: parent.height;
-                    text <=> root.rule-group;
-                    font-size: 12.5px;
-                    text-color: Theme.text;
-                    selection-background: Theme.accent;
-                    selection-foreground: Theme.accent-text;
-                    text-changed(text) => { root.group-changed(text); }
-                }
-
-                if (root.rule-group == "" && !group-input.has-focus) : Text {
-                    x: 10px;
-                    width: parent.width - 36px;
-                    height: parent.height;
-                    text: I18n.rule_group_hint;
-                    font-size: 12.5px;
-                    color: Theme.text-disabled;
-                    vertical-alignment: center;
-                    overflow: elide;
-                }
-
-                Rectangle {
-                    x: parent.width - 26px;
-                    width: 22px;
-                    height: 100%;
-                    background: transparent;
-
-                    Text {
-                        text: root.group-open ? "▲" : "▼";
-                        color: Theme.text-dim;
-                        font-size: 8px;
-                        font-family: Theme.symbol-font-family;
-                        width: 100%;
-                        height: 100%;
-                        horizontal-alignment: center;
+                    if (root.rule-group == "" && !group-input.has-focus) : Text {
+                        x: 31px;
+                        width: parent.width - 59px;
+                        height: parent.height;
+                        text: I18n.rule_group_hint;
+                        font-size: 12.5px;
+                        color: Theme.text-disabled;
                         vertical-alignment: center;
+                        overflow: elide;
                     }
 
-                    TouchArea {
-                        width: 100%;
+                    group-input := SingleLineEdit {
+                        mouse-pressed: root.mouse-pressed;
+                        x: 31px;
+                        width: parent.width - 59px;
+                        height: parent.height;
+                        text <=> root.rule-group;
+                        font-size: 12.5px;
+                        text-color: Theme.text;
+                        selection-background: Theme.accent;
+                        selection-foreground: Theme.accent-text;
+                        text-changed(text) => { root.group-changed(text); }
+                    }
+
+                    Rectangle {
+                        x: parent.width - 26px;
+                        width: 24px;
                         height: 100%;
-                        clicked => { root.group-open = !root.group-open; }
+                        background: transparent;
+
+                        DropdownChevron {
+                            x: (parent.width - self.width) / 2;
+                            open: root.group-open;
+                            active: group-ta.has-hover;
+                        }
+
+                        group-ta := TouchArea {
+                            width: 100%;
+                            height: 100%;
+                            clicked => { root.group-open = !root.group-open; }
+                        }
                     }
                 }
             }
 
-            type-box := Rectangle {
+            // ── 3. 克制内敛的规则说明条 ─────────────────────────────────
+            Rectangle {
                 height: type-layout.preferred-height;
-                border-radius: 7px;
-                background: #1d2a36;
+                border-radius: 8px;
+                background: #ffffff04;
                 border-width: 1px;
-                border-color: #2d4356;
+                border-color: Theme.card-border;
 
                 type-layout := VerticalLayout {
-                    padding-left: 14px;
-                    padding-right: 14px;
-                    padding-top: 10px;
-                    padding-bottom: 10px;
-                    spacing: 5px;
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    padding-top: 9px;
+                    padding-bottom: 9px;
+                    spacing: 4px;
 
-                    Text {
-                        text: I18n.rule_type_title;
-                        color: Theme.text;
-                        font-size: 14px;
-                        font-weight: 600;
+                    HorizontalLayout {
+                        spacing: 7px;
+                        cross-axis-alignment: center;
+
+                        Rectangle {
+                            width: 14px;
+                            height: 14px;
+                            border-radius: 7px;
+                            border-width: 1.2px;
+                            border-color: Theme.accent.transparentize(0.35);
+
+                            Path {
+                                width: 100%;
+                                height: 100%;
+                                viewbox-width: 14;
+                                viewbox-height: 14;
+                                stroke: Theme.accent;
+                                stroke-width: 1.4px;
+                                stroke-line-cap: round;
+                                commands: "M 7 4.0 L 7 4.3 M 7 6.4 L 7 10.0";
+                            }
+                        }
+
+                        Text {
+                            text: I18n.rule_type_title;
+                            color: Theme.text;
+                            font-size: 12px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
                     }
 
-                    type-text := Text {
+                    Text {
                         text: I18n.rule_type_name_line + "\n" + I18n.rule_type_path_line;
-                        color: Theme.text;
-                        font-size: 12.5px;
+                        color: Theme.text-dim;
+                        font-size: 11.5px;
                         wrap: word-wrap;
                     }
                 }
             }
+            // ── 4. 条件列表与操作卡片 ───────────────────────────────────
+            conditions-panel := Rectangle {
+                width: 100%;
+                height: conditions-layout.preferred-height;
+                border-radius: 8px;
+                background: Theme.bg.transparentize(0.2);
+                border-width: 1px;
+                border-color: Theme.card-border;
 
-            if (root.conditions.length == 0 && root.manual-count == 0) : Text {
-                height: 28px;
-                text: I18n.rule_no_conditions;
-                color: Theme.text-dim;
-                font-size: 12px;
-                vertical-alignment: center;
-            }
+                conditions-layout := VerticalLayout {
+                    padding: 10px;
+                    spacing: 10px;
 
-            if (root.conditions.length > 0) : conditions-scroll := ScrollView {
-                height: Math.min(240px, root.conditions.length * 48px - 8px);
-                width: parent.width - 28px;
-                content-width: self.visible-width;
+                    if (root.conditions.length == 0 && root.manual-count == 0) : Text {
+                        height: 28px;
+                        text: I18n.rule_no_conditions;
+                        color: Theme.text-dim;
+                        font-size: 12px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
 
-                init => { root.list-scroll-y = 0px; }
-                changed content-y => { root.list-scroll-y = self.content-y; }
+                    if (root.conditions.length > 0) : Rectangle {
+                        width: 100%;
+                        height: Math.min(214px, root.conditions.length * 44px - 6px);
+                        background: transparent;
 
-                VerticalLayout {
-                    width: 100%;
-                    padding-right: 16px;
-                    spacing: 8px;
+                        conditions-scroll := ScrollView {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width + 6px;
+                            height: 100%;
+                            content-width: self.visible-width;
 
-                    for cond in root.conditions : Rectangle {
-                        height: 40px;
+                            init => {
+                                root.list-scroll-y = 0px;
+                                root.has-scroll = self.content-height > self.visible-height;
+                            }
+                            changed content-y => { root.list-scroll-y = self.content-y; }
+                            changed content-height => {
+                                root.has-scroll = self.content-height > self.visible-height;
+                            }
+                            changed visible-height => {
+                                root.has-scroll = self.content-height > self.visible-height;
+                            }
 
-                        HorizontalLayout {
-                            width: 100%;
-                            height: 40px;
-                            spacing: 8px;
-                            cross-axis-alignment: center;
+                            VerticalLayout {
+                                width: 100%;
+                                padding-right: root.has-scroll ? 16px : 6px;
+                                spacing: 6px;
 
-                            Rectangle {
-                                width: 44px;
-                                height: 24px;
-                                border-radius: 4px;
-                                background: cond.kind == 0 ? #273747 : #22372d;
+                                for cond in root.conditions : Rectangle {
+                                    height: 38px;
+                                    border-radius: 6px;
+                                    background: #ffffff05;
 
-                                Text {
-                                    width: 100%;
-                                    height: 100%;
-                                    text: cond.kind == 0 ? I18n.rule_kind_name : I18n.rule_kind_path;
-                                    color: cond.kind == 0 ? #79b8e8 : #79c78d;
-                                    font-size: 12px;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
+                                    HorizontalLayout {
+                                        width: 100%;
+                                        height: 100%;
+                                        padding-left: 8px;
+                                        padding-right: 6px;
+                                        spacing: 8px;
+                                        cross-axis-alignment: center;
+
+                                        Rectangle {
+                                            width: 44px;
+                                            height: 22px;
+                                            border-radius: 5px;
+                                            border-width: 1px;
+                                            border-color: cond.kind == 0 ? #79b8e838 : #79c78d38;
+                                            background: cond.kind == 0 ? #79b8e816 : #79c78d16;
+
+                                            Text {
+                                                width: 100%;
+                                                height: 100%;
+                                                text: cond.kind == 0 ? I18n.rule_kind_name : I18n.rule_kind_path;
+                                                color: cond.kind == 0 ? #79b8e8 : #79c78d;
+                                                font-size: 11.5px;
+                                                font-weight: 500;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+
+                                        Text {
+                                            width: root.match-label-w;
+                                            text: cond.kind == 0 ? I18n.rule_match_text : I18n.rule_match_path;
+                                            color: Theme.text-dim;
+                                            font-size: 12px;
+                                            vertical-alignment: center;
+                                        }
+
+                                        if (cond.kind == 0) : Rectangle {
+                                            horizontal-stretch: 1;
+                                            height: 32px;
+                                            border-radius: 6px;
+                                            background: Theme.input-bg;
+                                            border-width: 1px;
+                                            border-color: cond-input.has-focus ? Theme.accent : Theme.card-border;
+                                            animate border-color { duration: 100ms; easing: ease-out; }
+
+                                            cond-input := SingleLineEdit {
+                                                x: 10px;
+                                                y: 0px;
+                                                width: parent.width - 20px;
+                                                height: 100%;
+                                                text: cond.value;
+                                                font-size: 12.5px;
+                                                text-color: Theme.text;
+                                                selection-background: Theme.accent;
+                                                selection-foreground: Theme.accent-text;
+                                                mouse-pressed: root.mouse-pressed;
+                                                text-changed(text) => { root.condition-text(cond.index, text); }
+                                            }
+                                        }
+
+                                        if (cond.kind == 1) : Rectangle {
+                                            horizontal-stretch: 1;
+                                            height: 32px;
+                                            border-radius: 6px;
+                                            background: root.path-open == cond.index ? Theme.hover-bg : Theme.input-bg;
+                                            border-width: 1px;
+                                            border-color: root.path-open == cond.index ? Theme.accent : Theme.card-border;
+                                            animate border-color, background { duration: 100ms; easing: ease-out; }
+
+                                            Text {
+                                                x: 10px;
+                                                width: parent.width - 36px;
+                                                height: 100%;
+                                                text: cond.value == "" ? I18n.rule_pick_path : cond.value;
+                                                color: cond.value == "" ? Theme.text-disabled : Theme.text;
+                                                font-size: 12.5px;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+
+                                            DropdownChevron {
+                                                x: parent.width - 22px;
+                                                open: root.path-open == cond.index;
+                                                active: path-ta.has-hover;
+                                            }
+
+                                            path-ta := TouchArea {
+                                                width: 100%;
+                                                height: 100%;
+                                                clicked => { root.path-open-requested(cond.index); }
+                                            }
+                                        }
+
+                                        TrashButton {
+                                            clicked => { root.condition-remove(cond.index); }
+                                        }
+                                    }
                                 }
                             }
 
-                            Text {
-                                text: cond.kind == 0 ? I18n.rule_match_text : I18n.rule_match_path;
-                                color: Theme.text-dim;
+                        Timer {
+                            interval: 30ms;
+                            running: root.scroll-pending;
+                            triggered => {
+                                root.scroll-pending = false;
+                                conditions-scroll.content-y =
+                                    -max(0px, conditions-scroll.content-height - conditions-scroll.height);
+                                root.list-scroll-y = conditions-scroll.content-y;
+                            }
+                        }
+                        }
+                    }
+
+                    Rectangle {
+                        height: 1px;
+                        background: Theme.card-border;
+                    }
+
+                    HorizontalLayout {
+                        height: 30px;
+                        spacing: 8px;
+                        cross-axis-alignment: center;
+
+                        KindSegmented {
+                            current: root.new-kind;
+                            left-text: I18n.rule_type_name;
+                            right-text: I18n.rule_type_path;
+                            picked(k) => { root.kind-changed(k); }
+                        }
+
+                        Rectangle {
+                            width: add-lbl.preferred-width + 24px;
+                            height: 30px;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: add-ta.has-hover
+                                ? Theme.accent
+                                : Theme.accent.transparentize(0.5);
+                            background: add-ta.has-hover
+                                ? Theme.accent.transparentize(0.75)
+                                : Theme.accent.transparentize(0.88);
+                            animate background, border-color { duration: 100ms; easing: ease-out; }
+
+                            add-lbl := Text {
+                                width: 100%;
+                                height: 100%;
+                                text: "+ " + I18n.rule_add;
+                                color: #ffffff;
                                 font-size: 12px;
+                                font-weight: 500;
+                                horizontal-alignment: center;
                                 vertical-alignment: center;
                             }
 
-                            if (cond.kind == 0) : Rectangle {
-                                horizontal-stretch: 1;
-                                height: 34px;
-                                border-radius: 6px;
-                                background: Theme.bg;
-                                border-width: 1px;
-                                border-color: cond-input.has-focus ? Theme.accent : Theme.card-border;
+                            add-ta := TouchArea {
+                                width: 100%;
+                                height: 100%;
+                                clicked => { root.condition-add(); }
+                            }
+                        }
 
-                                cond-input := SingleLineEdit {
-                                    x: 10px;
-                                    y: 0px;
-                                    width: parent.width - 20px;
-                                    height: 100%;
-                                    text: cond.value;
-                                    font-size: 12.5px;
-                                    text-color: Theme.text;
-                                    selection-background: Theme.accent;
-                                    selection-foreground: Theme.accent-text;
-                                    mouse-pressed: root.mouse-pressed;
-                                    text-changed(text) => { root.condition-text(cond.index, text); }
-                                }
+                        Rectangle { horizontal-stretch: 1; background: transparent; }
+
+                        Rectangle {
+                            width: vars-text.preferred-width + 24px;
+                            height: 30px;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: vars-ta.has-hover ? Theme.accent : Theme.card-border;
+                            background: vars-ta.has-hover ? Theme.hover-bg : transparent;
+                            animate background, border-color { duration: 100ms; easing: ease-out; }
+
+                            vars-text := Text {
+                                width: 100%;
+                                height: 100%;
+                                text: I18n.rule_add_vars(root.manual-count);
+                                color: vars-ta.has-hover ? #ffffff : Theme.text;
+                                font-size: 12px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
                             }
 
-                            if (cond.kind == 1) : Rectangle {
-                                horizontal-stretch: 1;
-                                height: 34px;
-                                border-radius: 6px;
-                                background: root.path-open == cond.index ? Theme.input-bg : Theme.bg;
-                                border-width: 1px;
-                                border-color: root.path-open == cond.index ? Theme.accent : Theme.card-border;
-
-                                Text {
-                                    x: 10px;
-                                    width: parent.width - 38px;
-                                    height: 100%;
-                                    text: cond.value == "" ? I18n.rule_pick_path : cond.value;
-                                    color: cond.value == "" ? Theme.text-dim : Theme.text;
-                                    font-size: 12.5px;
-                                    vertical-alignment: center;
-                                    overflow: elide;
-                                }
-
-                                Text {
-                                    x: parent.width - 22px;
-                                    width: 14px;
-                                    height: 100%;
-                                    text: root.path-open == cond.index ? "▲" : "▼";
-                                    color: root.path-open == cond.index ? Theme.accent : Theme.text-dim;
-                                    font-size: 9px;
-                                    font-family: Theme.symbol-font-family;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
-                                }
-
-                                TouchArea {
-                                    width: 100%;
-                                    height: 100%;
-                                    clicked => { root.path-open-requested(cond.index); }
-                                }
-                            }
-
-                            Rectangle {
-                                width: 84px;
-                                height: 30px;
-                                border-radius: 5px;
-                                border-width: 1px;
-                                border-color: remove-ta.has-hover ? Theme.close-hover : Theme.card-border;
-                                background: remove-ta.has-hover ? Theme.close-hover : transparent;
-
-                                Text {
-                                    width: 100%;
-                                    height: 100%;
-                                    text: I18n.rule_remove;
-                                    color: remove-ta.has-hover ? #ffffff : Theme.text;
-                                    font-size: 12px;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
-                                }
-
-                                remove-ta := TouchArea {
-                                    width: 100%;
-                                    height: 100%;
-                                    clicked => { root.condition-remove(cond.index); }
-                                }
+                            vars-ta := TouchArea {
+                                width: 100%;
+                                height: 100%;
+                                clicked => { root.add-vars(); }
                             }
                         }
                     }
                 }
+            }
 
-                Timer {
-                    interval: 30ms;
-                    running: root.scroll-pending;
-                    triggered => {
-                        root.scroll-pending = false;
-                        conditions-scroll.content-y =
-                            -max(0px, conditions-scroll.content-height - conditions-scroll.height);
-                        root.list-scroll-y = conditions-scroll.content-y;
-                    }
+            if (root.error-code != 0) : Rectangle {
+                height: err-txt.preferred-height + 12px;
+                border-radius: 6px;
+                background: Theme.danger.transparentize(0.9);
+                border-width: 1px;
+                border-color: Theme.danger.transparentize(0.55);
+
+                err-txt := Text {
+                    x: 10px;
+                    y: 6px;
+                    width: parent.width - 20px;
+                    text: root.error-code == 1
+                        ? I18n.rule_err_name
+                        : (root.error-code == 2
+                            ? I18n.rule_err_empty
+                            : (root.error-code == 3
+                                ? I18n.rule_err_condition
+                                : (root.error-code == 4
+                                    ? I18n.rule_err_dup
+                                    : I18n.rule_err_path)));
+                    color: Theme.danger;
+                    font-size: 12px;
+                    wrap: word-wrap;
                 }
             }
 
+            // ── 5. 底部按钮区（删除居左防误触，取消/保存居右）──────────
             HorizontalLayout {
                 height: 32px;
                 spacing: 10px;
                 cross-axis-alignment: center;
-
-                Rectangle {
-                    width: 116px;
-                    height: 30px;
-                    border-radius: 5px;
-                    border-width: 1px;
-                    border-color: add-ta.has-hover ? Theme.accent : Theme.card-border;
-                    background: add-ta.has-hover ? Theme.hover-bg : transparent;
-
-                    Text {
-                        width: 100%;
-                        height: 100%;
-                        text: "+  " + I18n.rule_add;
-                        color: Theme.text;
-                        font-size: 12.5px;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-
-                    add-ta := TouchArea {
-                        width: 100%;
-                        height: 100%;
-                        clicked => { root.condition-add(); }
-                    }
-                }
-
-                Text {
-                    text: I18n.rule_choose_kind;
-                    color: Theme.text-dim;
-                    font-size: 12.5px;
-                    vertical-alignment: center;
-                }
-
-                KindRadio {
-                    current: root.new-kind;
-                    value: 0;
-                    text: I18n.rule_type_name;
-                    picked => { root.kind-changed(0); }
-                }
-
-                KindRadio {
-                    current: root.new-kind;
-                    value: 1;
-                    text: I18n.rule_type_path;
-                    picked => { root.kind-changed(1); }
-                }
-
-                Rectangle { horizontal-stretch: 1; background: transparent; }
-
-                Rectangle {
-                    width: vars-text.preferred-width + 26px;
-                    height: 30px;
-                    border-radius: 5px;
-                    border-width: 1px;
-                    border-color: vars-ta.has-hover ? Theme.accent : Theme.card-border;
-                    background: vars-ta.has-hover ? Theme.hover-bg : transparent;
-
-                    vars-text := Text {
-                        width: 100%;
-                        height: 100%;
-                        text: I18n.rule_add_vars(root.manual-count);
-                        color: Theme.text;
-                        font-size: 12.5px;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-
-                    vars-ta := TouchArea {
-                        width: 100%;
-                        height: 100%;
-                        clicked => { root.add-vars(); }
-                    }
-                }
-            }
-
-            if (root.error-code != 0) : Text {
-                text: root.error-code == 1
-                    ? I18n.rule_err_name
-                    : (root.error-code == 2
-                        ? I18n.rule_err_empty
-                        : (root.error-code == 3
-                            ? I18n.rule_err_condition
-                            : (root.error-code == 4
-                                ? I18n.rule_err_dup
-                                : I18n.rule_err_path)));
-                color: Theme.danger;
-                font-size: 12px;
-                wrap: word-wrap;
-            }
-
-            HorizontalLayout {
-                height: 34px;
-                spacing: 12px;
-                alignment: end;
 
                 if (root.edit-mode) : DialogButton {
                     text: I18n.delete;
                     danger: true;
                     clicked => { root.delete(); }
                 }
+
+                Rectangle { horizontal-stretch: 1; background: transparent; }
 
                 DialogButton {
                     text: I18n.cancel;
@@ -681,6 +881,7 @@ export component RuleDialog inherits Rectangle {
 
                         Rectangle {
                             height: 30px;
+                            border-radius: 5px;
                             background: none-ta.has-hover
                                 ? Theme.hover-bg
                                 : (root.rule-group == "" ? Theme.accent-soft : transparent);
@@ -710,6 +911,7 @@ export component RuleDialog inherits Rectangle {
 
                         for opt in root.group-options : Rectangle {
                             height: 30px;
+                            border-radius: 5px;
                             background: opt-ta.has-hover
                                 ? Theme.hover-bg
                                 : (root.rule-group == opt ? Theme.accent-soft : transparent);

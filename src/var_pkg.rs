@@ -9,9 +9,6 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-/// 包分类与预览规则版本；改动后旧缓存会按需重扫。
-pub(crate) const META_REV: u8 = 3;
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum VarKind {
     Scene,
@@ -82,9 +79,6 @@ pub struct VarPackage {
     #[serde(default)]
     pub creator_pinyin: crate::search::PinyinFields,
     pub preview: Option<Preview>,
-    /// 元数据提取规则版本；旧缓存需要重新扫描一次。
-    #[serde(default)]
-    pub meta_rev: u8,
     /// 缩略图缓存键：路径 + 大小 + 修改时间。
     pub key: u64,
 }
@@ -155,21 +149,13 @@ fn load_package(path: &Path, cache: &std::collections::HashMap<u64, VarPackage>)
     let (key, meta) = cache_key_parts(path);
     match cache.get(&key) {
         // 旧缓存没有修改时间 / 拼音：重新补齐后再用。
-        // 旧缓存可能缺少服饰预览，或仍是旧的粗分类；只重扫受影响的包。
-        Some(pkg) if pkg.modified.is_some() && !needs_meta_refresh(pkg) => {
+        Some(pkg) if pkg.modified.is_some() => {
             let mut pkg = pkg.clone();
             pkg.ensure_pinyin();
             pkg
         }
         _ => inspect_file_with(path, key, meta),
     }
-}
-
-/// 旧版只区分场景/人物/服饰/插件/资源；发型和外观都被归进了资源。
-/// 只重扫可能受新规则影响的旧“资产/服装/其它”缓存，场景和人物不用重复读 zip。
-pub(crate) fn needs_meta_refresh(pkg: &VarPackage) -> bool {
-    pkg.meta_rev < META_REV
-        && matches!(pkg.kind, VarKind::Asset | VarKind::Clothing | VarKind::Other)
 }
 
 fn collect_vars(
@@ -294,7 +280,6 @@ fn inspect_file_with(
         pinyin,
         creator_pinyin,
         preview,
-        meta_rev: META_REV,
         key,
     }
 }
@@ -395,11 +380,13 @@ fn classify_and_preview<R: Read + std::io::Seek>(
         VarKind::Hair
     } else if has_clothing {
         VarKind::Clothing
-    } else if has_plugin || (has_addon && !has_saves && !has_custom) {
-        VarKind::Plugin
     } else if has_appearance {
         VarKind::Appearance
-    } else if has_asset || has_custom || has_saves {
+    } else if has_asset {
+        VarKind::Asset
+    } else if has_plugin || (has_addon && !has_saves && !has_custom) {
+        VarKind::Plugin
+    } else if has_custom || has_saves {
         VarKind::Asset
     } else {
         VarKind::Other

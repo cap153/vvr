@@ -222,16 +222,16 @@ export component VarPicker inherits Rectangle {
                         content-width: self.visible-width;
 
                         property <length> grid-width: self.width - 29px;
-                        property <int> cols: Math.max(1, Math.floor((self.grid-width - 32px) / 200px));
-                        property <length> card-w: Math.max(140px, (self.grid-width - 32px - (self.cols - 1) * 14px) / self.cols);
+                        property <int> cols: Math.max(1, Math.floor((self.grid-width - 32px - 4px) / 170px));
+                        property <length> card-w: Math.max(130px, (self.grid-width - 32px - (self.cols - 1) * 12px) / self.cols);
 
                         GridLayout {
                             width: picker-scroll.grid-width;
                             padding-left: 16px;
                             padding-right: 16px;
                             padding-bottom: 16px;
-                            padding-top: 0px;
-                            spacing: 14px;
+                            padding-top: 6px;
+                            spacing: 12px;
 
                             for card[i] in root.cards : VarCardView {
                                 row: i / picker-scroll.cols;

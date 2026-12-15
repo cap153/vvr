@@ -47,16 +47,28 @@ component CardIconButton inherits Rectangle {
 
 component LibraryCard inherits Rectangle {
     in property <LibraryRow> lib;
+    in property <int> card-index: 0;
     callback cover-clicked();
     callback open-clicked();
     callback edit-clicked();
     callback delete-clicked();
+    callback text-hover(index: int, part: int, x: length, y: length, w: length, h: length, show: bool);
 
     private property <bool> card-hovered:
-        cover-ta.has-hover || open-btn.hovered || edit-btn.hovered || del-btn.hovered;
+        cover-ta.has-hover
+        || name-ta.has-hover
+        || path-ta.has-hover
+        || open-btn.hovered
+        || edit-btn.hovered
+        || del-btn.hovered;
+    private property <bool> name-overflow: name-measure.preferred-width > name-text.width + 1px;
+    private property <bool> path-overflow: path-measure.preferred-width > path-text.width + 1px;
 
-    border-radius: 12px;
+    border-radius: 6px;
     background: Theme.card-bg;
+    z: root.card-hovered ? 10 : 0;
+    transform-scale: root.card-hovered ? 1.03 : 1.0;
+    animate transform-scale { duration: 220ms; easing: ease-out; }
     drop-shadow-blur: root.card-hovered ? 18px : 8px;
     drop-shadow-color: root.card-hovered ? #00000080 : #00000038;
     drop-shadow-offset-y: root.card-hovered ? 4px : 2px;
@@ -65,7 +77,7 @@ component LibraryCard inherits Rectangle {
     Rectangle {
         width: 100%;
         height: 100%;
-        border-radius: 12px;
+        border-radius: 6px;
         clip: true;
         background: #14141a;
 
@@ -135,6 +147,25 @@ component LibraryCard inherits Rectangle {
             );
         }
 
+        // 悬停时从左上向右下掠过的斜向镜面扫光。
+        Rectangle {
+            x: root.card-hovered ? parent.width : -self.width;
+            y: 0px;
+            width: parent.width * 1.6;
+            height: parent.height;
+            opacity: root.card-hovered ? 1.0 : 0.0;
+            background: @linear-gradient(
+                118deg,
+                rgba(255, 255, 255, 0.00) 22%,
+                rgba(255, 255, 255, 0.05) 36%,
+                rgba(255, 255, 255, 0.25) 47%,
+                rgba(255, 255, 255, 0.06) 56%,
+                rgba(255, 255, 255, 0.14) 61%,
+                rgba(255, 255, 255, 0.00) 74%
+            );
+            animate x { duration: root.card-hovered ? 850ms : 0ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+        }
+
         cover-ta := TouchArea {
             width: 100%;
             height: 100%;
@@ -179,15 +210,41 @@ component LibraryCard inherits Rectangle {
             HorizontalLayout {
                 spacing: 8px;
 
-                Text {
+                name-box := Rectangle {
                     min-width: 0px;
                     horizontal-stretch: 1;
-                    text: root.lib.name;
-                    color: #ffffff;
-                    font-size: 15.5px;
-                    font-weight: 700;
-                    vertical-alignment: center;
-                    overflow: elide;
+                    height: 20px;
+                    background: transparent;
+
+                    name-text := Text {
+                        width: 100%;
+                        height: 100%;
+                        text: root.lib.name;
+                        color: #ffffff;
+                        font-size: 15.5px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    name-ta := TouchArea {
+                        width: 100%;
+                        height: 100%;
+
+                        changed has-hover => {
+                            let show = self.has-hover && root.name-overflow;
+                            root.text-hover(
+                                root.card-index,
+                                0,
+                                name-box.absolute-position.x,
+                                name-box.absolute-position.y,
+                                name-box.width,
+                                name-box.height,
+                                show
+                            );
+                        }
+                        clicked => { root.cover-clicked(); }
+                    }
                 }
 
                 // 独立的包数量/状态磨砂胶囊徽章。
@@ -224,12 +281,38 @@ component LibraryCard inherits Rectangle {
                 }
             }
 
-            Text {
-                min-width: 0px;
-                text: root.lib.path;
-                color: #ffffff96;
-                font-size: 11px;
-                overflow: elide;
+            path-box := Rectangle {
+                height: 14px;
+                background: transparent;
+
+                path-text := Text {
+                    width: 100%;
+                    height: 100%;
+                    text: root.lib.path;
+                    color: #ffffff96;
+                    font-size: 11px;
+                    overflow: elide;
+                    vertical-alignment: center;
+                }
+
+                path-ta := TouchArea {
+                    width: 100%;
+                    height: 100%;
+
+                    changed has-hover => {
+                        let show = self.has-hover && root.path-overflow;
+                        root.text-hover(
+                            root.card-index,
+                            1,
+                            path-box.absolute-position.x,
+                            path-box.absolute-position.y,
+                            path-box.width,
+                            path-box.height,
+                            show
+                        );
+                    }
+                    clicked => { root.cover-clicked(); }
+                }
             }
         }
     }
@@ -238,13 +321,28 @@ component LibraryCard inherits Rectangle {
     Rectangle {
         width: 100%;
         height: 100%;
-        border-radius: 12px;
+        border-radius: 6px;
         border-width: 1px;
         border-color: root.lib.missing
             ? (root.card-hovered ? Theme.danger : Theme.danger.transparentize(0.45))
             : (root.card-hovered ? Theme.accent.transparentize(0.2) : #ffffff14);
         background: transparent;
         animate border-color { duration: 140ms; easing: ease-out; }
+    }
+
+    name-measure := Text {
+        visible: false;
+        text: root.lib.name;
+        font-size: 15.5px;
+        font-weight: 700;
+        wrap: no-wrap;
+    }
+
+    path-measure := Text {
+        visible: false;
+        text: root.lib.path;
+        font-size: 11px;
+        wrap: no-wrap;
     }
 }
 
@@ -440,6 +538,7 @@ export component LibraryPage inherits Rectangle {
 
     private property <string> launch-tip: "";
     private property <length> launch-tip-x: 0px;
+    private property <string> tip-owner: "";
 
     callback add-library();
     callback edit-library(index: int);
@@ -449,6 +548,33 @@ export component LibraryPage inherits Rectangle {
     callback launch-game(mode: int);
     callback open-game-settings();
     callback add-game();
+    callback text-hover(index: int, part: int, x: length, y: length, w: length, h: length, show: bool);
+    callback tooltip(owner: string, text: string, x: length, y: length, w: length, h: length, show: bool);
+
+    changed libraries => {
+        root.tip-owner = "";
+    }
+
+    text-hover(index, part, x, y, w, h, show) => {
+        if (index >= 0 && index < root.libraries.length) {
+            let owner = (part == 0 ? "lib-name:" : "lib-path:") + root.libraries[index].path;
+            if (show) {
+                root.tip-owner = owner;
+                root.tooltip(
+                    owner,
+                    part == 0 ? root.libraries[index].name : root.libraries[index].path,
+                    x,
+                    y,
+                    w,
+                    h,
+                    true
+                );
+            } else if (root.tip-owner == owner) {
+                root.tip-owner = "";
+                root.tooltip(owner, "", x, y, w, h, false);
+            }
+        }
+    }
 
     vertical-stretch: 1;
     min-height: 0px;
@@ -534,21 +660,31 @@ export component LibraryPage inherits Rectangle {
                     width: parent.width + 35px;
                     height: 100%;
                     content-width: self.visible-width;
-                    changed content-y => { root.scroll-pos = -self.content-y; }
+                    changed content-y => {
+                        root.scroll-pos = -self.content-y;
+                        if (root.tip-owner != "") {
+                            let owner = root.tip-owner;
+                            root.tip-owner = "";
+                            root.tooltip(owner, "", 0px, 0px, 0px, 0px, false);
+                        }
+                    }
                     property <int> restore-token: root.scroll-token;
                     changed restore-token => {
                         self.content-y = -root.scroll-target;
                     }
 
                     property <length> grid-width: self.width - 35px;
-                    // 正方形卡片，目标边长约 260px。
-                    property <int> lib-cols: Math.max(1, Math.floor((self.grid-width - 4px) / 260px));
-                    property <length> lib-card-w: Math.max(240px, (self.grid-width - (self.lib-cols - 1) * 14px) / self.lib-cols);
+                    // 库封面卡片的目标边长约 200px。
+                    property <int> lib-cols: Math.max(1, Math.floor((self.grid-width - 16px) / 200px));
+                    property <length> lib-card-w: Math.max(160px, (self.grid-width - 16px - (self.lib-cols - 1) * 12px) / self.lib-cols);
 
                     GridLayout {
                         width: lib-view.grid-width;
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        padding-top: 8px;
                         padding-bottom: 64px;
-                        spacing: 14px;
+                        spacing: 12px;
 
                         for lib[i] in root.libraries : LibraryCard {
                             row: i / lib-view.lib-cols;
@@ -557,6 +693,10 @@ export component LibraryPage inherits Rectangle {
                             max-width: lib-view.lib-card-w;
                             height: lib-view.lib-card-w;
                             lib: root.libraries[i];
+                            card-index: i;
+                            text-hover(index, part, x, y, w, h, show) => {
+                                root.text-hover(index, part, x, y, w, h, show);
+                            }
                             cover-clicked => { root.cover-click(i); }
                             open-clicked => { root.open-library(i); }
                             edit-clicked => { root.edit-library(i); }

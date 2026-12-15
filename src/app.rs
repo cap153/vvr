@@ -2823,20 +2823,49 @@ impl App {
         self.ui.set_rule_mode(false);
     }
 
-    /// 预设卡片：复用库卡片的尺寸与排版，只显示名字和依赖数。
+    /// 预设卡片：复用库卡片的尺寸与排版，显示分类标签、名字和依赖数。
     fn rebuild_preset_cards(self: &Rc<Self>) {
         let mut st = self.st.borrow_mut();
         st.key_index.clear();
 
-        let mut items = match st.preset_cat.as_deref() {
-            Some(ALL_PRESETS) => st.presets.values().flatten().cloned().collect(),
-            Some(key) => st.presets.get(key).cloned().unwrap_or_default(),
-            None => Vec::new(),
+        let all = st.preset_cat.as_deref() == Some(ALL_PRESETS);
+        let mut items: Vec<(usize, presets::PresetItem)> = if all {
+            presets::CATEGORIES
+                .iter()
+                .enumerate()
+                .flat_map(|(cat_idx, cat)| {
+                    st.presets
+                        .get(cat.key)
+                        .into_iter()
+                        .flatten()
+                        .cloned()
+                        .map(move |p| (cat_idx, p))
+                })
+                .collect()
+        } else {
+            st.preset_cat
+                .as_deref()
+                .and_then(|key| {
+                    presets::CATEGORIES
+                        .iter()
+                        .position(|cat| cat.key == key)
+                        .map(|cat_idx| (cat_idx, key))
+                })
+                .map(|(cat_idx, key)| {
+                    st.presets
+                        .get(key)
+                        .cloned()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|p| (cat_idx, p))
+                        .collect()
+                })
+                .unwrap_or_default()
         };
-        if st.preset_cat.as_deref() == Some(ALL_PRESETS) {
-            items.sort_by(|a, b| crate::sort::natural_cmp(&a.name, &b.name));
+        if all {
+            items.sort_by(|a, b| crate::sort::natural_cmp(&a.1.name, &b.1.name));
         }
-        st.visible = items.iter().map(|p| p.vap.clone()).collect();
+        st.visible = items.iter().map(|(_, p)| p.vap.clone()).collect();
         let page_size = st.settings.page_size.max(1) as usize;
         let page_count = items.len().div_ceil(page_size).max(1);
         if st.card_page >= page_count {
@@ -2847,9 +2876,10 @@ impl App {
         let mut cards = Vec::with_capacity(end.saturating_sub(start));
         let mut jobs = Vec::new();
 
-        for (idx, p) in items[start..end].iter().enumerate() {
+        for (idx, (cat_idx, p)) in items[start..end].iter().enumerate() {
             let cached = st.cache.get(&p.key).cloned();
             let has = cached.is_some();
+            let (r, g, b) = preset_kind_rgb(*cat_idx);
             let (tip_lines, tip_measure) =
                 build_tip_lines("", &p.name, &[], &[], true, false);
             let name_parts = text_parts(&[(p.name.clone(), false)]);
@@ -2859,7 +2889,7 @@ impl App {
                 name: p.name.clone().into(),
                 version: "".into(),
                 kind: 0,
-                badge_color: slint::Color::from_rgb_u8(0, 0, 0),
+                badge_color: slint::Color::from_rgb_u8(r, g, b),
                 selected: st.preset_selection.contains(&p.vap),
                 dependency: false,
                 has_preview: has,
@@ -2867,7 +2897,7 @@ impl App {
                 size_text: "".into(),
                 deps: p.deps.len() as i32,
                 preset: true,
-                preset_kind: -1,
+                preset_kind: *cat_idx as i32,
                 name_parts,
                 creator_parts: Default::default(),
                 tip_lines,
@@ -5992,8 +6022,8 @@ fn scan_roots(
         .values()
         .filter(|p| roots.iter().any(|r| under(&p.path, r)))
         .map(|p| {
-            // 旧版本缓存没有修改时间 / 拼音，或仍是旧的包分类/预览规则：这里补齐。
-            let mut pkg = if p.modified.is_none() || var_pkg::needs_meta_refresh(p) {
+            // 旧版本缓存没有修改时间 / 拼音：这里补齐，避免按时间排序或搜索失效。
+            let mut pkg = if p.modified.is_none() {
                 var_pkg::inspect_file(&p.path)
             } else {
                 p.clone()
@@ -7741,7 +7771,6 @@ mod tests {
                 pinyin: crate::search::pinyin_fields(name),
                 creator_pinyin: crate::search::pinyin_fields(creator),
                 preview: None,
-                meta_rev: var_pkg::META_REV,
                 key: 0,
             }
         }

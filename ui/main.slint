@@ -88,8 +88,12 @@ export component MainWindow inherits Window {
     private property <length> name-tip-ay: 0px;
     private property <length> name-tip-aw: 0px;
     private property <length> name-tip-ah: 0px;
+    private property <bool> name-tip-compact: false;
     private property <length> name-tip-w: Math.min(
-        Math.max(name-tip-measure-text.preferred-width + 18px, 160px),
+        Math.max(
+            name-tip-measure-text.preferred-width + 18px,
+            root.name-tip-compact ? 0px : 160px
+        ),
         root.width - 16px
     );
     private property <length> name-tip-h: root.name-tip-lines.length * 18px + 12px;
@@ -112,6 +116,10 @@ export component MainWindow inherits Window {
         }
     }
     changed cards => {
+        root.name-tip-lines = [];
+        root.name-tip-owner = "";
+    }
+    changed libraries => {
         root.name-tip-lines = [];
         root.name-tip-owner = "";
     }
@@ -286,7 +294,7 @@ export component MainWindow inherits Window {
                 Rectangle {
                     height: 34px;
                     border-radius: 10px;
-                    background: #15151b;
+                    background: Theme.input-bg;
                     border-width: 1px;
                     border-color: #ffffff10;
 
@@ -366,6 +374,21 @@ export component MainWindow inherits Window {
             delete-library(index) => { root.delete-library(index); }
             open-library(index) => { root.open-library(index); }
             cover-click(index) => { root.cover-click(index); }
+            tooltip(owner, text, x, y, w, h, show) => {
+                if (show) {
+                    root.name-tip-owner = owner;
+                    root.name-tip-compact = true;
+                    root.name-tip-lines = [{ parts: [{ text: text, hl: 0 }] }];
+                    root.name-tip-measure = text;
+                    root.name-tip-ax = x;
+                    root.name-tip-ay = y;
+                    root.name-tip-aw = w;
+                    root.name-tip-ah = h;
+                } else if (root.name-tip-owner == owner) {
+                    root.name-tip-lines = [];
+                    root.name-tip-owner = "";
+                }
+            }
         }
 
         // ── 预览页面 ───────────────────────────────────────────
@@ -374,9 +397,9 @@ export component MainWindow inherits Window {
             min-height: 0px;
             background: Theme.bg;
 
-            // 每格目标宽度约 200px（原 250px 的 80%），随窗口宽度自适应列数。
-            property <int> cols: Math.max(1, Math.floor((self.width - root.sidebar-width - 32px - 16px) / 200px));
-            property <length> card-w: Math.max(140px, (self.width - root.sidebar-width - 32px - (self.cols - 1) * 14px) / self.cols);
+            // 统一采用封面选择器的紧凑尺寸：每格目标宽度约 170px，间距 12px。
+            property <int> cols: Math.max(1, Math.floor((self.width - root.sidebar-width - 32px - 4px) / 170px));
+            property <length> card-w: Math.max(130px, (self.width - root.sidebar-width - 32px - (self.cols - 1) * 12px) / self.cols);
             property <int> page-now: root.page-index;
             changed page-now => { cards-scroll.content-y = 0px; }
             property <int> scroll-token: root.cards-scroll-token;
@@ -505,14 +528,14 @@ export component MainWindow inherits Window {
 
                             GridLayout {
                                 padding: 16px;
-                                spacing: 14px;
+                                spacing: 12px;
 
                                 for card[i] in root.cards : VarCardView {
                                     row: i / preview.cols;
                                     col: Math.mod(i, preview.cols);
                                     min-width: preview.card-w;
                                     max-width: preview.card-w;
-                                    height: preview.card-w + 52px;
+                                    height: preview.card-w + 48px;
                                     card: root.cards[i];
                                     card-index: i;
                                     clicked => { root.card-click(i); }
@@ -521,6 +544,7 @@ export component MainWindow inherits Window {
                                         if (idx >= 0 && idx < root.cards.length) {
                                             if (show) {
                                                 root.name-tip-owner = root.cards[idx].key;
+                                                root.name-tip-compact = false;
                                                 root.name-tip-lines = root.cards[idx].tip-lines;
                                                 root.name-tip-measure = root.cards[idx].tip-measure;
                                                 root.name-tip-ax = x;
@@ -809,7 +833,7 @@ export component MainWindow inherits Window {
     }
 
     // 悬停名称条：按 Rove 中/大/超大图标视图的文件名浮层显示完整作者/名称。
-    if (root.page == 1 && root.name-tip-lines.length > 0) : Rectangle {
+    if ((root.page == 0 || root.page == 1) && root.name-tip-lines.length > 0) : Rectangle {
         x: root.name-tip-x;
         y: root.name-tip-y;
         width: root.name-tip-w;

@@ -7,216 +7,375 @@ export component VarCardView inherits Rectangle {
     in property <int> card-index;
     /// 名称行下方的版本/大小/依赖行；选择器里可关掉。
     in property <bool> show-meta: true;
-    private property <bool> hover: false;
+
+    private property <bool> hover:
+        touch.has-hover || check-ta.has-hover || name-ta.has-hover || name-hover-ta.has-hover;
     private property <bool> name-overflow: name-measure.preferred-width > name-layout.width + 1px;
+    private property <string> kind-label:
+        (card.preset && card.preset-kind >= 0)
+            ? I18n.preset_kinds[card.preset-kind]
+            : (!card.preset ? I18n.package_kinds[card.kind] : "");
 
     callback clicked();
     callback toggled();
     /// 悬停名称条：index 用于窗口层取该卡片的浮层内容。
     callback name-hover(index: int, x: length, y: length, w: length, h: length, show: bool);
 
-    background: hover ? Theme.card-bg-hover : Theme.card-bg;
-    border-radius: Theme.radius;
-    border-width: (card.selected || card.dependency) ? 1.5px : 1px;
-    border-color: card.dependency
-        ? Theme.dependency
-        : (card.selected ? Theme.accent : Theme.card-border);
-    clip: true;
+    border-radius: 6px;
+    background: root.hover ? Theme.card-bg-hover : Theme.card-bg;
+    z: root.hover ? 10 : 0;
+    transform-scale: root.hover ? 1.03 : 1.0;
+    animate transform-scale { duration: 220ms; easing: ease-out; }
+    animate background { duration: 150ms; easing: ease-out; }
+    drop-shadow-blur: root.hover ? 16px : (card.selected ? 10px : 4px);
+    drop-shadow-color: card.selected
+        ? Theme.accent.transparentize(0.68)
+        : (root.hover ? #00000080 : #00000030);
+    drop-shadow-offset-y: root.hover ? 4px : 2px;
 
-    VerticalLayout {
-        spacing: 0px;
+    // 内部裁切容器：隔离图片与圆角边框，保证外层投影和圆角边缘都干净利落。
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: 6px;
+        clip: true;
+        background: transparent;
 
-        Rectangle {
-            height: self.width;
-            background: Theme.input-bg;
-            clip: true;
+        VerticalLayout {
+            spacing: 0px;
 
-            Image {
-                width: 100%;
-                height: 100%;
-                source: card.image;
-                image-fit: cover;
-            }
-
-            if (!card.has-preview) : Text {
-                y: parent.height / 2 - 26px;
-                width: 100%;
-                height: 26px;
-                text: I18n.no_preview;
-                color: Theme.text-disabled;
-                font-size: 13px;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
-
-            touch := TouchArea {
-                changed has-hover => { root.hover = touch.has-hover; }
-                clicked => { root.clicked(); }
-            }
-
-            // 勾选：预设和包一样可以选中，点同步后带走它们引用的依赖。
+            // ── 1. 封面区 ───────────────────────────────────────
             Rectangle {
-                x: 8px;
-                y: 8px;
-                width: 22px;
-                height: 22px;
-                border-radius: 5px;
-                background: card.selected ? Theme.accent : rgba(0, 0, 0, 0.45);
-                border-width: 1.5px;
-                border-color: card.selected ? #ffffff : rgba(255, 255, 255, 0.6);
+                height: self.width;
+                background: Theme.input-bg;
+                clip: true;
 
-                if (card.selected) : Path {
+                Image {
                     width: 100%;
                     height: 100%;
-                    viewbox-width: 22;
-                    viewbox-height: 22;
-                    commands: "M 5.5 11.5 L 9.5 15.5 L 16.5 7.5";
-                    stroke: #ffffff;
-                    stroke-width: 2.4px;
-                    fill: transparent;
+                    source: card.image;
+                    image-fit: cover;
                 }
 
-                TouchArea {
-                    clicked => { root.toggled(); }
+                // 无预览图时的精致居中占位
+                if (!card.has-preview) : Rectangle {
+                    width: 100%;
+                    height: 100%;
+                    background: @linear-gradient(155deg, #1d1d26 0%, #14141a 100%);
+
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 6px;
+
+                        HorizontalLayout {
+                            alignment: center;
+
+                            Rectangle {
+                                width: 40px;
+                                height: 40px;
+                                border-radius: 8px;
+                                background: #ffffff08;
+                                border-width: 1px;
+                                border-color: #ffffff12;
+
+                                Path {
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    width: 18px;
+                                    height: 18px;
+                                    viewbox-width: 16;
+                                    viewbox-height: 16;
+                                    commands: "M 2 3.2 L 14 3.2 L 14 12.8 L 2 12.8 Z M 3.5 11.2 L 6.5 7.8 L 9.2 10.4 L 11.2 8.4 L 13.5 11.2";
+                                    stroke: Theme.text-disabled;
+                                    stroke-width: 1.3px;
+                                    stroke-line-cap: round;
+                                    stroke-line-join: round;
+                                    fill: transparent;
+                                }
+                            }
+                        }
+
+                        Text {
+                            text: I18n.no_preview;
+                            color: Theme.text-disabled;
+                            font-size: 11px;
+                            horizontal-alignment: center;
+                        }
+                    }
                 }
-            }
 
-            if (!card.preset || card.preset-kind >= 0) : Rectangle {
-                x: parent.width - self.width - 8px;
-                y: 8px;
-                height: 21px;
-                width: badge-text.preferred-width + 14px;
-                border-radius: 4px;
-                background: card.badge-color.transparentize(0.6);
+                // 封面底缘微暗过渡 + 1px 细分隔，自然接入下方文字区。
+                Rectangle {
+                    y: parent.height - 30px;
+                    width: 100%;
+                    height: 30px;
+                    background: @linear-gradient(
+                        180deg,
+                        rgba(0, 0, 0, 0.0) 0%,
+                        rgba(16, 16, 22, 0.34) 100%
+                    );
+                }
 
-                badge-text := Text {
-                    x: 7px;
-                    width: parent.width - 14px;
+                Rectangle {
+                    y: parent.height - 1px;
+                    width: 100%;
+                    height: 1px;
+                    background: #ffffff0d;
+                }
+
+                // ✨ 悬停一闪而过的斜向镜面扫光特效（仅进入时单向扫过，移出立即隐形复位）
+                Rectangle {
+                    x: root.hover ? parent.width : -self.width;
+                    y: 0px;
+                    width: parent.width * 1.6;
                     height: parent.height;
-                    text: (card.preset && card.preset-kind >= 0)
-                        ? I18n.preset_kinds[card.preset-kind]
-                        : I18n.package_kinds[card.kind];
-                    color: #ffffff.transparentize(0.3);
-                    font-size: 11px;
-                    vertical-alignment: center;
+                    opacity: root.hover ? 1.0 : 0.0;
+                    background: @linear-gradient(
+                        118deg,
+                        rgba(255, 255, 255, 0.00) 22%,
+                        rgba(255, 255, 255, 0.05) 36%,
+                        rgba(255, 255, 255, 0.25) 47%,
+                        rgba(255, 255, 255, 0.06) 56%,
+                        rgba(255, 255, 255, 0.14) 61%,
+                        rgba(255, 255, 255, 0.00) 74%
+                    );
+                    animate x { duration: root.hover ? 850ms : 0ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+                }
+
+                touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.clicked(); }
+                }
+
+                // 勾选框：收小到 16px、1px 细边，选中时用黑色对勾（与 VaM Box 一致）
+                Rectangle {
+                    x: 7px;
+                    y: 7px;
+                    width: 16px;
+                    height: 16px;
+                    border-radius: 4px;
+                    background: card.selected
+                        ? Theme.accent
+                        : (check-ta.has-hover ? rgba(18, 18, 24, 0.76) : rgba(18, 18, 24, 0.50));
+                    border-width: 1px;
+                    border-color: card.selected
+                        ? Theme.accent
+                        : (check-ta.has-hover
+                            ? Theme.accent.transparentize(0.2)
+                            : (root.hover ? rgba(255, 255, 255, 0.45) : rgba(255, 255, 255, 0.26)));
+                    animate background, border-color { duration: 120ms; easing: ease-out; }
+
+                    if (card.selected) : Path {
+                        width: 100%;
+                        height: 100%;
+                        viewbox-width: 16;
+                        viewbox-height: 16;
+                        commands: "M 4.0 8.3 L 6.8 11.1 L 12.2 5.3";
+                        stroke: Theme.accent-text;
+                        stroke-width: 1.8px;
+                        stroke-line-cap: round;
+                        stroke-line-join: round;
+                        fill: transparent;
+                    }
+
+                    // 视觉上保持精致 16px，点击热区微扩 3px 防误触
+                    check-ta := TouchArea {
+                        x: -3px;
+                        y: -3px;
+                        width: parent.width + 6px;
+                        height: parent.height + 6px;
+                        mouse-cursor: pointer;
+                        clicked => { root.toggled(); }
+                    }
                 }
             }
-        }
 
-        name-area := Rectangle {
-            background: transparent;
+            // ── 2. 名称与元信息区 ─────────────────────────────────
+            name-area := Rectangle {
+                background: card.selected
+                    ? Theme.accent.transparentize(0.92)
+                    : (card.dependency ? Theme.dependency.transparentize(0.94) : transparent);
 
-            VerticalLayout {
-                padding-top: 4px;
-                padding-bottom: 4px;
-                padding-left: 11px;
-                padding-right: 11px;
-                spacing: 3px;
+                VerticalLayout {
+                    padding-top: root.show-meta ? 5px : 3px;
+                    padding-bottom: root.show-meta ? 5px : 3px;
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    spacing: 3px;
 
-                name-row := HorizontalLayout {
-                    min-width: 0px;
-                    spacing: 1px;
+                    name-row := HorizontalLayout {
+                        min-width: 0px;
+                        spacing: 1px;
 
-                    if (!card.preset && card.creator-parts.length > 0) : HorizontalLayout {
-                        spacing: 0px;
+                        if (!card.preset && card.creator-parts.length > 0) : HorizontalLayout {
+                            spacing: 0px;
 
-                        for part[i] in card.creator-parts : Text {
-                            min-width: self.preferred-width;
-                            max-width: self.preferred-width;
-                            height: 100%;
-                            text: part.text;
-                            color: part.hl == 1 ? Theme.dependency : Theme.creator;
-                            font-size: 13px;
-                            font-weight: 700;
-                            vertical-alignment: center;
+                            for part[i] in card.creator-parts : Text {
+                                min-width: self.preferred-width;
+                                max-width: self.preferred-width;
+                                height: 100%;
+                                text: part.text;
+                                color: part.hl == 1 ? Theme.dependency : Theme.creator;
+                                font-size: 12px;
+                                font-weight: 500;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        name-layout := HorizontalLayout {
+                            min-width: 0px;
+                            horizontal-stretch: 1;
+                            spacing: 0px;
+
+                            for part[i] in card.name-parts : Text {
+                                min-width: i == card.name-parts.length - 1 ? 0px : self.preferred-width;
+                                max-width: self.preferred-width;
+                                height: 100%;
+                                text: part.text;
+                                color: part.hl == 1 ? Theme.dependency : Theme.text;
+                                font-size: 12px;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
                         }
                     }
 
-                    name-layout := HorizontalLayout {
+                    if (root.show-meta) : HorizontalLayout {
                         min-width: 0px;
-                        horizontal-stretch: 1;
-                        spacing: 0px;
+                        min-height: 16px;
+                        spacing: 5px;
 
-                        for part[i] in card.name-parts : Text {
-                            min-width: i == card.name-parts.length - 1 ? 0px : self.preferred-width;
-                            max-width: self.preferred-width;
-                            height: 100%;
-                            text: part.text;
-                            color: part.hl == 1 ? Theme.dependency : Theme.text;
-                            font-size: 13px;
+                        if (!card.preset || card.preset-kind >= 0) : VerticalLayout {
+                            alignment: center;
+
+                            Rectangle {
+                                width: badge-text.preferred-width + 10px;
+                                height: 16px;
+                                border-radius: 4px;
+                                background: #101016b8;
+                                border-width: 1px;
+                                border-color: card.badge-color.transparentize(0.42);
+
+                                Rectangle {
+                                    width: 100%;
+                                    height: 100%;
+                                    border-radius: 4px;
+                                    background: card.badge-color.transparentize(0.74);
+                                }
+
+                                badge-text := Text {
+                                    width: 100%;
+                                    height: 100%;
+                                    text: root.kind-label;
+                                    color: #f0eff6;
+                                    font-size: 9.5px;
+                                    font-weight: 500;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+
+                        if (!card.preset) : Text {
+                            min-width: 0px;
+                            horizontal-stretch: 1;
+                            text: card.size-text;
+                            color: Theme.text-dim;
+                            font-size: 10px;
+                            overflow: elide;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        if (card.preset && card.preset-kind >= 0) : Rectangle {
+                            horizontal-stretch: 1;
+                            background: transparent;
+                        }
+
+                        if (!card.preset && card.deps == 0) : Rectangle {
+                            width: type-badge-measure.preferred-width + 10px;
+                            background: transparent;
+                        }
+
+                        if ((!card.preset || card.preset-kind >= 0) && card.deps > 0) : Text {
+                            width: self.preferred-width;
+                            text: I18n.deps(card.deps);
+                            color: Theme.text-dim;
+                            font-size: 10px;
+                            font-weight: 400;
+                            vertical-alignment: center;
+                        }
+
+                        if (card.preset && card.preset-kind < 0 && card.deps > 0) : Text {
+                            min-width: 0px;
+                            horizontal-stretch: 1;
+                            text: I18n.deps(card.deps);
+                            color: Theme.text-dim;
+                            font-size: 10px;
                             overflow: elide;
                             vertical-alignment: center;
                         }
                     }
                 }
 
-                if (root.show-meta) : HorizontalLayout {
-                    min-width: 0px;
-                    spacing: 6px;
-
-                    if (card.preset) : Text {
-                        min-width: 0px;
-                        horizontal-stretch: 1;
-                        text: I18n.deps(card.deps);
-                        color: Theme.text-dim;
-                        font-size: 11px;
-                        overflow: elide;
-                        vertical-alignment: center;
-                    }
-
-                    if (!card.preset) : Text {
-                        text: card.version;
-                        color: Theme.text-dim;
-                        font-size: 11px;
-                        vertical-alignment: center;
-                    }
-
-                    if (!card.preset) : Text {
-                        min-width: 0px;
-                        horizontal-stretch: 1;
-                        text: card.size-text + " · " + I18n.deps(card.deps);
-                        color: Theme.text-dim;
-                        font-size: 11px;
-                        overflow: elide;
-                        vertical-alignment: center;
-                    }
+                name-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.clicked(); }
                 }
-            }
 
-            TouchArea {
-                changed has-hover => { root.hover = self.has-hover; }
-                clicked => { root.clicked(); }
-            }
+                // 只有名称行本身悬停才弹完整名称；下面的版本/大小行不触发。
+                name-hover-ta := TouchArea {
+                    x: 8px;
+                    y: root.show-meta ? 5px : 3px;
+                    width: parent.width - 16px;
+                    height: name-row.height;
+                    mouse-cursor: pointer;
 
-            // 只有名称行本身悬停才弹完整名称；下面的版本/大小行不触发。
-            name-hover-ta := TouchArea {
-                x: 11px;
-                y: 4px;
-                width: parent.width - 22px;
-                height: name-row.height;
-
-                changed has-hover => {
-                    root.hover = self.has-hover;
-                    let show = self.has-hover && root.name-overflow;
-                    root.name-hover(
-                        root.card-index,
-                        name-area.absolute-position.x,
-                        name-area.absolute-position.y,
-                        name-area.width,
-                        name-area.height,
-                        show
-                    );
+                    changed has-hover => {
+                        let show = self.has-hover && root.name-overflow;
+                        root.name-hover(
+                            root.card-index,
+                            name-area.absolute-position.x,
+                            name-area.absolute-position.y,
+                            name-area.width,
+                            name-area.height,
+                            show
+                        );
+                    }
+                    clicked => { root.clicked(); }
                 }
-                clicked => { root.clicked(); }
             }
         }
+    }
+
+    // 顶层边框覆盖层：避免封面溢色，悬停亮起淡紫轮廓。
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: 6px;
+        border-width: (card.selected || card.dependency || root.hover) ? 1.5px : 1px;
+        border-color: card.dependency
+            ? (root.hover ? Theme.dependency : Theme.dependency.transparentize(0.22))
+            : (card.selected
+                ? (root.hover ? Theme.accent.brighter(0.15) : Theme.accent)
+                : (root.hover ? Theme.accent.transparentize(0.35) : Theme.card-border));
+        background: transparent;
+        animate border-color { duration: 150ms; easing: ease-out; }
     }
 
     // 隐藏测量：高亮分段名称的完整自然宽度。
     name-measure := Text {
         visible: false;
         text: card.name;
-        font-size: 13px;
+        font-size: 12px;
+        wrap: no-wrap;
+    }
+
+    type-badge-measure := Text {
+        visible: false;
+        text: root.kind-label;
+        font-size: 9.5px;
+        font-weight: 500;
         wrap: no-wrap;
     }
 }

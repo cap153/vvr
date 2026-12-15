@@ -5,71 +5,82 @@ import { I18n } from "i18n.slint";
 import { TreeRowView } from "tree_row.slint";
 import { Pagination } from "pagination.slint";
 
-// 封面候选：一张图 + 包名，点一下即设为封面。
+// 封面候选：纯封面图，点一下即设为封面（支持悬停微放大与镜面扫光）。
 component CoverCell inherits Rectangle {
     in property <CoverOption> option;
     in property <length> cell-w: 150px;
     callback clicked();
-    private property <bool> hover: false;
+    private property <bool> hover: ta.has-hover;
 
     width: root.cell-w;
-    height: root.cell-w + 25px;
-    border-radius: 8px;
-    border-width: root.hover ? 1.5px : 1px;
-    border-color: root.hover ? Theme.accent : Theme.card-border;
-    background: Theme.card-bg;
-    clip: true;
+    height: root.cell-w;
+    border-radius: 6px;
+    background: Theme.input-bg;
+    z: root.hover ? 10 : 0;
+    transform-scale: root.hover ? 1.03 : 1.0;
+    animate transform-scale { duration: 220ms; easing: ease-out; }
+    drop-shadow-blur: root.hover ? 14px : 4px;
+    drop-shadow-color: root.hover ? #00000080 : #00000030;
+    drop-shadow-offset-y: root.hover ? 4px : 2px;
 
-    VerticalLayout {
-        spacing: 0px;
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: 6px;
+        clip: true;
+        background: Theme.input-bg;
 
-        Rectangle {
+        Image {
             width: 100%;
-            height: root.cell-w;
-            background: Theme.input-bg;
-            clip: true;
-
-            Image {
-                width: 100%;
-                height: 100%;
-                source: root.option.image;
-                image-fit: cover;
-            }
-
-            if (!root.option.has-preview) : Text {
-                width: 100%;
-                height: 100%;
-                text: I18n.no_preview;
-                color: Theme.text-disabled;
-                font-size: 12px;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
+            height: 100%;
+            source: root.option.image;
+            image-fit: cover;
         }
 
-        // 名称放在独立的底部条里，不压住图片。
-        Rectangle {
+        if (!root.option.has-preview) : Text {
             width: 100%;
-            height: 25px;
-            background: Theme.card-bg;
+            height: 100%;
+            text: I18n.no_preview;
+            color: Theme.text-disabled;
+            font-size: 11.5px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
 
-            Text {
-                x: 10px;
-                width: parent.width - 20px;
-                height: 100%;
-                text: root.option.name;
-                color: Theme.text;
-                font-size: 12px;
-                vertical-alignment: center;
-                overflow: elide;
-            }
+        // 悬停斜向镜面扫光
+        Rectangle {
+            x: root.hover ? parent.width : -self.width;
+            y: 0px;
+            width: parent.width * 1.6;
+            height: parent.height;
+            opacity: root.hover ? 1.0 : 0.0;
+            background: @linear-gradient(
+                118deg,
+                rgba(255, 255, 255, 0.00) 22%,
+                rgba(255, 255, 255, 0.05) 36%,
+                rgba(255, 255, 255, 0.25) 47%,
+                rgba(255, 255, 255, 0.06) 56%,
+                rgba(255, 255, 255, 0.14) 61%,
+                rgba(255, 255, 255, 0.00) 74%
+            );
+            animate x { duration: root.hover ? 850ms : 0ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
         }
     }
 
-    TouchArea {
+    Rectangle {
         width: 100%;
         height: 100%;
-        changed has-hover => { root.hover = self.has-hover; }
+        border-radius: 6px;
+        border-width: root.hover ? 1.5px : 1px;
+        border-color: root.hover ? Theme.accent.transparentize(0.25) : Theme.card-border;
+        background: transparent;
+        animate border-color { duration: 150ms; easing: ease-out; }
+    }
+
+    ta := TouchArea {
+        width: 100%;
+        height: 100%;
+        mouse-cursor: pointer;
         clicked => { root.clicked(); }
     }
 }
@@ -245,11 +256,12 @@ export component CoverPicker inherits Rectangle {
                         content-width: self.visible-width;
 
                         property <length> grid-width: self.width - 29px;
-                        property <int> cols: Math.max(1, Math.floor((self.grid-width - 4px) / 170px));
-                        property <length> cell-w: Math.max(130px, (self.grid-width - (self.cols - 1) * 12px) / self.cols);
+                        property <int> cols: Math.max(1, Math.floor((self.grid-width - 12px) / 170px));
+                        property <length> cell-w: Math.max(130px, (self.grid-width - 12px - (self.cols - 1) * 12px) / self.cols);
 
                         GridLayout {
                             width: cover-scroll.grid-width;
+                            padding: 6px;
                             spacing: 12px;
 
                             for opt[i] in root.options : CoverCell {

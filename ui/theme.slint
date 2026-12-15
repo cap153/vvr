@@ -1,22 +1,22 @@
 export global Theme {
-    // 与 Rove 暗色主题完全一致的分层配色。
-    out property <color> bg: #22222a;              // bg-main
-    out property <color> header-bg: #1e1e25;       // bg-toolbar
-    out property <color> sidebar-bg: #1b1b22;      // bg-sidebar
-    out property <color> card-bg: #272731;         // bg-popup
-    out property <color> card-bg-hover: #2f2f3a;
-    out property <color> card-border: #32323e;     // border
-    out property <color> input-bg: #16161c;        // bg-input
+    // 深曜石暗色底 + 高饱和电光紫（对比更通透现代，告别灰蒙粉蜡感）。
+    out property <color> bg: #16161c;              // bg-main
+    out property <color> header-bg: #131319;       // bg-toolbar
+    out property <color> sidebar-bg: #111117;      // bg-sidebar
+    out property <color> card-bg: #1d1d26;         // bg-popup
+    out property <color> card-bg-hover: #252530;
+    out property <color> card-border: #2a2a36;     // border
+    out property <color> input-bg: #0e0e13;        // bg-input
     out property <color> hover-bg: #ffffff0d;      // 5% white
-    out property <color> divider: #292933;
+    out property <color> divider: #23232e;
     out property <color> text: #efeff4;
     out property <color> text-dim: #9a9aa6;
     out property <color> text-disabled: #5e5e6b;
-    out property <color> accent: #a78bfa;
-    out property <color> accent-text: #16151e;
-    out property <color> accent-soft: #a78bfa24;
+    out property <color> accent: #8b5cf6;
+    out property <color> accent-text: #121118;
+    out property <color> accent-soft: #8b5cf628;
     out property <color> new-lib: #8fdfae;
-    out property <color> creator: #a78bfa;
+    out property <color> creator: #9b7bff;
     out property <color> danger: #f26d6d;
     out property <color> dependency: #ec4899;
     out property <color> close-hover: #e81123;
@@ -49,9 +49,9 @@ export struct VarCard {
     image: image,
     size-text: string,
     deps: int,
-    /// 人物预设：只显示名字和依赖数，不显示作者/版本/大小；可勾选后同步其引用的包。
+    /// 人物预设：显示分类标签、名字和依赖数，不显示作者/版本/大小；可勾选后同步其引用的包。
     preset: bool,
-    /// 搜索时预设卡片的分类标签（0 皮肤 / 1 发型 / 2 服装 / 3 外观）；-1 不显示。
+    /// 预设卡片的分类标签（0 皮肤 / 1 发型 / 2 服装 / 3 外观）；-1 不显示。
     preset-kind: int,
     /// 搜索高亮分段；普通视图也填单段，统一用于截断测量。
     name-parts: [TextPart],

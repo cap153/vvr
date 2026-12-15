@@ -1,5 +1,5 @@
 import { ScrollView } from "std-widgets.slint";
-import { Theme, VarCard, TreeRow, LibraryRow, CoverOption, TipLine, RuleConditionRow, ToolButton, TabButton } from "theme.slint";
+import { Theme, VarCard, TreeRow, LibraryRow, CoverOption, TipLine, RuleConditionRow, TabButton } from "theme.slint";
 import { VarCardView } from "var_card.slint";
 import { TreeRowView } from "tree_row.slint";
 import { LibDialog, DeleteDialog, GroupDialog } from "dialog.slint";
@@ -129,7 +129,6 @@ export component MainWindow inherits Window {
     in property <int> sync-removed: 0;
     in property <bool> sync-dir-removed: false;
     private property <bool> sync-show: false;
-    private property <length> bottom-slot-w: max(0px, min(280px, (root.width - 24px) * 0.3));
     changed sync-code => { root.sync-show = root.sync-code != 0; }
     Timer {
         interval: 4s;
@@ -585,53 +584,149 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                // 底栏：统计 / 已选 / 同步
+                // ── 预览页底部通栏工具栏 ───────────────────────────────
                 Rectangle {
-                    height: 34px;
+                    height: 42px;
                     background: Theme.header-bg;
 
-                    HorizontalLayout {
+                    // 顶部 1px 分割线，自然承接侧栏分界竖线。
+                    Rectangle {
                         x: 0px;
                         y: 0px;
                         width: 100%;
-                        height: 100%;
+                        height: 1px;
+                        background: Theme.divider;
+                    }
+
+                    HorizontalLayout {
+                        x: 0px;
+                        y: 1px;
+                        width: 100%;
+                        height: parent.height - 1px;
                         cross-axis-alignment: center;
                         padding-left: 12px;
-                        padding-right: 12px;
+                        padding-right: 16px;
                         spacing: 8px;
 
-                        ToolButton {
-                            text: I18n.sync;
-                            primary: true;
-                            clicked => { root.sync-links(); }
-                        }
-
-                        if (root.selected-count > 0) : Rectangle {
+                        // 1. 同步（与顶栏 / 添加库目录统一的柔紫玻璃态）
+                        Rectangle {
+                            width: sync-txt.preferred-width + 38px;
                             height: 30px;
-                            width: clear-txt.preferred-width + 18px;
-                            border-radius: 6px;
-                            background: clear-touch.has-hover ? Theme.card-bg-hover : #2a2a34;
+                            border-radius: 8px;
+                            border-width: 1px;
+                            border-color: sync-ta.has-hover
+                                ? Theme.accent.transparentize(0.25)
+                                : Theme.accent.transparentize(0.52);
+                            background: sync-ta.has-hover
+                                ? Theme.accent.transparentize(0.70)
+                                : Theme.accent.transparentize(0.84);
+                            animate background, border-color { duration: 120ms; easing: ease-out; }
 
-                            clear-txt := Text {
+                            HorizontalLayout {
+                                alignment: center;
+                                spacing: 6px;
+
+                                Rectangle {
+                                    width: 13px;
+                                    height: 100%;
+                                    background: transparent;
+
+                                    Path {
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
+                                        width: 13px;
+                                        height: 13px;
+                                        viewbox-width: 16;
+                                        viewbox-height: 16;
+                                        commands: "M 3.2 7.5 L 3.2 4.2 L 11.8 4.2 M 9.4 2.2 L 11.8 4.2 L 9.4 6.2 M 12.8 8.5 L 12.8 11.8 L 4.2 11.8 M 6.6 9.8 L 4.2 11.8 L 6.6 13.8";
+                                        stroke: sync-ta.has-hover ? #ffffff : #e4dcff;
+                                        stroke-width: 1.4px;
+                                        stroke-line-cap: round;
+                                        stroke-line-join: round;
+                                        fill: transparent;
+                                    }
+                                }
+
+                                sync-txt := Text {
+                                    text: I18n.sync;
+                                    color: sync-ta.has-hover ? #ffffff : #f2eeff;
+                                    font-size: 12px;
+                                    font-weight: 500;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            sync-ta := TouchArea {
                                 width: 100%;
                                 height: 100%;
-                                text: I18n.clear_selection;
-                                color: Theme.text;
-                                font-size: 11px;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
+                                mouse-cursor: pointer;
+                                clicked => { root.sync-links(); }
+                            }
+                        }
+
+                        // 2. 清除选择
+                        if (root.selected-count > 0) : Rectangle {
+                            width: clear-txt.preferred-width + 34px;
+                            height: 30px;
+                            border-radius: 8px;
+                            border-width: 1px;
+                            border-color: clear-touch.has-hover ? #ffffff24 : Theme.card-border;
+                            background: clear-touch.has-hover
+                                ? rgba(255, 255, 255, 0.12)
+                                : rgba(255, 255, 255, 0.05);
+                            animate background, border-color { duration: 120ms; easing: ease-out; }
+
+                            HorizontalLayout {
+                                alignment: center;
+                                spacing: 5px;
+
+                                Rectangle {
+                                    width: 11px;
+                                    height: 100%;
+                                    background: transparent;
+
+                                    Path {
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
+                                        width: 10px;
+                                        height: 10px;
+                                        viewbox-width: 16;
+                                        viewbox-height: 16;
+                                        commands: "M 4 4 L 12 12 M 12 4 L 4 12";
+                                        stroke: clear-touch.has-hover ? #ffffff : Theme.text-dim;
+                                        stroke-width: 1.5px;
+                                        stroke-line-cap: round;
+                                        fill: transparent;
+                                    }
+                                }
+
+                                clear-txt := Text {
+                                    text: I18n.clear_selection;
+                                    color: clear-touch.has-hover ? #ffffff : Theme.text;
+                                    font-size: 11.5px;
+                                    vertical-alignment: center;
+                                }
                             }
 
                             clear-touch := TouchArea {
                                 width: 100%;
                                 height: 100%;
+                                mouse-cursor: pointer;
                                 clicked => { root.clear-selection(); }
                             }
                         }
 
-                        // 固定宽度的状态槽：同步提示和勾选统计切换时不推动右侧翻页组件。
+                        // 3. 分隔符
+                        if ((root.sync-show || root.selected-count > 0) && root.width > 680px) : Rectangle {
+                            width: 1px;
+                            height: 16px;
+                            background: Theme.divider;
+                        }
+
+                        // 4. 弹性状态槽：展示同步结果或已选统计，同时把分页推到最右侧。
                         Rectangle {
-                            width: root.bottom-slot-w;
+                            horizontal-stretch: 1;
+                            min-width: 0px;
                             height: 100%;
                             background: transparent;
 
@@ -648,7 +743,7 @@ export component MainWindow inherits Window {
                                 color: root.sync-code == 1 || root.sync-code == 2
                                     ? Theme.creator
                                     : (root.sync-code == 5 ? Theme.text-dim : Theme.danger);
-                                font-size: 11px;
+                                font-size: 11.5px;
                                 vertical-alignment: center;
                                 overflow: elide;
                             }
@@ -662,14 +757,13 @@ export component MainWindow inherits Window {
                                     root.preset-selected-count
                                 );
                                 color: Theme.text-dim;
-                                font-size: 11px;
+                                font-size: 11.5px;
                                 vertical-alignment: center;
                                 overflow: elide;
                             }
                         }
 
-                        Rectangle { horizontal-stretch: 1; background: transparent; }
-
+                        // 5. 右侧固定翻页
                         Pagination {
                             current: root.page-index;
                             page-count: root.page-count;

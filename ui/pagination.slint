@@ -1,7 +1,7 @@
 import { Theme } from "theme.slint";
 import { I18n } from "i18n.slint";
 
-// 底栏中间的翻页控件：上一页 / 页码 / 下一页 / 每页数量。
+// 翻页控件：上一页 / 页码 / 下一页 / 每页数量（适配底栏与 macOS 玻璃岛）。
 export component Pagination inherits Rectangle {
     in property <int> current: 1;
     in property <int> page-count: 1;
@@ -31,33 +31,37 @@ export component Pagination inherits Rectangle {
         }
     }
 
-    width: 130px + root.tokens.length * 32px;
-    height: 22px;
+    width: 142px + root.tokens.length * 31px;
+    height: 30px;
     background: transparent;
     changed current => { root.cancel-jump(); }
 
     HorizontalLayout {
-        spacing: 4px;
+        spacing: 3px;
 
+        // 上一页
         Rectangle {
-            width: 22px;
-            height: 20px;
-            border-radius: 5px;
-            border-width: 1px;
-            border-color: Theme.card-border;
-            background: prev-ta.has-hover && root.current > 1 ? Theme.hover-bg : #1b1b22;
-            opacity: root.current > 1 ? 1.0 : 0.4;
+            width: 28px;
+            height: 30px;
+            border-radius: 8px;
+            background: prev-ta.has-hover && root.current > 1
+                ? rgba(255, 255, 255, 0.12)
+                : rgba(255, 255, 255, 0.05);
+            opacity: root.current > 1 ? 1.0 : 0.35;
+            animate background { duration: 120ms; easing: ease-out; }
 
             Path {
-                width: 20px;
-                height: 20px;
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
-                viewbox-width: 20;
-                viewbox-height: 20;
-                commands: "M 12.5 5 L 7.5 10 L 12.5 15";
-                stroke: Theme.text;
-                stroke-width: 1.6px;
+                width: 12px;
+                height: 12px;
+                viewbox-width: 16;
+                viewbox-height: 16;
+                commands: "M 10.0 3.5 L 5.5 8.0 L 10.0 12.5";
+                stroke: prev-ta.has-hover && root.current > 1 ? #ffffff : Theme.text-dim;
+                stroke-width: 1.5px;
+                stroke-line-cap: round;
+                stroke-line-join: round;
                 fill: transparent;
             }
 
@@ -65,6 +69,7 @@ export component Pagination inherits Rectangle {
                 width: 100%;
                 height: 100%;
                 enabled: root.current > 1;
+                mouse-cursor: root.current > 1 ? pointer : default;
                 clicked => {
                     root.cancel-jump();
                     root.size-open = false;
@@ -73,28 +78,33 @@ export component Pagination inherits Rectangle {
             }
         }
 
+        // 页码与省略跳转
         for tok[i] in root.tokens : Rectangle {
             width: 28px;
-            height: 20px;
-            border-radius: 4px;
+            height: 30px;
+            border-radius: 8px;
             border-width: (tok > 0 && tok == root.current) || (tok < 0 && root.jump-slot == i)
-                ? 1.5px
-                : (tok < 0 && tok-ta.has-hover ? 1px : 0px);
-            border-color: tok < 0 && root.jump-slot != i && tok-ta.has-hover
-                ? Theme.card-border
-                : Theme.accent;
+                ? 1px
+                : 0px;
+            border-color: tok < 0 && root.jump-slot == i
+                ? Theme.accent.transparentize(0.25)
+                : Theme.accent.transparentize(0.48);
             background: tok < 0 && root.jump-slot == i
                 ? Theme.input-bg
-                : (tok != root.current && tok > 0 && tok-ta.has-hover ? Theme.card-bg
-                    : (tok < 0 && tok-ta.has-hover ? Theme.hover-bg : transparent));
+                : (tok > 0 && tok == root.current
+                    ? Theme.accent.transparentize(0.82)
+                    : (tok-ta.has-hover ? rgba(255, 255, 255, 0.10) : transparent));
+            animate background { duration: 120ms; easing: ease-out; }
 
             if (tok > 0) : Text {
                 width: 100%;
                 height: 100%;
                 text: "" + tok;
-                color: tok == root.current ? Theme.accent : Theme.text-dim;
-                font-size: 11px;
-                font-weight: tok == root.current ? 600 : 400;
+                color: tok == root.current
+                    ? #f2eeff
+                    : (tok-ta.has-hover ? #ffffff : Theme.text-dim);
+                font-size: 11.5px;
+                font-weight: tok == root.current ? 500 : 400;
                 horizontal-alignment: center;
                 vertical-alignment: center;
             }
@@ -103,8 +113,8 @@ export component Pagination inherits Rectangle {
                 width: 100%;
                 height: 100%;
                 text: "…";
-                color: Theme.text-disabled;
-                font-size: 11px;
+                color: tok-ta.has-hover ? Theme.text : Theme.text-disabled;
+                font-size: 11.5px;
                 horizontal-alignment: center;
                 vertical-alignment: center;
             }
@@ -113,7 +123,7 @@ export component Pagination inherits Rectangle {
                 width: 100%;
                 height: 100%;
                 enabled: tok < 0 ? root.jump-slot != i : tok != root.current;
-                mouse-cursor: tok < 0 ? text : default;
+                mouse-cursor: tok < 0 ? text : (tok != root.current ? pointer : default);
                 clicked => {
                     if (tok < 0) {
                         root.size-open = false;
@@ -133,7 +143,7 @@ export component Pagination inherits Rectangle {
                 text <=> root.jump-text;
                 single-line: true;
                 input-type: number;
-                font-size: 10px;
+                font-size: 11px;
                 color: #ffffff;
                 horizontal-alignment: center;
                 vertical-alignment: center;
@@ -151,25 +161,29 @@ export component Pagination inherits Rectangle {
             }
         }
 
+        // 下一页
         Rectangle {
-            width: 22px;
-            height: 20px;
-            border-radius: 5px;
-            border-width: 1px;
-            border-color: Theme.card-border;
-            background: next-ta.has-hover && root.current < root.page-count ? Theme.hover-bg : #1b1b22;
-            opacity: root.current < root.page-count ? 1.0 : 0.4;
+            width: 28px;
+            height: 30px;
+            border-radius: 8px;
+            background: next-ta.has-hover && root.current < root.page-count
+                ? rgba(255, 255, 255, 0.12)
+                : rgba(255, 255, 255, 0.05);
+            opacity: root.current < root.page-count ? 1.0 : 0.35;
+            animate background { duration: 120ms; easing: ease-out; }
 
             Path {
-                width: 20px;
-                height: 20px;
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
-                viewbox-width: 20;
-                viewbox-height: 20;
-                commands: "M 7.5 5 L 12.5 10 L 7.5 15";
-                stroke: Theme.text;
-                stroke-width: 1.6px;
+                width: 12px;
+                height: 12px;
+                viewbox-width: 16;
+                viewbox-height: 16;
+                commands: "M 6.0 3.5 L 10.5 8.0 L 6.0 12.5";
+                stroke: next-ta.has-hover && root.current < root.page-count ? #ffffff : Theme.text-dim;
+                stroke-width: 1.5px;
+                stroke-line-cap: round;
+                stroke-line-join: round;
                 fill: transparent;
             }
 
@@ -177,6 +191,7 @@ export component Pagination inherits Rectangle {
                 width: 100%;
                 height: 100%;
                 enabled: root.current < root.page-count;
+                mouse-cursor: root.current < root.page-count ? pointer : default;
                 clicked => {
                     root.cancel-jump();
                     root.size-open = false;
@@ -185,40 +200,55 @@ export component Pagination inherits Rectangle {
             }
         }
 
+        // 每页条数选择器
         Rectangle {
-            width: 78px;
-            height: 20px;
-            border-radius: 5px;
-            border-width: 1px;
-            border-color: Theme.card-border;
-            background: size-ta.has-hover ? Theme.hover-bg : #1b1b22;
+            width: 80px;
+            height: 30px;
+            border-radius: 8px;
+            background: (size-ta.has-hover || root.size-open)
+                ? rgba(255, 255, 255, 0.12)
+                : rgba(255, 255, 255, 0.06);
+            animate background { duration: 120ms; easing: ease-out; }
 
-            size-label := Text {
-                x: (parent.width - self.width - 4px - 9px) / 2;
-                width: self.preferred-width;
-                height: 100%;
-                text: I18n.page_size_text(root.page-size);
-                color: Theme.text;
-                font-size: 11px;
-                vertical-alignment: center;
-                overflow: elide;
-            }
+            HorizontalLayout {
+                alignment: center;
+                spacing: 5px;
 
-            Text {
-                x: size-label.x + size-label.width + 4px;
-                width: 9px;
-                height: 100%;
-                text: root.size-open ? "▲" : "▼";
-                color: Theme.text-dim;
-                font-size: 9px;
-                font-family: Theme.symbol-font-family;
-                horizontal-alignment: center;
-                vertical-alignment: center;
+                Text {
+                    text: I18n.page_size_text(root.page-size);
+                    color: (size-ta.has-hover || root.size-open) ? #ffffff : Theme.text;
+                    font-size: 11.5px;
+                    vertical-alignment: center;
+                }
+
+                Rectangle {
+                    width: 10px;
+                    height: 100%;
+                    background: transparent;
+
+                    Path {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        width: 9px;
+                        height: 9px;
+                        viewbox-width: 10;
+                        viewbox-height: 10;
+                        commands: root.size-open
+                            ? "M 2.2 6.4 L 5.0 3.6 L 7.8 6.4"
+                            : "M 2.2 3.6 L 5.0 6.4 L 7.8 3.6";
+                        stroke: (size-ta.has-hover || root.size-open) ? #ffffff : Theme.text-dim;
+                        stroke-width: 1.4px;
+                        stroke-line-cap: round;
+                        stroke-line-join: round;
+                        fill: transparent;
+                    }
+                }
             }
 
             size-ta := TouchArea {
                 width: 100%;
                 height: 100%;
+                mouse-cursor: pointer;
                 clicked => {
                     root.cancel-jump();
                     root.size-open = !root.size-open;
@@ -227,39 +257,44 @@ export component Pagination inherits Rectangle {
 
             if (root.size-open) : Rectangle {
                 x: parent.width - self.width;
-                y: -self.height - 4px;
-                width: 78px;
-                height: 4 * 24px + 8px;
-                border-radius: 7px;
+                y: -self.height - 8px;
+                width: 86px;
+                height: 4 * 28px + 8px;
+                border-radius: 10px;
+                backdrop-blur: 20px;
+                background: rgba(28, 29, 38, 0.88);
                 border-width: 1px;
-                border-color: Theme.card-border;
-                background: Theme.card-bg;
-                drop-shadow-blur: 14px;
-                drop-shadow-color: #00000070;
+                border-color: rgba(255, 255, 255, 0.12);
+                drop-shadow-blur: 20px;
+                drop-shadow-color: #00000090;
                 drop-shadow-offset-y: 4px;
                 z: 100;
 
                 for opt[i] in root.sizes : Rectangle {
                     x: 4px;
-                    y: 4px + i * 24px;
+                    y: 4px + i * 28px;
                     width: parent.width - 8px;
-                    height: 24px;
-                    border-radius: 4px;
-                    background: opt == root.page-size ? Theme.accent-soft : (opt-ta.has-hover ? Theme.hover-bg : transparent);
+                    height: 28px;
+                    border-radius: 6px;
+                    background: opt == root.page-size
+                        ? Theme.accent.transparentize(0.78)
+                        : (opt-ta.has-hover ? rgba(255, 255, 255, 0.08) : transparent);
 
                     Text {
-                        x: 8px;
-                        width: parent.width - 16px;
+                        x: 10px;
+                        width: parent.width - 20px;
                         height: 100%;
                         text: I18n.page_size_text(opt);
-                        color: opt == root.page-size ? #ffffff : Theme.text;
-                        font-size: 11px;
+                        color: opt == root.page-size ? #f2eeff : Theme.text;
+                        font-size: 11.5px;
+                        font-weight: opt == root.page-size ? 500 : 400;
                         vertical-alignment: center;
                     }
 
                     opt-ta := TouchArea {
                         width: 100%;
                         height: 100%;
+                        mouse-cursor: pointer;
                         clicked => {
                             root.size-open = false;
                             root.page-size-changed(opt);

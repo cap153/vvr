@@ -13,7 +13,6 @@ export global Theme {
     out property <color> text-dim: #9a9aa6;
     out property <color> text-disabled: #5e5e6b;
     out property <color> accent: #a78bfa;
-    out property <color> accent-hover: #b8a0fc;
     out property <color> accent-text: #16151e;
     out property <color> accent-soft: #a78bfa24;
     out property <color> new-lib: #8fdfae;
@@ -111,33 +110,6 @@ export struct CoverOption {
     name: string,
     image: image,
     has-preview: bool,
-}
-
-export component ToolButton inherits Rectangle {
-    in property <string> text: "";
-    in property <bool> primary: false;
-    callback clicked();
-
-    height: 30px;
-    width: txt.preferred-width + 26px;
-    border-radius: 6px;
-    background: ta.has-hover
-        ? (primary ? Theme.accent-hover : Theme.card-bg-hover)
-        : (primary ? Theme.accent : #2a2a34);
-
-    txt := Text {
-        width: 100%;
-        height: 100%;
-        text: root.text;
-        color: primary ? Theme.accent-text : Theme.text;
-        font-size: 12px;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-    }
-
-    ta := TouchArea {
-        clicked => { root.clicked(); }
-    }
 }
 
 export component TabButton inherits Rectangle {

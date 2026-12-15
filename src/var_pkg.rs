@@ -9,14 +9,20 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+/// 包分类与预览规则版本；改动后旧缓存会按需重扫。
+pub(crate) const META_REV: u8 = 3;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum VarKind {
     Scene,
     Look,
+    Hair,
     Clothing,
-    Plugin,
+    Appearance,
     Asset,
+    Plugin,
     Other,
+    Broken,
 }
 
 impl VarKind {
@@ -25,10 +31,13 @@ impl VarKind {
         match self {
             VarKind::Scene => 0,
             VarKind::Look => 1,
-            VarKind::Clothing => 2,
-            VarKind::Plugin => 3,
-            VarKind::Asset => 4,
-            VarKind::Other => 5,
+            VarKind::Hair => 2,
+            VarKind::Clothing => 3,
+            VarKind::Appearance => 4,
+            VarKind::Asset => 5,
+            VarKind::Plugin => 6,
+            VarKind::Other => 7,
+            VarKind::Broken => 8,
         }
     }
 
@@ -36,10 +45,13 @@ impl VarKind {
         match self {
             VarKind::Scene => (242, 106, 27),
             VarKind::Look => (59, 130, 246),
+            VarKind::Hair => (56, 189, 248),
             VarKind::Clothing => (236, 72, 153),
-            VarKind::Plugin => (20, 184, 166),
+            VarKind::Appearance => (16, 185, 129),
             VarKind::Asset => (139, 92, 246),
+            VarKind::Plugin => (20, 184, 166),
             VarKind::Other => (107, 114, 128),
+            VarKind::Broken => (220, 38, 38),
         }
     }
 }
@@ -70,6 +82,9 @@ pub struct VarPackage {
     #[serde(default)]
     pub creator_pinyin: crate::search::PinyinFields,
     pub preview: Option<Preview>,
+    /// 元数据提取规则版本；旧缓存需要重新扫描一次。
+    #[serde(default)]
+    pub meta_rev: u8,
     /// 缩略图缓存键：路径 + 大小 + 修改时间。
     pub key: u64,
 }
@@ -140,13 +155,21 @@ fn load_package(path: &Path, cache: &std::collections::HashMap<u64, VarPackage>)
     let (key, meta) = cache_key_parts(path);
     match cache.get(&key) {
         // 旧缓存没有修改时间 / 拼音：重新补齐后再用。
-        Some(pkg) if pkg.modified.is_some() => {
+        // 旧缓存可能缺少服饰预览，或仍是旧的粗分类；只重扫受影响的包。
+        Some(pkg) if pkg.modified.is_some() && !needs_meta_refresh(pkg) => {
             let mut pkg = pkg.clone();
             pkg.ensure_pinyin();
             pkg
         }
         _ => inspect_file_with(path, key, meta),
     }
+}
+
+/// 旧版只区分场景/人物/服饰/插件/资源；发型和外观都被归进了资源。
+/// 只重扫可能受新规则影响的旧“资产/服装/其它”缓存，场景和人物不用重复读 zip。
+pub(crate) fn needs_meta_refresh(pkg: &VarPackage) -> bool {
+    pkg.meta_rev < META_REV
+        && matches!(pkg.kind, VarKind::Asset | VarKind::Clothing | VarKind::Other)
 }
 
 fn collect_vars(
@@ -214,8 +237,10 @@ fn inspect_file_with(
     let mut preview = None;
     let mut dependencies = Vec::new();
 
+    let mut zip_ok = false;
     if let Ok(file) = File::open(path)
         && let Ok(mut zip) = zip::ZipArchive::new(file) {
+            zip_ok = true;
             let (zip_kind, zip_preview) = classify_and_preview(&mut zip);
             kind = zip_kind;
             preview = zip_preview.map(Preview::Entry);
@@ -241,6 +266,9 @@ fn inspect_file_with(
                     }
             }
         }
+    if !zip_ok {
+        kind = VarKind::Broken;
+    }
 
     if preview.is_none() {
         for ext in ["jpg", "jpeg", "png", "webp"] {
@@ -266,6 +294,7 @@ fn inspect_file_with(
         pinyin,
         creator_pinyin,
         preview,
+        meta_rev: META_REV,
         key,
     }
 }
@@ -302,21 +331,43 @@ fn classify_and_preview<R: Read + std::io::Seek>(
 ) -> (VarKind, Option<String>) {
     let mut has_scene = false;
     let mut has_look = false;
+    let mut has_hair = false;
     let mut has_clothing = false;
+    let mut has_appearance = false;
+    let mut has_asset = false;
+    let mut has_plugin = false;
     let mut has_addon = false;
     let mut has_saves = false;
     let mut has_custom = false;
     let mut previews: [Option<String>; 5] = Default::default();
+    let mut clothing_preview: Option<(u8, String)> = None;
 
     for name in zip.file_names() {
         has_scene |= name.starts_with("Saves/scene/");
         has_look |= name.starts_with("Saves/Person/");
+        has_hair |= name.starts_with("Custom/Hair/");
         has_clothing |= name.starts_with("Custom/Clothing/");
+        has_appearance |= name.starts_with("Custom/Atom/Person/");
+        has_asset |= name.starts_with("Custom/Assets/");
+        has_plugin |= name.starts_with("Custom/Scripts/");
         has_addon |= name.starts_with("AddonPackages/");
         has_saves |= name.starts_with("Saves/");
         has_custom |= name.starts_with("Custom/");
 
         if is_image(name) {
+            // 服饰包的封面通常紧跟物品目录，例如
+            // Custom/Clothing/.../Horns_Baleful Spikes/Horns_Baleful Spikes.jpg。
+            // 同一个目录里的 B/N/O 等贴图不能当作预览图，按目录名和贴图后缀筛选。
+            if name.starts_with("Custom/Clothing/") {
+                if let Some(score) = clothing_preview_score(name)
+                    && clothing_preview
+                        .as_ref()
+                        .is_none_or(|(best, _)| score < *best)
+                {
+                    clothing_preview = Some((score, name.to_string()));
+                }
+                continue;
+            }
             let slot = if name.starts_with("Saves/scene/") {
                 0
             } else if name.starts_with("Saves/Person/") {
@@ -325,10 +376,7 @@ fn classify_and_preview<R: Read + std::io::Seek>(
                 2
             } else if name.starts_with("Custom/Images/") {
                 3
-            } else if !name.contains("/Textures/")
-                && !name.starts_with("Custom/Atom/")
-                && !name.starts_with("Custom/Clothing/")
-            {
+            } else if !name.contains("/Textures/") && !name.starts_with("Custom/Atom/") {
                 4
             } else {
                 continue;
@@ -343,16 +391,77 @@ fn classify_and_preview<R: Read + std::io::Seek>(
         VarKind::Scene
     } else if has_look {
         VarKind::Look
+    } else if has_hair {
+        VarKind::Hair
     } else if has_clothing {
         VarKind::Clothing
-    } else if has_addon && !has_saves && !has_custom {
+    } else if has_plugin || (has_addon && !has_saves && !has_custom) {
         VarKind::Plugin
-    } else if has_custom || has_saves {
+    } else if has_appearance {
+        VarKind::Appearance
+    } else if has_asset || has_custom || has_saves {
         VarKind::Asset
     } else {
         VarKind::Other
     };
-    (kind, previews.into_iter().flatten().next())
+    let preview = previews[0]
+        .take()
+        .or_else(|| previews[1].take())
+        .or_else(|| previews[2].take())
+        .or_else(|| previews[3].take())
+        .or_else(|| clothing_preview.map(|(_, name)| name))
+        .or_else(|| previews[4].take());
+    (kind, preview)
+}
+
+/// 服饰预览图的优先级：优先选与目录同名的图，其次选目录名的前后缀匹配；
+/// 贴图（B/N/O、Diffuse、Normal 等）直接排除。
+fn clothing_preview_score(name: &str) -> Option<u8> {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("/textures/") || lower.contains("/tex/") {
+        return None;
+    }
+    let mut parts = name.rsplit('/');
+    let file = parts.next()?;
+    let parent = parts.next()?;
+    let stem = file.rsplit_once('.')?.0.to_ascii_lowercase();
+    let parent = parent.to_ascii_lowercase();
+    if is_texture_stem(&stem) {
+        return None;
+    }
+    Some(if stem == parent {
+        0
+    } else if parent.starts_with(&stem) || stem.starts_with(&parent) {
+        1
+    } else {
+        2
+    })
+}
+
+fn is_texture_stem(stem: &str) -> bool {
+    const TOKENS: [&str; 11] = [
+        "diffuse",
+        "normal",
+        "specular",
+        "gloss",
+        "height",
+        "alpha",
+        "bump",
+        "displacement",
+        "roughness",
+        "metallic",
+        "occlusion",
+    ];
+    if TOKENS.iter().any(|token| stem.contains(token)) {
+        return true;
+    }
+    const SUFFIXES: [&str; 9] = ["_n", "_b", "_s", "_o", "_d", "_t", "_nm", "_ao", "_m"];
+    if SUFFIXES.iter().any(|suffix| stem.ends_with(suffix)) {
+        return true;
+    }
+    ["_n_", "_b_", "_s_", "_o_", "_d_", "_nm_", "_ao_"]
+        .iter()
+        .any(|part| stem.contains(part))
 }
 
 fn is_image(name: &str) -> bool {

@@ -304,6 +304,7 @@ mod tests {
             pinyin: Default::default(),
             creator_pinyin: Default::default(),
             preview: None,
+            meta_rev: crate::var_pkg::META_REV,
             key: 0,
         }
     }

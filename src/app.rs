@@ -5992,8 +5992,8 @@ fn scan_roots(
         .values()
         .filter(|p| roots.iter().any(|r| under(&p.path, r)))
         .map(|p| {
-            // 旧版本缓存没有修改时间 / 拼音：这里补齐，避免按时间排序或搜索失效。
-            let mut pkg = if p.modified.is_none() {
+            // 旧版本缓存没有修改时间 / 拼音，或仍是旧的包分类/预览规则：这里补齐。
+            let mut pkg = if p.modified.is_none() || var_pkg::needs_meta_refresh(p) {
                 var_pkg::inspect_file(&p.path)
             } else {
                 p.clone()
@@ -7741,6 +7741,7 @@ mod tests {
                 pinyin: crate::search::pinyin_fields(name),
                 creator_pinyin: crate::search::pinyin_fields(creator),
                 preview: None,
+                meta_rev: var_pkg::META_REV,
                 key: 0,
             }
         }

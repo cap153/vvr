@@ -30,30 +30,39 @@ component CloseButton inherits Rectangle {
     }
 }
 
-component DialogButton inherits Rectangle {
+export component DialogButton inherits Rectangle {
     in property <string> text: "";
     in property <bool> primary: false;
-    in property <bool> warn: false;
+    in property <bool> danger: false;
     callback clicked();
 
-    width: 72px;
-    height: 34px;
-    border-radius: 6px;
-    border-width: primary || warn ? 0px : 1px;
-    border-color: Theme.card-border;
-    background: warn
-        ? (ta.has-hover ? #f23b4c : Theme.close-hover)
-        : (primary
-            ? (ta.has-hover ? Theme.accent-hover : Theme.accent)
+    width: 82px;
+    height: 32px;
+    border-radius: 7px;
+    border-width: 1px;
+    border-color: primary
+        ? (ta.has-hover ? Theme.accent.darker(0.15) : Theme.accent.transparentize(0.45))
+        : (danger
+            ? (ta.has-hover ? Theme.close-hover : Theme.danger.transparentize(0.55))
+            : Theme.card-border);
+    background: primary
+        ? (ta.has-hover ? Theme.accent.darker(0.2) : Theme.accent.transparentize(0.92))
+        : (danger
+            ? (ta.has-hover ? Theme.close-hover : Theme.danger.transparentize(0.92))
             : (ta.has-hover ? Theme.hover-bg : transparent));
+    animate background, border-color { duration: 100ms; easing: ease-out; }
 
     Text {
         width: 100%;
         height: 100%;
         text: root.text;
-        color: warn ? #ffffff : (primary ? Theme.accent-text : Theme.text);
+        color: primary
+            ? (ta.has-hover ? #ffffff : Theme.accent)
+            : (danger
+                ? (ta.has-hover ? #ffffff : Theme.danger)
+                : (ta.has-hover ? #ffffff : Theme.text-dim));
         font-size: 12.5px;
-        font-weight: warn || primary ? 600 : 400;
+        font-weight: 400;
         horizontal-alignment: center;
         vertical-alignment: center;
     }
@@ -366,7 +375,7 @@ export component DeleteDialog inherits Rectangle {
 
                 DialogButton {
                     text: I18n.delete;
-                    warn: true;
+                    danger: true;
                     clicked => { root.confirm(); }
                 }
             }

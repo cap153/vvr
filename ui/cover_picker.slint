@@ -1,5 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
-import { Theme, TreeRow, CoverOption, ToolButton } from "theme.slint";
+import { Theme, TreeRow, CoverOption } from "theme.slint";
+import { DialogButton } from "dialog.slint";
 import { I18n } from "i18n.slint";
 import { TreeRowView } from "tree_row.slint";
 import { Pagination } from "pagination.slint";
@@ -176,7 +177,7 @@ export component CoverPicker inherits Rectangle {
 
                 Rectangle { horizontal-stretch: 1; background: transparent; }
 
-                ToolButton {
+                DialogButton {
                     text: I18n.cancel;
                     clicked => { root.closed(); }
                 }

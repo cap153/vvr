@@ -429,6 +429,9 @@ export component LibraryPage inherits Rectangle {
     in property <[LibraryRow]> libraries: [];
     in property <bool> can-launch: false;
     in property <length> viewport-w: 1000px;
+    in-out property <length> scroll-pos: 0px;
+    in property <length> scroll-target: 0px;
+    in property <int> scroll-token: 0;
     in property <string> game-name: "";
     in property <string> game-path: "";
     in property <string> vr-bat: "";
@@ -445,6 +448,7 @@ export component LibraryPage inherits Rectangle {
     callback cover-click(index: int);
     callback launch-game(mode: int);
     callback open-game-settings();
+    callback add-game();
 
     vertical-stretch: 1;
     min-height: 0px;
@@ -521,31 +525,43 @@ export component LibraryPage inherits Rectangle {
             }
 
             // 库封面网格
-            if (root.libraries.length > 0) : lib-view := ScrollView {
-                horizontal-stretch: 1;
+            if (root.libraries.length > 0) : Rectangle {
                 vertical-stretch: 1;
                 min-height: 0px;
-                content-width: self.visible-width;
 
-                // 正方形卡片，目标边长约 260px。
-                property <int> lib-cols: Math.max(1, Math.floor((self.width - 4px) / 260px));
-                property <length> lib-card-w: Math.max(240px, (self.visible-width - (self.lib-cols - 1) * 14px) / self.lib-cols);
+                // 向右溢出 35px：网格保持原宽度，滚动条落在卡片右侧的 gutter 里。
+                lib-view := ScrollView {
+                    width: parent.width + 35px;
+                    height: 100%;
+                    content-width: self.visible-width;
+                    changed content-y => { root.scroll-pos = -self.content-y; }
+                    property <int> restore-token: root.scroll-token;
+                    changed restore-token => {
+                        self.content-y = -root.scroll-target;
+                    }
 
-                GridLayout {
-                    padding-bottom: 64px;
-                    spacing: 14px;
+                    property <length> grid-width: self.width - 35px;
+                    // 正方形卡片，目标边长约 260px。
+                    property <int> lib-cols: Math.max(1, Math.floor((self.grid-width - 4px) / 260px));
+                    property <length> lib-card-w: Math.max(240px, (self.grid-width - (self.lib-cols - 1) * 14px) / self.lib-cols);
 
-                    for lib[i] in root.libraries : LibraryCard {
-                        row: i / lib-view.lib-cols;
-                        col: Math.mod(i, lib-view.lib-cols);
-                        min-width: lib-view.lib-card-w;
-                        max-width: lib-view.lib-card-w;
-                        height: lib-view.lib-card-w;
-                        lib: root.libraries[i];
-                        cover-clicked => { root.cover-click(i); }
-                        open-clicked => { root.open-library(i); }
-                        edit-clicked => { root.edit-library(i); }
-                        delete-clicked => { root.delete-library(i); }
+                    GridLayout {
+                        width: lib-view.grid-width;
+                        padding-bottom: 64px;
+                        spacing: 14px;
+
+                        for lib[i] in root.libraries : LibraryCard {
+                            row: i / lib-view.lib-cols;
+                            col: Math.mod(i, lib-view.lib-cols);
+                            min-width: lib-view.lib-card-w;
+                            max-width: lib-view.lib-card-w;
+                            height: lib-view.lib-card-w;
+                            lib: root.libraries[i];
+                            cover-clicked => { root.cover-click(i); }
+                            open-clicked => { root.open-library(i); }
+                            edit-clicked => { root.edit-library(i); }
+                            delete-clicked => { root.delete-library(i); }
+                        }
                     }
                 }
             }
@@ -588,11 +604,17 @@ export component LibraryPage inherits Rectangle {
                 max-wide-w: max(120px, root.viewport-w - 395px);
                 icon-commands: "M 2 4.5 L 2 12.5 L 14 12.5 L 14 5.5 L 8 5.5 L 6.5 3.5 L 2 3.5 Z";
                 text: root.game-path == ""
-                    ? I18n.game_path_settings
+                    ? I18n.dialog_add_game
                     : (root.game-name == ""
                         ? root.game-path
                         : root.game-name + " (" + root.game-path + ")");
-                clicked => { root.open-game-settings(); }
+                clicked => {
+                    if (root.game-path == "") {
+                        root.add-game();
+                    } else {
+                        root.open-game-settings();
+                    }
+                }
             }
 
             DockButton {

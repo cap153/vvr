@@ -120,6 +120,9 @@ export component MainWindow inherits Window {
     /// 要给卡片列表恢复的滚动位置；Rust 改一次 token 触发一次应用。
     in-out property <length> cards-scroll-target: 0px;
     in-out property <int> cards-scroll-token: 0;
+    in-out property <length> library-scroll-pos: 0px;
+    in-out property <length> library-scroll-target: 0px;
+    in-out property <int> library-scroll-token: 0;
     in-out property <length> sidebar-width: 236px;
     in property <int> sync-code: 0;
     in property <int> sync-added: 0;
@@ -244,7 +247,7 @@ export component MainWindow inherits Window {
     callback rule-add-vars();
     callback var-picker-close();
     callback var-picker-confirm();
-    callback var-picker-tree-select(path: string);
+    callback var-picker-tree-select(path: string, index: int);
     callback var-picker-tree-toggle(path: string);
     callback var-picker-tree-toggle-all(path: string);
     callback var-picker-card-toggle(index: int);
@@ -255,47 +258,85 @@ export component MainWindow inherits Window {
     VerticalLayout {
         spacing: 0px;
 
-        // ── 顶部：库 / 预览 切换 ───────────────────────────────
+        // ── 顶部：库 / 预览 / 设置 分段导航栏 ───────────────────
         Rectangle {
-            height: 38px;
+            height: 44px;
             background: Theme.header-bg;
+
+            // 底部 1px 分割线，自然衔接预览页侧栏分界线。
+            Rectangle {
+                x: 0px;
+                y: parent.height - 1px;
+                width: 100%;
+                height: 1px;
+                background: Theme.divider;
+            }
 
             HorizontalLayout {
                 x: 0px;
                 y: 0px;
                 width: 100%;
-                height: 100%;
+                height: parent.height - 1px;
                 cross-axis-alignment: center;
-                padding-left: 14px;
-                padding-right: 16px;
-                spacing: 6px;
+                padding-left: 22px;
+                padding-right: 22px;
+                padding-bottom: 1px;
+                spacing: 10px;
 
-                TabButton {
-                    text: I18n.nav_library;
-                    active: root.page == 0;
-                    clicked => { root.nav(0); }
-                }
+                // 分段式暗色胶囊容器（外 10px、内边距 3px、内 Tab 7px，同心圆角）。
+                Rectangle {
+                    height: 34px;
+                    border-radius: 10px;
+                    background: #15151b;
+                    border-width: 1px;
+                    border-color: #ffffff10;
 
-                TabButton {
-                    text: I18n.nav_preview;
-                    active: root.page == 1;
-                    clicked => { root.nav(1); }
-                }
+                    HorizontalLayout {
+                        padding: 3px;
+                        spacing: 3px;
 
-                TabButton {
-                    text: I18n.nav_settings;
-                    active: root.page == 2;
-                    clicked => { root.nav(2); }
+                        TabButton {
+                            text: I18n.nav_library;
+                            icon-commands: "M 2.5 2.5 L 6.8 2.5 L 6.8 6.8 L 2.5 6.8 Z M 9.2 2.5 L 13.5 2.5 L 13.5 6.8 L 9.2 6.8 Z M 2.5 9.2 L 6.8 9.2 L 6.8 13.5 L 2.5 13.5 Z M 9.2 9.2 L 13.5 9.2 L 13.5 13.5 L 9.2 13.5 Z";
+                            active: root.page == 0;
+                            clicked => { root.nav(0); }
+                        }
+
+                        TabButton {
+                            text: I18n.nav_preview;
+                            icon-commands: "M 2.2 3.0 L 13.8 3.0 L 13.8 13.0 L 2.2 13.0 Z M 6.0 3.0 L 6.0 13.0";
+                            active: root.page == 1;
+                            clicked => { root.nav(1); }
+                        }
+
+                        TabButton {
+                            text: I18n.nav_settings;
+                            icon-commands: "M 8.0 2.0 L 13.2 5.0 L 13.2 11.0 L 8.0 14.0 L 2.8 11.0 L 2.8 5.0 Z M 7.0 5.8 L 9.0 5.8 L 10.2 7.0 L 10.2 9.0 L 9.0 10.2 L 7.0 10.2 L 5.8 9.0 L 5.8 7.0 Z";
+                            active: root.page == 2;
+                            clicked => { root.nav(2); }
+                        }
+                    }
                 }
 
                 Rectangle { horizontal-stretch: 1; background: transparent; }
 
-                Text {
-                    text: root.status-code == 1 ? I18n.scanning
-                        : (root.status-code == 2 ? I18n.folder_missing : "");
-                    color: #c9a227;
-                    font-size: 12px;
-                    vertical-alignment: center;
+                if (root.status-code == 1 || root.status-code == 2) : Rectangle {
+                    height: 26px;
+                    width: status-txt.preferred-width + 18px;
+                    border-radius: 13px;
+                    background: #c9a22720;
+                    border-width: 1px;
+                    border-color: #c9a22750;
+
+                    status-txt := Text {
+                        width: 100%;
+                        height: 100%;
+                        text: root.status-code == 1 ? I18n.scanning : I18n.folder_missing;
+                        color: #e6be42;
+                        font-size: 11.5px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
                 }
 
                 if (root.page == 1) : SearchBox {
@@ -312,12 +353,16 @@ export component MainWindow inherits Window {
             viewport-w: root.width;
             game-name: root.game-name;
             game-path: root.game-path;
+            scroll-pos <=> root.library-scroll-pos;
+            scroll-target: root.library-scroll-target;
+            scroll-token: root.library-scroll-token;
             vr-bat: root.vr-bat;
             desktop-bat: root.desktop-bat;
             config-bat: root.config-bat;
             add-library => { root.add-library(); }
             launch-game(mode) => { root.launch-game(mode); }
             open-game-settings => { root.open-game-settings(); }
+            add-game => { root.add-game(); }
             edit-library(index) => { root.edit-library(index); }
             delete-library(index) => { root.delete-library(index); }
             open-library(index) => { root.open-library(index); }
@@ -774,7 +819,7 @@ export component MainWindow inherits Window {
         mouse-pressed: root.mouse-left-pressed;
         closed => { root.var-picker-close(); }
         confirmed => { root.var-picker-confirm(); }
-        tree-select(path) => { root.var-picker-tree-select(path); }
+        tree-select(path, index) => { root.var-picker-tree-select(path, index); }
         tree-toggle(path) => { root.var-picker-tree-toggle(path); }
         tree-toggle-all(path) => { root.var-picker-tree-toggle-all(path); }
         card-toggle(index) => { root.var-picker-card-toggle(index); }

@@ -1,5 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
-import { Theme, TreeRow, VarCard, TipLine, ToolButton } from "theme.slint";
+import { Theme, TreeRow, VarCard, TipLine } from "theme.slint";
+import { DialogButton } from "dialog.slint";
 import { I18n } from "i18n.slint";
 import { TreeRowView } from "tree_row.slint";
 import { VarCardView } from "var_card.slint";
@@ -24,7 +25,7 @@ export component VarPicker inherits Rectangle {
 
     callback closed();
     callback confirmed();
-    callback tree-select(path: string);
+    callback tree-select(path: string, index: int);
     callback tree-toggle(path: string);
     callback tree-toggle-all(path: string);
     callback card-toggle(index: int);
@@ -151,12 +152,12 @@ export component VarPicker inherits Rectangle {
                     alignment: end;
                     spacing: 8px;
 
-                    ToolButton {
+                    DialogButton {
                         text: I18n.cancel;
                         clicked => { root.closed(); }
                     }
 
-                    ToolButton {
+                    DialogButton {
                         text: I18n.confirm;
                         primary: true;
                         clicked => { root.confirmed(); }
@@ -190,7 +191,7 @@ export component VarPicker inherits Rectangle {
                                 guide-gap: 2px;
                                 show-checkbox: true;
                                 show-zero-count: true;
-                                selected => { root.tree-select(root.tree[i].path); }
+                                selected => { root.tree-select(root.tree[i].path, i); }
                                 toggled => { root.tree-toggle(root.tree[i].path); }
                                 toggled_all => { root.tree-toggle-all(root.tree[i].path); }
                             }

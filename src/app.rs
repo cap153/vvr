@@ -102,6 +102,8 @@ struct State {
     card_page_memo: HashMap<String, usize>,
     /// 等卡片布局稳定后再应用到 ScrollView 的滚动位置。
     pending_scroll: Option<PendingScroll>,
+    /// 等库页面布局稳定后再恢复的滚动位置。
+    pending_lib_scroll: Option<f32>,
     /// 预览页搜索词 / 是否有有效搜索 / 当前完整命中。
     search_text: String,
     search_active: bool,
@@ -266,6 +268,7 @@ struct VarPickerState {
     open: bool,
     selection: HashSet<PathBuf>,
     selected_dir: PathBuf,
+    selected_lib: Option<usize>,
     expanded: HashSet<PathBuf>,
     expanded_seeded: bool,
     search: String,
@@ -380,6 +383,7 @@ pub fn run() {
             scroll_memo: HashMap::new(),
             card_page_memo: HashMap::new(),
             pending_scroll: None,
+            pending_lib_scroll: None,
             search_text: String::new(),
             search_active: false,
             search_hits: Vec::new(),
@@ -473,6 +477,8 @@ pub fn run() {
     app.restart_watchers();
     crate::thumbs::init_disk_cache();
 
+    // 在窗口创建前就写入目标尺寸和位置，避免先以默认大小出现在左上角。
+    prepare_window(&app.ui);
     app.ui.show().expect("显示窗口失败");
     // 立刻按 75% 居中一次，避免先看到默认大小再跳；延迟那一拍仍保留，
     // 用来兜住 winit 在窗口 map 后再次应用尺寸/位置的情况。
@@ -503,6 +509,79 @@ pub fn run() {
     crate::paths::flush_async_writes();
     cache::flush();
 }
+
+/// 在窗口创建前，按鼠标所在显示器的工作区写入初始尺寸和居中位置。
+/// 否则 winit 会先以默认大小把窗口映射到左上角，再由 fit_window 跳到 75%。
+#[cfg(windows)]
+fn prepare_window(ui: &MainWindow) {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITORINFO, MONITOR_DEFAULTTONEAREST, MonitorFromPoint,
+    };
+    use windows_sys::Win32::UI::HiDpi::{
+        AdjustWindowRectExForDpi, GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, WS_OVERLAPPEDWINDOW};
+
+    let mut point = POINT { x: 0, y: 0 };
+    let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    let ok = unsafe { GetCursorPos(&mut point) != 0 };
+    if !ok {
+        return;
+    }
+    let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) };
+    if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+        return;
+    }
+
+    let work = info.rcWork;
+    let aw = (work.right - work.left) as f32;
+    let ah = (work.bottom - work.top) as f32;
+    let monitor_w = (info.rcMonitor.right - info.rcMonitor.left) as f32;
+    let monitor_h = (info.rcMonitor.bottom - info.rcMonitor.top) as f32;
+    // 与 fit_window 使用同一目标：75% 显示器，并受工作区限制。
+    let target_w = (monitor_w * 0.75).min(aw);
+    let target_h = (monitor_h * 0.75).min(ah);
+
+    // Slint 的 set_size 是客户区，fit_window 调整的是外框；先扣掉标题栏和边框。
+    let mut dpi_x = 0u32;
+    let mut dpi_y = 0u32;
+    let dpi = if unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) } == 0
+        && dpi_x > 0
+    {
+        dpi_x
+    } else {
+        unsafe { GetDpiForSystem() }
+    };
+    let mut frame = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let has_frame =
+        unsafe { AdjustWindowRectExForDpi(&mut frame, WS_OVERLAPPEDWINDOW, 0, 0, dpi) } != 0;
+    let (frame_w, frame_h) = if has_frame {
+        (
+            (frame.right - frame.left) as f32,
+            (frame.bottom - frame.top) as f32,
+        )
+    } else {
+        (0.0, 0.0)
+    };
+    let inner_w = (target_w - frame_w).max(1.0) as i32;
+    let inner_h = (target_h - frame_h).max(1.0) as i32;
+    let x = work.left + ((aw - target_w) / 2.0) as i32;
+    let y = work.top + ((ah - target_h) / 2.0) as i32;
+    ui.window()
+        .set_size(slint::PhysicalSize::new(inner_w as u32, inner_h as u32));
+    ui.window()
+        .set_position(slint::PhysicalPosition::new(x, y));
+}
+
+#[cfg(not(windows))]
+fn prepare_window(_ui: &MainWindow) {}
 
 /// 按窗口所在显示器的可用区域修正尺寸并居中（全部用物理像素，
 /// 绕开 Slint 逻辑坐标在高 DPI 下的换算偏差）。
@@ -706,7 +785,9 @@ impl App {
 
         let a = self.clone();
         self.ui
-            .on_var_picker_tree_select(move |path| a.var_picker_tree_select(path.to_string()));
+            .on_var_picker_tree_select(move |path, index| {
+                a.var_picker_tree_select(path.to_string(), index)
+            });
 
         let a = self.clone();
         self.ui
@@ -1398,6 +1479,18 @@ impl App {
         self.ui.set_cards_scroll_token(token);
     }
 
+    fn poll_pending_lib_scroll(self: &Rc<Self>) {
+        let Some(y) = self.st.borrow_mut().pending_lib_scroll.take() else {
+            return;
+        };
+        if self.st.borrow().page != 0 {
+            return;
+        }
+        self.ui.set_library_scroll_target(y);
+        let token = self.ui.get_library_scroll_token().wrapping_add(1);
+        self.ui.set_library_scroll_token(token);
+    }
+
     // ── 页面切换 ─────────────────────────────────────────────
 
     fn nav(self: &Rc<Self>, page: i32) {
@@ -1415,6 +1508,10 @@ impl App {
         self.ui.set_page(page);
         if page != 2 {
             self.ui.set_settings_game_open(false);
+        }
+        if page == 0 {
+            let y = self.ui.get_library_scroll_pos().max(0.0);
+            self.st.borrow_mut().pending_lib_scroll = Some(y);
         }
         if page == 1 {
             let preset_key = self.st.borrow().preset_cat.clone();
@@ -1802,6 +1899,7 @@ impl App {
 
     fn poll(self: &Rc<Self>) {
         self.poll_pending_scroll();
+        self.poll_pending_lib_scroll();
         self.poll_watch();
 
         let mut thumb_usage = None;
@@ -2183,6 +2281,17 @@ impl App {
     // ── 模型重建 ─────────────────────────────────────────────
 
     fn rebuild_libraries(self: &Rc<Self>) {
+        let (pending_scroll, on_lib_page) = {
+            let st = self.st.borrow();
+            (st.pending_lib_scroll, st.page == 0)
+        };
+        let lib_scroll = pending_scroll.unwrap_or_else(|| {
+            if on_lib_page {
+                self.ui.get_library_scroll_pos().max(0.0)
+            } else {
+                0.0
+            }
+        });
         let mut jobs = Vec::new();
         {
             let mut st = self.st.borrow_mut();
@@ -2259,6 +2368,14 @@ impl App {
 
             st.libs_model.set_vec(rows);
             st.all = all;
+            if st.libs.is_empty() {
+                st.pending_lib_scroll = None;
+            } else if lib_scroll > 0.0 {
+                st.pending_lib_scroll = Some(lib_scroll);
+            }
+        }
+        if self.st.borrow().libs.is_empty() {
+            self.ui.set_library_scroll_pos(0.0);
         }
 
         for job in jobs {
@@ -4305,6 +4422,7 @@ impl App {
         {
             let mut st = self.st.borrow_mut();
             st.var_picker.selected_dir.clear();
+            st.var_picker.selected_lib = None;
             st.var_picker.search.clear();
             st.var_picker.page = 0;
             st.var_picker.scroll_memo.clear();
@@ -4360,7 +4478,7 @@ impl App {
         self.rebuild_var_picker_tree();
     }
 
-    fn var_picker_tree_select(self: &Rc<Self>, path: String) {
+    fn var_picker_tree_select(self: &Rc<Self>, path: String, row_index: i32) {
         let dir = if path == ALL_LIBS {
             PathBuf::new()
         } else {
@@ -4368,7 +4486,11 @@ impl App {
         };
         {
             let st = self.st.borrow();
-            if st.var_picker.selected_dir == dir && st.var_picker.search.is_empty() {
+            let selected_lib = picker_tree_library_root(&st, row_index.max(0) as usize);
+            if st.var_picker.selected_dir == dir
+                && st.var_picker.selected_lib == selected_lib
+                && st.var_picker.search.is_empty()
+            {
                 return;
             }
         }
@@ -4376,7 +4498,9 @@ impl App {
         self.save_var_picker_page();
         {
             let mut st = self.st.borrow_mut();
+            let selected_lib = picker_tree_library_root(&st, row_index.max(0) as usize);
             st.var_picker.selected_dir = dir;
+            st.var_picker.selected_lib = selected_lib;
             st.var_picker.search.clear();
             let key = var_picker_view_key(&st.var_picker);
             st.var_picker.page = st.var_picker.page_memo.get(&key).copied().unwrap_or(0);
@@ -4501,12 +4625,24 @@ impl App {
     fn rebuild_var_picker_tree(self: &Rc<Self>) {
         let all_label = self.ui.global::<I18n>().get_all_libraries().to_string();
         let st = self.st.borrow();
+        let selected_lib = if st.var_picker.selected_dir.as_os_str().is_empty() {
+            None
+        } else {
+            st.var_picker
+                .selected_lib
+                .filter(|i| {
+                    st.libs
+                        .get(*i)
+                        .is_some_and(|lib| under(&st.var_picker.selected_dir, &lib.path))
+                })
+                .or_else(|| library_index_for_path(&st.libs, &st.var_picker.selected_dir))
+        };
         let ctx = TreeCtx {
             all: &st.all,
             expanded: &st.var_picker.expanded,
             selected: &st.var_picker.selected_dir,
-            selected_lib: None,
-            select_within_lib: false,
+            selected_lib,
+            select_within_lib: true,
             selection: &st.var_picker.selection,
         };
         let mut rows = Vec::new();
@@ -6054,6 +6190,7 @@ fn validate_var_picker_dir(picker: &mut VarPickerState, roots: &[PathBuf]) {
         .any(|root| under(&picker.selected_dir, root))
     {
         picker.selected_dir.clear();
+        picker.selected_lib = None;
         picker.page = 0;
     }
 }
@@ -7072,6 +7209,20 @@ fn child_dirs(all: &[VarPackage], dir: &Path) -> Vec<PathBuf> {
 fn tree_library_root(st: &State, mut index: usize) -> Option<usize> {
     loop {
         let row = st.tree.row_data(index)?;
+        if row.depth == 0 {
+            let path = Path::new(row.path.as_str());
+            return st
+                .libs
+                .iter()
+                .position(|lib| path_key(&lib.path) == path_key(path));
+        }
+        index = index.checked_sub(1)?;
+    }
+}
+
+fn picker_tree_library_root(st: &State, mut index: usize) -> Option<usize> {
+    loop {
+        let row = st.var_picker_tree.row_data(index)?;
         if row.depth == 0 {
             let path = Path::new(row.path.as_str());
             return st

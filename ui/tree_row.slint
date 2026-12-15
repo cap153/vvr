@@ -340,7 +340,7 @@ export component TreeRowView inherits Rectangle {
                     viewbox-height: 10;
                     stroke: root.item.fresh
                         ? (arrow-ta.has-hover ? #c2f2d4 : Theme.new-lib)
-                        : (arrow-ta.has-hover ? #ffffff : #ffffff24);
+                        : (arrow-ta.has-hover ? #ffffff : #ffffff4d);
                     stroke-width: 1.4px;
                     stroke-line-cap: round;
                     stroke-line-join: round;
@@ -357,7 +357,7 @@ export component TreeRowView inherits Rectangle {
                     width: 3px;
                     height: 3px;
                     border-radius: 1.5px;
-                    background: root.item.fresh ? Theme.new-lib : #ffffff24;
+                    background: root.item.fresh ? Theme.new-lib : #ffffff4d;
                 }
 
                 // 展开时从向下箭头尖端下方接出 1px 短线到底部，与子项引导线连贯对接。

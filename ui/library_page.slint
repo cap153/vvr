@@ -1,185 +1,699 @@
 import { ScrollView } from "std-widgets.slint";
-import { Theme, LibraryRow, ToolButton } from "theme.slint";
+import { Theme, LibraryRow } from "theme.slint";
 import { I18n } from "i18n.slint";
+
+component CardIconButton inherits Rectangle {
+    in property <string> icon-commands: "";
+    in property <bool> danger: false;
+    in property <bool> enabled: true;
+    out property <bool> hovered: ta.has-hover;
+    callback clicked();
+
+    width: 28px;
+    height: 28px;
+    border-radius: 7px;
+    border-width: 1px;
+    border-color: ta.has-hover
+        ? (root.danger ? Theme.danger.transparentize(0.25) : #ffffff38)
+        : #ffffff1e;
+    background: ta.has-hover
+        ? (root.danger ? Theme.danger.transparentize(0.22) : #1a1a22e6)
+        : #121218b8;
+    animate background, border-color { duration: 120ms; easing: ease-out; }
+
+    Path {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 13px;
+        height: 13px;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        commands: root.icon-commands;
+        stroke: ta.has-hover ? #ffffff : #e4e4ec;
+        stroke-width: 1.45px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        fill: transparent;
+    }
+
+    ta := TouchArea {
+        width: 100%;
+        height: 100%;
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component LibraryCard inherits Rectangle {
+    in property <LibraryRow> lib;
+    callback cover-clicked();
+    callback open-clicked();
+    callback edit-clicked();
+    callback delete-clicked();
+
+    private property <bool> card-hovered:
+        cover-ta.has-hover || open-btn.hovered || edit-btn.hovered || del-btn.hovered;
+
+    border-radius: 12px;
+    background: Theme.card-bg;
+    drop-shadow-blur: root.card-hovered ? 18px : 8px;
+    drop-shadow-color: root.card-hovered ? #00000080 : #00000038;
+    drop-shadow-offset-y: root.card-hovered ? 4px : 2px;
+
+    // 内部裁切容器：保证封面和渐变压在圆角内，同时不影响外层阴影。
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: 12px;
+        clip: true;
+        background: #14141a;
+
+        if (root.lib.has-cover) : Image {
+            width: 100%;
+            height: 100%;
+            source: root.lib.cover;
+            image-fit: cover;
+        }
+
+        // 无封面时的居中毛玻璃占位徽章。
+        if (!root.lib.has-cover) : Rectangle {
+            width: 100%;
+            height: 100%;
+            background: @linear-gradient(155deg, #1d1d26 0%, #131319 100%);
+
+            Rectangle {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - 64px - self.height) / 2;
+                width: 60px;
+                height: 60px;
+                border-radius: 16px;
+                background: #ffffff08;
+                border-width: 1px;
+                border-color: #ffffff12;
+
+                Path {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    width: 26px;
+                    height: 26px;
+                    viewbox-width: 16;
+                    viewbox-height: 16;
+                    commands: "M 2 4.5 L 2 12.5 L 14 12.5 L 14 5.5 L 8 5.5 L 6.5 3.5 L 2 3.5 Z";
+                    stroke: Theme.text-dim.transparentize(0.25);
+                    stroke-width: 1.3px;
+                    stroke-line-cap: round;
+                    stroke-line-join: round;
+                    fill: #ffffff0a;
+                }
+            }
+        }
+
+        // 顶部保持通透（仅 14% 压暗），底部平滑加深以衬托标题与路径。
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            background: @linear-gradient(
+                180deg,
+                rgba(10, 10, 14, 0.14) 0%,
+                rgba(10, 10, 14, 0.02) 42%,
+                rgba(10, 10, 14, 0.58) 72%,
+                rgba(10, 10, 14, 0.94) 100%
+            );
+        }
+
+        // 悬停卡片时在底部泛起极淡的柔紫氛围光。
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            opacity: root.card-hovered ? 1.0 : 0.0;
+            animate opacity { duration: 150ms; easing: ease-out; }
+            background: @linear-gradient(
+                180deg,
+                rgba(0, 0, 0, 0.0) 55%,
+                Theme.accent.transparentize(0.88) 100%
+            );
+        }
+
+        cover-ta := TouchArea {
+            width: 100%;
+            height: 100%;
+            mouse-cursor: pointer;
+            clicked => { root.cover-clicked(); }
+        }
+
+        // 卡片内容层：右上角悬停浮现操作按钮，左下角展示标题、包数胶囊和路径。
+        VerticalLayout {
+            padding: 12px;
+            spacing: 5px;
+
+            HorizontalLayout {
+                spacing: 6px;
+                opacity: root.card-hovered ? 1.0 : 0.0;
+                animate opacity { duration: 140ms; easing: ease-out; }
+
+                Rectangle { horizontal-stretch: 1; background: transparent; }
+
+                open-btn := CardIconButton {
+                    enabled: root.card-hovered;
+                    icon-commands: "M 2 4.5 L 2 12.5 L 14 12.5 L 14 5.5 L 8 5.5 L 6.5 3.5 L 2 3.5 Z";
+                    clicked => { root.open-clicked(); }
+                }
+
+                edit-btn := CardIconButton {
+                    enabled: root.card-hovered;
+                    icon-commands: "M 2.5 13.5 L 3.4 10.2 L 10.6 3.0 L 13.0 5.4 L 5.8 12.6 Z M 9.4 4.2 L 11.8 6.6";
+                    clicked => { root.edit-clicked(); }
+                }
+
+                del-btn := CardIconButton {
+                    enabled: root.card-hovered;
+                    danger: true;
+                    icon-commands: "M 3.2 4.5 L 12.8 4.5 M 5.8 4.5 L 5.8 2.8 L 10.2 2.8 L 10.2 4.5 M 4.4 4.5 L 5.0 13.2 L 11.0 13.2 L 11.6 4.5 M 6.8 7.0 L 6.8 10.8 M 9.2 7.0 L 9.2 10.8";
+                    clicked => { root.delete-clicked(); }
+                }
+            }
+
+            Rectangle { vertical-stretch: 1; background: transparent; }
+
+            HorizontalLayout {
+                spacing: 8px;
+
+                Text {
+                    min-width: 0px;
+                    horizontal-stretch: 1;
+                    text: root.lib.name;
+                    color: #ffffff;
+                    font-size: 15.5px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                // 独立的包数量/状态磨砂胶囊徽章。
+                VerticalLayout {
+                    alignment: center;
+
+                    Rectangle {
+                        width: badge-text.preferred-width + 14px;
+                        height: 20px;
+                        border-radius: 10px;
+                        border-width: 1px;
+                        border-color: root.lib.missing
+                            ? Theme.danger.transparentize(0.45)
+                            : #ffffff22;
+                        background: root.lib.missing
+                            ? Theme.danger.transparentize(0.8)
+                            : #0f0f15b8;
+
+                        badge-text := Text {
+                            width: 100%;
+                            height: 100%;
+                            text: root.lib.missing
+                                ? I18n.folder_missing
+                                : (root.lib.scanning
+                                    ? I18n.scanning
+                                    : I18n.packages(root.lib.vars));
+                            color: root.lib.missing ? Theme.danger : #e8e8f2;
+                            font-size: 10.5px;
+                            font-weight: 500;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+
+            Text {
+                min-width: 0px;
+                text: root.lib.path;
+                color: #ffffff96;
+                font-size: 11px;
+                overflow: elide;
+            }
+        }
+    }
+
+    // 顶层 1px 描边覆盖层：防止封面图边缘溢色，悬停亮起淡紫描边。
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: root.lib.missing
+            ? (root.card-hovered ? Theme.danger : Theme.danger.transparentize(0.45))
+            : (root.card-hovered ? Theme.accent.transparentize(0.2) : #ffffff14);
+        background: transparent;
+        animate border-color { duration: 140ms; easing: ease-out; }
+    }
+}
+
+component AddLibraryButton inherits Rectangle {
+    in property <string> text: "";
+    callback clicked();
+
+    width: add-txt.preferred-width + 42px;
+    height: 30px;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: ta.has-hover
+        ? Theme.accent.transparentize(0.18)
+        : Theme.accent.transparentize(0.45);
+    background: ta.has-hover
+        ? Theme.accent.transparentize(0.72)
+        : Theme.accent.transparentize(0.84);
+    animate background, border-color { duration: 120ms; easing: ease-out; }
+
+    HorizontalLayout {
+        alignment: center;
+        spacing: 6px;
+
+        Rectangle {
+            width: 12px;
+            height: 100%;
+            background: transparent;
+
+            Path {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                width: 12px;
+                height: 12px;
+                viewbox-width: 16;
+                viewbox-height: 16;
+                commands: "M 8 3 L 8 13 M 3 8 L 13 8";
+                stroke: ta.has-hover ? #ffffff : #e4dcff;
+                stroke-width: 1.6px;
+                stroke-line-cap: round;
+                fill: transparent;
+            }
+        }
+
+        add-txt := Text {
+            text: root.text;
+            color: ta.has-hover ? #ffffff : #ece6ff;
+            font-size: 12px;
+            font-weight: 500;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        width: 100%;
+        height: 100%;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component DockButton inherits Rectangle {
+    in property <string> text: "";
+    in property <string> icon-commands: "";
+    /// 0 = 柔白磨砂无框胶囊（路径 / 设置），1 = 柔紫玻璃（桌面），2 = 冰青玻璃（VR）
+    in property <int> kind: 0;
+    in property <bool> enabled: true;
+    in property <bool> wide: false;
+    in property <length> max-wide-w: 400px;
+    callback clicked();
+    callback hovered(bool, length);
+
+    private property <length> ideal-w:
+        path-measure.preferred-width + (root.icon-commands != "" ? 43px : 24px);
+
+    width: root.wide
+        ? min(self.ideal-w, root.max-wide-w)
+        : (root.kind > 0 ? 110px : 92px);
+    height: 34px;
+    border-radius: 9px;
+    border-width: 0px;
+    background: !root.enabled
+        ? rgba(255, 255, 255, 0.03)
+        : (root.kind == 2
+            ? (ta.has-hover ? rgba(56, 189, 248, 0.26) : rgba(56, 189, 248, 0.15))
+            : (root.kind == 1
+                ? (ta.has-hover ? Theme.accent.transparentize(0.72) : Theme.accent.transparentize(0.83))
+                : (ta.has-hover ? rgba(255, 255, 255, 0.13) : rgba(255, 255, 255, 0.06))));
+    opacity: root.enabled ? 1.0 : 0.4;
+    animate background { duration: 120ms; easing: ease-out; }
+
+    path-measure := Text {
+        visible: false;
+        text: root.text;
+        font-size: 11.5px;
+        wrap: no-wrap;
+    }
+
+    if (root.wide) : HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 7px;
+
+        if (root.icon-commands != "") : Rectangle {
+            width: 14px;
+            height: 100%;
+            background: transparent;
+
+            Path {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                width: 13px;
+                height: 13px;
+                viewbox-width: 16;
+                viewbox-height: 16;
+                commands: root.icon-commands;
+                stroke: ta.has-hover ? Theme.text : Theme.text-dim;
+                stroke-width: 1.4px;
+                stroke-line-cap: round;
+                stroke-line-join: round;
+                fill: transparent;
+            }
+        }
+
+        Text {
+            min-width: 0px;
+            horizontal-stretch: 1;
+            text: root.text;
+            color: ta.has-hover ? #ffffff : Theme.text;
+            font-size: 11.5px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    if (!root.wide) : HorizontalLayout {
+        alignment: center;
+        spacing: 6px;
+
+        if (root.icon-commands != "") : Rectangle {
+            width: 14px;
+            height: 100%;
+            background: transparent;
+
+            Path {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                width: 13px;
+                height: 13px;
+                viewbox-width: 16;
+                viewbox-height: 16;
+                commands: root.icon-commands;
+                stroke: root.kind == 2
+                    ? #d8f2ff
+                    : (root.kind == 1 ? #e4dcff : (ta.has-hover ? #ffffff : Theme.text-dim));
+                stroke-width: 1.45px;
+                stroke-line-cap: round;
+                stroke-line-join: round;
+                fill: transparent;
+            }
+        }
+
+        Text {
+            text: root.text;
+            color: root.kind == 2
+                ? #e6f7ff
+                : (root.kind == 1 ? #ece6ff : (ta.has-hover ? #ffffff : Theme.text));
+            font-size: root.kind > 0 ? 12px : 11.5px;
+            font-weight: root.kind > 0 ? 500 : 400;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+        changed has-hover => { root.hovered(self.has-hover, root.absolute-position.x + root.width / 2); }
+    }
+}
 
 export component LibraryPage inherits Rectangle {
     in property <[LibraryRow]> libraries: [];
+    in property <bool> can-launch: false;
+    in property <length> viewport-w: 1000px;
+    in property <string> game-name: "";
+    in property <string> game-path: "";
+    in property <string> vr-bat: "";
+    in property <string> desktop-bat: "";
+    in property <string> config-bat: "";
+
+    private property <string> launch-tip: "";
+    private property <length> launch-tip-x: 0px;
 
     callback add-library();
     callback edit-library(index: int);
     callback delete-library(index: int);
     callback open-library(index: int);
     callback cover-click(index: int);
+    callback launch-game(mode: int);
+    callback open-game-settings();
 
     vertical-stretch: 1;
     min-height: 0px;
     background: Theme.bg;
 
     VerticalLayout {
-        padding: 22px;
-        spacing: 14px;
+        padding: 0px;
+        spacing: 0px;
 
-        HorizontalLayout {
-            spacing: 10px;
-
-            Text {
-                text: I18n.library_folders;
-                color: Theme.text;
-                font-size: 18px;
-                font-weight: 700;
-                vertical-alignment: center;
-            }
-
-            Text {
-                text: I18n.library_count(root.libraries.length);
-                color: Theme.text-dim;
-                font-size: 12px;
-                vertical-alignment: center;
-            }
-
-            Rectangle { horizontal-stretch: 1; background: transparent; }
-
-            ToolButton {
-                text: I18n.add_library;
-                primary: true;
-                clicked => { root.add-library(); }
-            }
-        }
-
-        if (root.libraries.length == 0) : VerticalLayout {
-            vertical-stretch: 1;
-            alignment: center;
-            spacing: 8px;
-
-            Text {
-                text: I18n.no_libraries;
-                color: Theme.text-dim;
-                font-size: 15px;
-                horizontal-alignment: center;
-            }
-
-            Text {
-                text: I18n.no_libraries_hint;
-                color: Theme.text-disabled;
-                font-size: 12px;
-                horizontal-alignment: center;
-            }
-        }
-
-        if (root.libraries.length > 0) : lib-view := ScrollView {
-            horizontal-stretch: 1;
+        // 上半区：顶部栏 + 封面网格（收紧顶部留白，底部直接衔接 dock）
+        VerticalLayout {
             vertical-stretch: 1;
             min-height: 0px;
-            content-width: self.visible-width;
+            padding-left: 22px;
+            padding-right: 22px;
+            padding-top: 8px;
+            padding-bottom: 0px;
+            spacing: 8px;
 
-            // 正方形卡片，目标边长约 260px。
-            property <int> lib-cols: Math.max(1, Math.floor((self.width - 4px) / 260px));
-            property <length> lib-card-w: Math.max(240px, (self.visible-width - (self.lib-cols - 1) * 14px) / self.lib-cols);
+            // 顶部栏
+            HorizontalLayout {
+                spacing: 10px;
 
-            GridLayout {
-                spacing: 14px;
-
-                for lib[i] in root.libraries : Rectangle {
-                    row: i / lib-view.lib-cols;
-                    col: Math.mod(i, lib-view.lib-cols);
-                    min-width: lib-view.lib-card-w;
-                    max-width: lib-view.lib-card-w;
-                    height: lib-view.lib-card-w;
-                    border-radius: 10px;
-                    clip: true;
-                    background: Theme.card-bg;
-
-                    // 封面：该库第一个有效包的预览图
-                    Image {
-                        width: 100%;
-                        height: 100%;
-                        source: root.libraries[i].cover;
-                        image-fit: cover;
-                    }
+                VerticalLayout {
+                    alignment: center;
 
                     Rectangle {
-                        width: 100%;
-                        height: 100%;
-                        background: @linear-gradient(180deg, rgba(0, 0, 0, 0.7) 0%, rgba(0, 0, 0, 0.25) 38%, rgba(0, 0, 0, 0.95) 100%);
-                    }
+                        width: count-txt.preferred-width + 18px;
+                        height: 26px;
+                        border-radius: 13px;
+                        background: #ffffff0a;
+                        border-width: 1px;
+                        border-color: #ffffff14;
 
-                    if (!root.libraries[i].has-cover) : Path {
-                        x: (parent.width - 56px) / 2;
-                        y: 64px;
-                        width: 56px;
-                        height: 44px;
-                        viewbox-width: 56;
-                        viewbox-height: 44;
-                        commands: "M 0 3 L 19 3 L 25 11 L 56 11 L 56 44 L 0 44 Z";
-                        fill: rgba(255, 255, 255, 0.09);
-                    }
-
-                    TouchArea {
-                        width: 100%;
-                        height: 100%;
-                        mouse-cursor: pointer;
-                        clicked => { root.cover-click(i); }
-                    }
-
-                    VerticalLayout {
-                        padding: 12px;
-                        spacing: 4px;
-
-                        HorizontalLayout {
-                            spacing: 8px;
-
-                            Rectangle { horizontal-stretch: 1; background: transparent; }
-
-                            ToolButton {
-                                text: I18n.open;
-                                clicked => { root.open-library(i); }
-                            }
-
-                            ToolButton {
-                                text: I18n.edit;
-                                clicked => { root.edit-library(i); }
-                            }
-
-                            ToolButton {
-                                text: I18n.delete;
-                                clicked => { root.delete-library(i); }
-                            }
-                        }
-
-                        Rectangle { vertical-stretch: 1; background: transparent; }
-
-                        HorizontalLayout {
-                            spacing: 8px;
-
-                            Text {
-                                text: root.libraries[i].name;
-                                color: #ffffff;
-                                font-size: 16px;
-                                font-weight: 700;
-                                overflow: elide;
-                            }
-
-                            Text {
-                                text: root.libraries[i].missing
-                                    ? I18n.folder_missing
-                                    : (root.libraries[i].scanning
-                                        ? I18n.scanning
-                                        : I18n.packages(root.libraries[i].vars));
-                                color: root.libraries[i].missing ? Theme.danger : Theme.text;
-                                font-size: 11px;
-                                vertical-alignment: center;
-                            }
-                        }
-
-                        Text {
-                            text: root.libraries[i].path;
-                            color: Theme.text;
-                            font-size: 11px;
-                            overflow: elide;
+                        count-txt := Text {
+                            width: 100%;
+                            height: 100%;
+                            text: I18n.library_count(root.libraries.length);
+                            color: Theme.text-dim;
+                            font-size: 11.5px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
                         }
                     }
                 }
+
+                Rectangle { horizontal-stretch: 1; background: transparent; }
+
+                AddLibraryButton {
+                    text: I18n.add_library;
+                    clicked => { root.add-library(); }
+                }
             }
+
+            // 空状态
+            if (root.libraries.length == 0) : VerticalLayout {
+                vertical-stretch: 1;
+                alignment: center;
+                spacing: 8px;
+
+                Text {
+                    text: I18n.no_libraries;
+                    color: Theme.text-dim;
+                    font-size: 15px;
+                    horizontal-alignment: center;
+                }
+
+                Text {
+                    text: I18n.no_libraries_hint;
+                    color: Theme.text-disabled;
+                    font-size: 12px;
+                    horizontal-alignment: center;
+                }
+            }
+
+            // 库封面网格
+            if (root.libraries.length > 0) : lib-view := ScrollView {
+                horizontal-stretch: 1;
+                vertical-stretch: 1;
+                min-height: 0px;
+                content-width: self.visible-width;
+
+                // 正方形卡片，目标边长约 260px。
+                property <int> lib-cols: Math.max(1, Math.floor((self.width - 4px) / 260px));
+                property <length> lib-card-w: Math.max(240px, (self.visible-width - (self.lib-cols - 1) * 14px) / self.lib-cols);
+
+                GridLayout {
+                    padding-bottom: 64px;
+                    spacing: 14px;
+
+                    for lib[i] in root.libraries : LibraryCard {
+                        row: i / lib-view.lib-cols;
+                        col: Math.mod(i, lib-view.lib-cols);
+                        min-width: lib-view.lib-card-w;
+                        max-width: lib-view.lib-card-w;
+                        height: lib-view.lib-card-w;
+                        lib: root.libraries[i];
+                        cover-clicked => { root.cover-click(i); }
+                        open-clicked => { root.open-library(i); }
+                        edit-clicked => { root.edit-library(i); }
+                        delete-clicked => { root.delete-library(i); }
+                    }
+                }
+            }
+        }
+
+    }
+
+    // 底部居中悬浮 macOS Dock（单层极细微边框 + 均匀深熏玻璃底 + 内部按钮全无框）
+    Rectangle {
+        x: (root.width - self.width) / 2;
+        y: root.height - self.height - 4px;
+        width: min(root.viewport-w - 44px, path-btn.width + 351px);
+        height: 44px;
+        z: 50;
+        border-radius: 14px;
+        // Skia 渲染器支持真毛玻璃模糊，滚动卡片会实时虚化透出。
+        backdrop-blur: 20px;
+        background: rgba(25, 26, 34, 0.72);
+        border-width: 1px;
+        border-color: rgba(255, 255, 255, 0.10);
+        drop-shadow-blur: 28px;
+        drop-shadow-color: #000000b0;
+        drop-shadow-offset-y: 8px;
+
+        TouchArea {
+            width: 100%;
+            height: 100%;
+        }
+
+        HorizontalLayout {
+            x: 0px;
+            y: 0px;
+            width: 100%;
+            height: 100%;
+            padding: 5px;
+            spacing: 5px;
+
+            path-btn := DockButton {
+                wide: true;
+                max-wide-w: max(120px, root.viewport-w - 395px);
+                icon-commands: "M 2 4.5 L 2 12.5 L 14 12.5 L 14 5.5 L 8 5.5 L 6.5 3.5 L 2 3.5 Z";
+                text: root.game-path == ""
+                    ? I18n.game_path_settings
+                    : (root.game-name == ""
+                        ? root.game-path
+                        : root.game-name + " (" + root.game-path + ")");
+                clicked => { root.open-game-settings(); }
+            }
+
+            DockButton {
+                kind: 0;
+                icon-commands: "M 2.5 5 L 13.5 5 M 2.5 11 L 13.5 11 M 6 3.2 L 6 6.8 M 10.5 9.2 L 10.5 12.8";
+                text: I18n.vam_config;
+                enabled: root.can-launch;
+                clicked => { root.launch-game(2); }
+                hovered(on, ax) => {
+                    if (on) {
+                        root.launch-tip = root.config-bat;
+                        root.launch-tip-x = ax - root.absolute-position.x;
+                    } else if (root.launch-tip == root.config-bat) {
+                        root.launch-tip = "";
+                    }
+                }
+            }
+
+            // 分隔竖线
+            Rectangle {
+                width: 9px;
+                height: 100%;
+                background: transparent;
+
+                Rectangle {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    width: 1px;
+                    height: 18px;
+                    border-radius: 0.5px;
+                    background: rgba(255, 255, 255, 0.12);
+                }
+            }
+
+            DockButton {
+                kind: 1;
+                icon-commands: "M 2 3.5 L 14 3.5 L 14 10.8 L 2 10.8 Z M 6 13.2 L 10 13.2 M 8 10.8 L 8 13.2";
+                text: I18n.launch_desktop;
+                enabled: root.can-launch;
+                clicked => { root.launch-game(1); }
+                hovered(on, ax) => {
+                    if (on) {
+                        root.launch-tip = root.desktop-bat;
+                        root.launch-tip-x = ax - root.absolute-position.x;
+                    } else if (root.launch-tip == root.desktop-bat) {
+                        root.launch-tip = "";
+                    }
+                }
+            }
+
+            DockButton {
+                kind: 2;
+                icon-commands: "M 2 5.2 L 14 5.2 L 14 11.5 L 9.8 11.5 L 8.6 9.6 L 7.4 9.6 L 6.2 11.5 L 2 11.5 Z M 4.8 8.2 L 6.2 8.2 M 9.8 8.2 L 11.2 8.2";
+                text: I18n.launch_vr;
+                enabled: root.can-launch;
+                clicked => { root.launch-game(0); }
+                hovered(on, ax) => {
+                    if (on) {
+                        root.launch-tip = root.vr-bat;
+                        root.launch-tip-x = ax - root.absolute-position.x;
+                    } else if (root.launch-tip == root.vr-bat) {
+                        root.launch-tip = "";
+                    }
+                }
+            }
+        }
+    }
+
+    if (root.launch-tip != "") : Rectangle {
+        property <length> box-w: min(root.width - 8px,
+            launch-tip-measure.preferred-width + 20px);
+
+        x: max(4px, min(root.launch-tip-x - self.box-w / 2, root.width - self.box-w - 4px));
+        y: max(2px, root.height - 48px - 8px - self.height);
+        width: self.box-w;
+        height: launch-tip-body.preferred-height + 10px;
+        z: 100;
+        border-radius: 6px;
+        background: Theme.card-bg;
+        border-width: 1px;
+        border-color: Theme.card-border;
+        drop-shadow-blur: 12px;
+        drop-shadow-color: #00000070;
+        drop-shadow-offset-y: 3px;
+
+        launch-tip-measure := Text {
+            visible: false;
+            text: root.launch-tip;
+            font-size: 11px;
+            wrap: no-wrap;
+        }
+
+        launch-tip-body := Text {
+            x: 10px;
+            y: 5px;
+            width: parent.width - 20px;
+            text: root.launch-tip;
+            color: Theme.text-dim;
+            font-size: 11px;
+            wrap: char-wrap;
+            height: self.preferred-height;
         }
     }
 }

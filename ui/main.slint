@@ -153,6 +153,11 @@ export component MainWindow inherits Window {
 
     in property <[string]> game-names: [];
     in property <string> game-path: "";
+    in property <string> game-name: "";
+    in property <string> vr-bat: "";
+    in property <string> desktop-bat: "";
+    in property <string> config-bat: "";
+    in-out property <bool> settings-game-open: false;
     in property <bool> has-games: false;
     in-out property <int> game-index: 0;
     in-out property <bool> auto-dependencies: true;
@@ -165,6 +170,8 @@ export component MainWindow inherits Window {
 
     callback nav(page: int);
     callback add-library();
+    callback launch-game(mode: int);
+    callback open-game-settings();
     callback edit-library(index: int);
     callback delete-library(index: int);
     callback open-library(index: int);
@@ -301,7 +308,16 @@ export component MainWindow inherits Window {
 
         if (root.page == 0) : LibraryPage {
             libraries: root.libraries;
+            can-launch: root.game-path != "";
+            viewport-w: root.width;
+            game-name: root.game-name;
+            game-path: root.game-path;
+            vr-bat: root.vr-bat;
+            desktop-bat: root.desktop-bat;
+            config-bat: root.config-bat;
             add-library => { root.add-library(); }
+            launch-game(mode) => { root.launch-game(mode); }
+            open-game-settings => { root.open-game-settings(); }
             edit-library(index) => { root.edit-library(index); }
             delete-library(index) => { root.delete-library(index); }
             open-library(index) => { root.open-library(index); }
@@ -630,6 +646,7 @@ export component MainWindow inherits Window {
             game-names: root.game-names;
             game-path: root.game-path;
             has-games: root.has-games;
+            game-open <=> root.settings-game-open;
             game-index: root.game-index;
             auto-dependencies <=> root.auto-dependencies;
             thumb-cache-mb <=> root.thumb-cache-mb;

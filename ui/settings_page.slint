@@ -262,6 +262,7 @@ export component SettingsPage inherits Rectangle {
     /// 当前游戏的安装路径，显示在标题旁。
     in property <string> game-path: "";
     in property <bool> has-games: false;
+    in-out property <bool> game-open: false;
     in-out property <int> game-index: 0;
     in-out property <bool> auto-dependencies: true;
     in-out property <int> thumb-cache-mb: 256;
@@ -300,6 +301,7 @@ export component SettingsPage inherits Rectangle {
             hint: I18n.game_hint;
             options: root.game-names;
             selected: root.game-index;
+            open <=> root.game-open;
             show-add: true;
             item-actions: root.has-games;
             selection_changed(i) => { root.game_changed(i); }

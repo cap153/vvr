@@ -608,6 +608,12 @@ impl App {
         self.ui.on_add_library(move || a.add_library());
 
         let a = self.clone();
+        self.ui.on_launch_game(move |mode| a.launch_game(mode));
+
+        let a = self.clone();
+        self.ui.on_open_game_settings(move || a.open_game_settings());
+
+        let a = self.clone();
         self.ui.on_edit_library(move |i| a.edit_library(i as usize));
 
         let a = self.clone();
@@ -1407,6 +1413,9 @@ impl App {
             remember_nav(&mut st);
         }
         self.ui.set_page(page);
+        if page != 2 {
+            self.ui.set_settings_game_open(false);
+        }
         if page == 1 {
             let preset_key = self.st.borrow().preset_cat.clone();
             if let Some(key) = preset_key {
@@ -5220,6 +5229,34 @@ impl App {
 
     // ── 库管理 ───────────────────────────────────────────────
 
+    fn launch_game(self: &Rc<Self>, mode: i32) {
+        let Some(game) = self.st.borrow().settings.selected_game().cloned() else {
+            return;
+        };
+        let root = PathBuf::from(game.path);
+        let name = match mode {
+            0 => "VaM (OpenVR).bat",
+            1 => "VaM (Desktop Mode).bat",
+            2 => "VaM (Config).bat",
+            _ => return,
+        };
+        let bat = root.join(name);
+        if !bat.is_file() {
+            eprintln!("launch: 找不到 {:?}", bat);
+            return;
+        }
+        std::thread::spawn(move || {
+            if let Err(e) = shell_open(&bat, &root) {
+                eprintln!("launch: {e}");
+            }
+        });
+    }
+
+    fn open_game_settings(self: &Rc<Self>) {
+        self.nav(2);
+        self.ui.set_settings_game_open(true);
+    }
+
     fn add_library(self: &Rc<Self>) {
         self.st.borrow_mut().dialog = DialogKind::Add;
         self.ui.set_dialog_kind(0);
@@ -5319,7 +5356,7 @@ impl App {
     // ── 游戏本体 ─────────────────────────────────────────────
 
     fn rebuild_games(self: &Rc<Self>) {
-        let (names, index, path) = {
+        let (names, index, name, path) = {
             let st = self.st.borrow();
             let mut names: Vec<slint::SharedString> = st
                 .settings
@@ -5330,13 +5367,28 @@ impl App {
             if names.is_empty() {
                 names.push(self.ui.global::<I18n>().get_game_none());
             }
-            let path = st
+            let (name, path) = st
                 .settings
                 .selected_game()
-                .map(|g| g.path.clone())
+                .map(|g| (g.name.clone(), g.path.clone()))
                 .unwrap_or_default();
-            (names, st.settings.game_index as i32, path)
+            (names, st.settings.game_index as i32, name, path)
         };
+        let bat = |file: &str| {
+            if path.is_empty() {
+                String::new()
+            } else {
+                Path::new(&path)
+                    .join(file)
+                    .display()
+                    .to_string()
+            }
+        };
+        self.ui.set_vr_bat(bat("VaM (OpenVR).bat").into());
+        self.ui
+            .set_desktop_bat(bat("VaM (Desktop Mode).bat").into());
+        self.ui.set_config_bat(bat("VaM (Config).bat").into());
+        self.ui.set_game_name(name.into());
         self.st.borrow().games_model.set_vec(names);
         self.ui.set_has_games(!self.st.borrow().settings.games.is_empty());
         self.ui.set_game_index(index);
@@ -5699,6 +5751,48 @@ impl App {
             self.rebuild_cards();
         }
     }
+}
+
+/// 用资源管理器的方式启动 `.bat`，并显式设置工作目录。
+/// 脚本里的相对路径（例如 `START "VaM" VaM.exe`）依赖工作目录，不能继承 vvr 的目录。
+#[cfg(windows)]
+fn shell_open(program: &Path, workdir: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::UI::Shell::{
+        SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let file: Vec<u16> = program
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dir: Vec<u16> = workdir
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let verb: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+
+    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+    info.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+    info.lpVerb = verb.as_ptr();
+    info.lpFile = file.as_ptr();
+    info.lpDirectory = dir.as_ptr() as *mut u16;
+    info.nShow = SW_SHOWNORMAL;
+    if unsafe { ShellExecuteExW(&mut info) } == 0 {
+        let code = unsafe { GetLastError() };
+        return Err(std::io::Error::from_raw_os_error(code as i32).to_string());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn shell_open(_program: &Path, _workdir: &Path) -> Result<(), String> {
+    Err("仅支持 Windows".into())
 }
 
 /// 把库根目录换算成卷名（`C:`）；UNC / 网络路径不参与 USN。

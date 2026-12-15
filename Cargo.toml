@@ -7,6 +7,7 @@ edition = "2024"
 slint = { version = "1.19", default-features = false, features = [
     "std",
     "backend-winit",
+    "renderer-skia",
     "renderer-femtovg",
     "renderer-software",
     "compat-1-18",

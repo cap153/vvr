@@ -1,0 +1,11 @@
+# `just notes` 用的小工具：只把「当前版本」的更新日志写成 markdown。
+[package]
+name = "vvr-notes"
+version = "0.0.0"
+edition = "2021"
+license = "GPL-3.0-only"
+publish = false
+
+[workspace]
+
+[dependencies]

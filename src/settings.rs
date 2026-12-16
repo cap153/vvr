@@ -12,6 +12,34 @@ pub struct Game {
     pub path: String,
 }
 
+/// 用户自定义的网络代理。别名为空时下拉框直接显示代理地址。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Proxy {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub url: String,
+}
+
+impl Proxy {
+    pub fn display_name(&self) -> String {
+        let name = self.name.trim();
+        if name.is_empty() {
+            self.url.trim().to_string()
+        } else {
+            name.to_string()
+        }
+    }
+}
+
+/// 当前生效的代理设置；版本更新与后续依赖补全共用。
+#[derive(Clone, Debug)]
+pub enum ProxyMode {
+    None,
+    System,
+    Custom(String),
+}
+
 /// 规则里的一条条件。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RuleCondition {
@@ -53,6 +81,12 @@ pub struct Settings {
     /// 当前选中的游戏下标。
     #[serde(default)]
     pub game_index: usize,
+    /// 自定义代理列表。
+    #[serde(default)]
+    pub proxies: Vec<Proxy>,
+    /// 代理下拉选择：0 不使用代理 / 1 使用系统代理 / 2+ 自定义代理。
+    #[serde(default = "default_proxy_index")]
+    pub proxy_index: usize,
     /// 每个游戏各自记住的预览页勾选：游戏路径 -> .var 路径列表。
     #[serde(default)]
     pub selections: HashMap<String, Vec<String>>,
@@ -74,6 +108,9 @@ pub struct Settings {
     /// 低内存模式：隐藏到托盘时释放缩略图内存并清理工作集（默认开）。
     #[serde(default = "default_true")]
     pub low_memory_mode: bool,
+    /// 启动时自动检查 GitHub 正式版并下载更新（默认开）。
+    #[serde(default = "default_true")]
+    pub check_updates: bool,
     /// 磁盘缩略图缓存上限（MB，默认 256）。
     #[serde(default = "default_thumb_cache_mb")]
     pub thumb_cache_mb: u32,
@@ -131,6 +168,10 @@ fn default_auto_dependencies() -> bool {
     true
 }
 
+fn default_proxy_index() -> usize {
+    1
+}
+
 fn default_sidebar_width() -> f32 {
     236.0
 }
@@ -150,6 +191,8 @@ impl Default for Settings {
             sidebar_width: default_sidebar_width(),
             games: Vec::new(),
             game_index: 0,
+            proxies: Vec::new(),
+            proxy_index: default_proxy_index(),
             selections: HashMap::new(),
             preset_selections: HashMap::new(),
             sync_deps: HashMap::new(),
@@ -157,6 +200,7 @@ impl Default for Settings {
             auto_dependencies: true,
             tray_icon: false,
             low_memory_mode: true,
+            check_updates: true,
             thumb_cache_mb: crate::thumbs::DEFAULT_CACHE_MB,
             page_size: default_page_size(),
             last_page: 0,
@@ -176,6 +220,23 @@ impl Settings {
     /// 当前选中的游戏。
     pub fn selected_game(&self) -> Option<&Game> {
         self.games.get(self.game_index).or_else(|| self.games.first())
+    }
+
+    /// 当前生效的代理设置。
+    pub fn proxy_mode(&self) -> ProxyMode {
+        match self.proxy_index {
+            0 => ProxyMode::None,
+            1 => ProxyMode::System,
+            i => {
+                if let Some(proxy) = self.proxies.get(i.saturating_sub(2)) {
+                    let url = proxy.url.trim();
+                    if !url.is_empty() {
+                        return ProxyMode::Custom(url.to_string());
+                    }
+                }
+                ProxyMode::System
+            }
+        }
     }
 
     /// 同步目录：选中游戏的根目录 + `AddonPackages`。
@@ -230,6 +291,9 @@ impl Settings {
         self.rule_groups_collapsed = collapsed;
         if self.game_index >= self.games.len() {
             self.game_index = 0;
+        }
+        if self.proxy_index > 1 + self.proxies.len() {
+            self.proxy_index = 1;
         }
         if self.selected_game().is_some() {
             self.sync_root = self.sync_root();

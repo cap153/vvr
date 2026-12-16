@@ -187,6 +187,35 @@ export global I18n {
     out property <string> game_hint: zh
         ? "同步时会写入所选游戏的 AddonPackages/vvr-link"
         : "Sync writes links into the selected game's AddonPackages/vvr-link";
+    out property <string> proxy: zh ? "代理" : "Proxy";
+    out property <string> proxy_hint: zh
+        ? "用于版本更新和后续的依赖补全"
+        : "Used for version updates and dependency completion";
+    out property <string> proxy_none: zh ? "不使用代理" : "No proxy";
+    out property <string> proxy_system: zh ? "使用系统代理" : "Use system proxy";
+    out property <string> proxy_add_title: zh ? "添加代理" : "Add proxy";
+    out property <string> proxy_edit_title: zh ? "编辑代理" : "Edit proxy";
+    out property <string> proxy_alias: zh ? "别名（可选）" : "Alias (optional)";
+    out property <string> proxy_alias_hint: zh
+        ? "留空时下拉框显示代理地址"
+        : "Leave empty to show the proxy address";
+    out property <string> proxy_address: zh
+        ? "代理地址（支持 HTTP / HTTPS / SOCKS5）"
+        : "Proxy address (HTTP / HTTPS / SOCKS5)";
+    out property <string> proxy_address_hint: zh
+        ? "例如 socks5://127.0.0.1:1080"
+        : "e.g. socks5://127.0.0.1:1080";
+    out property <string> proxy_err_url: zh ? "请输入代理地址" : "Enter a proxy address";
+    out property <string> proxy_err_dup: zh
+        ? "该代理地址已经添加过了"
+        : "This proxy address has already been added";
+    out property <string> proxy_err_format: zh
+        ? "代理地址格式不正确，支持 HTTP / HTTPS / SOCKS5"
+        : "Invalid proxy address. Use HTTP, HTTPS, or SOCKS5";
+    out property <string> delete_proxy_title: zh ? "删除代理" : "Delete proxy";
+    out property <string> delete_proxy_note: zh
+        ? "只会从代理列表中移除，不会影响其他设置。"
+        : "Only removes it from the proxy list. Other settings are unchanged.";
     out property <string> dialog_add_game: zh ? "添加游戏路径" : "Add game path";
     out property <string> dialog_edit_game: zh ? "编辑游戏路径" : "Edit game path";
     out property <string> field_alias: zh ? "游戏别名" : "Game alias";
@@ -269,4 +298,58 @@ export global I18n {
     public pure function delete_question(name: string) -> string {
         return zh ? "确定要删除「" + name + "」吗？" : "Delete \"" + name + "\"?";
     }
+
+    out property <string> about: zh ? "关于" : "About";
+    out property <string> about_hint: zh
+        ? "版本、更新日志与开源许可"
+        : "Version, release notes and licenses";
+    out property <string> about_version: zh ? "版本" : "Version";
+    out property <string> about_build: zh ? "构建" : "Build";
+    out property <string> about_check_update: zh ? "检查更新" : "Check for updates";
+    out property <string> about_restart_update: zh ? "立即重启" : "Restart now";
+    out property <string> about_copy: zh ? "复制" : "Copy";
+    out property <string> about_update_heading: zh
+        ? "新版本更新内容"
+        : "What's new";
+    out property <string> about_history: zh ? "更新日志" : "Release notes";
+    out property <string> about_current: zh ? "当前版本" : "Current";
+    out property <string> about_components: zh ? "第三方组件" : "Third-party components";
+
+    out property <string> auto_check_updates: zh
+        ? "自动更新"
+        : "Auto update";
+    out property <string> auto_check_updates_hint: zh
+        ? "启动时检查 GitHub 正式版，发现新版自动下载"
+        : "Check GitHub on startup and download new versions automatically";
+
+    out property <string> update_checking: zh ? "检查中…" : "Checking…";
+    out property <string> update_up_to_date: zh ? "已是最新版本" : "You're up to date";
+    out property <string> update_found_page: zh
+        ? "发现新版本 {}，点击打开发布页"
+        : "New version {} found — click to open the release page";
+    out property <string> update_found_hint: zh
+        ? "发现新版本 {}，点击查看更新"
+        : "New version {} available — click to view changes";
+    out property <string> update_downloading: zh
+        ? "正在下载 {}%"
+        : "Downloading {}%";
+    out property <string> update_downloaded: zh
+        ? "已经下载 {}"
+        : "Downloaded {}";
+    out property <string> update_download_progress_notice: zh
+        ? "发现新版本 {}，正在下载 {}%"
+        : "New version {} — downloading {}%";
+    out property <string> update_downloaded_notice: zh
+        ? "已经下载 {}，点击立即重启"
+        : "Downloaded {} — click to restart";
+    out property <string> update_restarting: zh
+        ? "正在重启以使用新版"
+        : "Restarting to use the new version";
+    out property <string> update_failed_replace: zh
+        ? "替换程序失败，请手动下载新版本"
+        : "Failed to replace the program — download the new version manually";
+    out property <string> update_failed_start: zh
+        ? "新版已就位，重新打开 VVR 即可"
+        : "The new version is in place — reopen VVR";
+    out property <string> about_copied: zh ? "已复制到剪贴板" : "Copied to clipboard";
 }

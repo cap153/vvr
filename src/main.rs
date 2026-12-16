@@ -1,7 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod about;
 mod app;
 mod cache;
+mod daemon;
 mod deps;
 mod i18n;
 mod link_sync;
@@ -14,6 +16,7 @@ mod sort;
 mod library;
 mod thumbs;
 mod tray;
+mod update;
 mod var_pkg;
 mod usn;
 mod watch;

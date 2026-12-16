@@ -1,3 +1,4 @@
+import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { I18n } from "i18n.slint";
 
@@ -67,6 +68,8 @@ component ComboRow inherits Rectangle {
     in property <bool> show-add: false;
     /// 下拉项右侧显示「修改 / 删除」。
     in property <bool> item-actions: false;
+    /// 从该下标起才显示行内「修改 / 删除」（内置选项不显示）。
+    in property <int> actions-from: 0;
     callback add_clicked();
     callback edit_item(int);
     callback delete_item(int);
@@ -172,7 +175,7 @@ component ComboRow inherits Rectangle {
 
             Text {
                 x: 10px;
-                width: parent.width - (root.item-actions ? 68px : 20px);
+                width: parent.width - (root.item-actions && i >= root.actions-from ? 68px : 20px);
                 height: 100%;
                 text: opt;
                 color: Theme.text;
@@ -192,7 +195,7 @@ component ComboRow inherits Rectangle {
                 }
             }
 
-            if (root.item-actions) : HorizontalLayout {
+            if (root.item-actions && i >= root.actions-from) : HorizontalLayout {
                 x: parent.width - 58px;
                 y: 6px;
                 width: 50px;
@@ -264,26 +267,44 @@ export component SettingsPage inherits Rectangle {
     in property <bool> has-games: false;
     in-out property <bool> game-open: false;
     in-out property <int> game-index: 0;
+    /// 代理下拉选项与选择状态。
+    in property <[string]> proxy-options: [];
+    in property <bool> has-proxies: false;
+    in-out property <bool> proxy-open: false;
+    in-out property <int> proxy-index: 1;
     in-out property <bool> auto-dependencies: true;
     in-out property <bool> tray-icon: false;
     in-out property <bool> low-memory: true;
+    in-out property <bool> auto-check-updates: true;
     in-out property <int> thumb-cache-mb: 256;
     in property <string> thumb-cache-used: "";
     callback game_changed(int);
     callback auto_dependencies_changed(bool);
     callback tray_icon_changed(bool);
     callback low_memory_changed(bool);
+    callback auto_check_updates_changed(bool);
+    callback about_open();
     callback thumb_cache_mb_changed(int);
     callback clear_thumb_cache();
     callback add_game();
     callback edit_game(int);
     callback delete_game(int);
+    callback proxy_changed(int);
+    callback add_proxy();
+    callback edit_proxy(int);
+    callback delete_proxy(int);
 
     background: Theme.bg;
 
-    VerticalLayout {
-        padding: 22px;
-        spacing: 14px;
+    ScrollView {
+        width: 100%;
+        height: 100%;
+        content-width: self.visible-width;
+
+        VerticalLayout {
+            width: 100%;
+            padding: 22px;
+            spacing: 14px;
 
         ComboRow {
             z: self.open ? 10 : 0;
@@ -312,6 +333,22 @@ export component SettingsPage inherits Rectangle {
             add_clicked => { root.add_game(); }
             edit_item(i) => { root.edit_game(i); }
             delete_item(i) => { root.delete_game(i); }
+        }
+
+        ComboRow {
+            z: self.open ? 10 : 0;
+            label: I18n.proxy;
+            hint: I18n.proxy_hint;
+            options: root.proxy-options;
+            selected: root.proxy-index;
+            open <=> root.proxy-open;
+            show-add: true;
+            item-actions: root.has-proxies;
+            actions-from: 2;
+            selection_changed(i) => { root.proxy_changed(i); }
+            add_clicked => { root.add_proxy(); }
+            edit_item(i) => { root.edit_proxy(i); }
+            delete_item(i) => { root.delete_proxy(i); }
         }
 
         cache-row := Rectangle {
@@ -571,6 +608,89 @@ export component SettingsPage inherits Rectangle {
             }
         }
 
-        Rectangle { vertical-stretch: 1; background: transparent; }
+            Rectangle {
+                height: 58px;
+                background: autoupd-ta.has-hover ? Theme.card-bg-hover : Theme.card-bg;
+                border-radius: 10px;
+                border-width: 1px;
+                border-color: Theme.card-border;
+
+                autoupd-ta := TouchArea {
+                    width: 100%;
+                    height: 100%;
+                    clicked => {
+                        root.auto-check-updates = !root.auto-check-updates;
+                        root.auto_check_updates_changed(root.auto-check-updates);
+                    }
+                }
+
+                VerticalLayout {
+                    x: 16px;
+                    width: parent.width - 90px;
+                    height: 100%;
+                    alignment: center;
+                    spacing: 2px;
+
+                    Text {
+                        text: I18n.auto_check_updates;
+                        color: Theme.text;
+                        font-size: 13px;
+                        overflow: elide;
+                    }
+
+                    Text {
+                        text: I18n.auto_check_updates_hint;
+                        color: Theme.text-disabled;
+                        font-size: 11px;
+                        overflow: elide;
+                    }
+                }
+
+                Switch {
+                    x: parent.width - 16px - self.width;
+                    y: (parent.height - self.height) / 2;
+                    checked: root.auto-check-updates;
+                }
+            }
+
+            Rectangle {
+                height: 58px;
+                background: about-ta.has-hover ? Theme.card-bg-hover : Theme.card-bg;
+                border-radius: 10px;
+                border-width: 1px;
+                border-color: Theme.card-border;
+
+                about-ta := TouchArea {
+                    width: 100%;
+                    height: 100%;
+                    mouse-cursor: pointer;
+                    clicked => { root.about_open(); }
+                }
+
+                VerticalLayout {
+                    x: 16px;
+                    width: parent.width - 32px;
+                    height: 100%;
+                    alignment: center;
+                    spacing: 2px;
+
+                    Text {
+                        text: I18n.about;
+                        color: Theme.text;
+                        font-size: 13px;
+                        overflow: elide;
+                    }
+
+                    Text {
+                        text: I18n.about_hint;
+                        color: Theme.text-disabled;
+                        font-size: 11px;
+                        overflow: elide;
+                    }
+                }
+            }
+
+            Rectangle { vertical-stretch: 1; background: transparent; }
+        }
     }
 }

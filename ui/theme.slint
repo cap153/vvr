@@ -61,6 +61,42 @@ export struct VarCard {
     tip-measure: string,
 }
 
+export struct AboutCell {
+    text: string,
+    link: string,
+    weight: int,
+    width-px: float,
+}
+
+export struct AboutSegment {
+    text: string,
+    link: string,
+    x-px: float,
+    w-px: float,
+}
+
+export struct AboutItem {
+    badge: string,
+    badge-color: color,
+    text: string,
+    segments: [AboutSegment],
+    has-link: bool,
+    link: string,
+    line-link: string,
+    cells: [AboutCell],
+}
+
+export struct AboutNote {
+    version: string,
+    current: bool,
+    items: [AboutItem],
+}
+
+export struct AboutComponent {
+    name: string,
+    license: string,
+}
+
 export struct TreeRow {
     label: string,
     path: string,

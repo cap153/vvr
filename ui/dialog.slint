@@ -333,7 +333,9 @@ export component DeleteDialog inherits Rectangle {
                 Text {
                     text: kind == 1
                         ? I18n.delete_game_title
-                        : (kind == 2 ? I18n.delete_rule_title : I18n.delete_title);
+                        : (kind == 2
+                            ? I18n.delete_rule_title
+                            : (kind == 3 ? I18n.delete_proxy_title : I18n.delete_title));
                     color: Theme.text;
                     font-size: 16px;
                     font-weight: 600;
@@ -357,7 +359,9 @@ export component DeleteDialog inherits Rectangle {
             Text {
                 text: kind == 1
                     ? I18n.delete_game_note
-                    : (kind == 2 ? I18n.delete_rule_note : I18n.delete_note);
+                    : (kind == 2
+                        ? I18n.delete_rule_note
+                        : (kind == 3 ? I18n.delete_proxy_note : I18n.delete_note));
                 color: Theme.text-dim;
                 font-size: 12px;
                 wrap: word-wrap;
@@ -502,6 +506,196 @@ export component GroupDialog inherits Rectangle {
 
                 DialogButton {
                     text: I18n.save;
+                    primary: true;
+                    clicked => { root.confirm(); }
+                }
+            }
+        }
+    }
+}
+
+export component ProxyDialog inherits Rectangle {
+    in property <bool> edit-mode: false;
+    in-out property <string> proxy-name: "";
+    in-out property <string> proxy-url: "";
+    /// 0 无 / 1 地址为空 / 2 地址重复 / 3 地址格式错误
+    in property <int> error-code: 0;
+    in property <bool> mouse-pressed: false;
+
+    callback confirm();
+    callback cancel();
+    callback name-changed(text: string);
+    callback url-changed(text: string);
+
+    init => {
+        addr-input.focus-input();
+        addr-input.select-all-text();
+    }
+
+    x: 0px;
+    y: 0px;
+    width: 100%;
+    height: 100%;
+    background: transparent;
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        background: #000000;
+        opacity: 0.45;
+
+        TouchArea {
+            width: 100%;
+            height: 100%;
+        }
+    }
+
+    Rectangle {
+        width: 420px;
+        height: card-layout.preferred-height;
+        x: (parent.width - self.width) / 2;
+        y: max(16px, (parent.height - self.height) / 2);
+        background: Theme.input-bg;
+        border-radius: 10px;
+        border-width: 1px;
+        border-color: Theme.card-border;
+
+        card-layout := VerticalLayout {
+            padding-left: 22px;
+            padding-right: 22px;
+            padding-top: 18px;
+            padding-bottom: 18px;
+            spacing: 12px;
+            alignment: start;
+
+            HorizontalLayout {
+                height: 24px;
+
+                Text {
+                    text: root.edit-mode ? I18n.proxy_edit_title : I18n.proxy_add_title;
+                    color: Theme.text;
+                    font-size: 16px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+
+                CloseButton {
+                    clicked => { root.cancel(); }
+                }
+            }
+
+            VerticalLayout {
+                height: 50px;
+                spacing: 4px;
+
+                Text {
+                    height: 14px;
+                    text: I18n.proxy_alias;
+                    color: Theme.text-dim;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                }
+
+                Rectangle {
+                    height: 32px;
+                    border-radius: 6px;
+                    background: Theme.bg;
+                    border-width: 1px;
+                    border-color: alias-input.has-focus ? Theme.accent : Theme.card-border;
+
+                    if (root.proxy-name == "") : Text {
+                        x: 10px;
+                        width: parent.width - 20px;
+                        height: 100%;
+                        text: I18n.proxy_alias_hint;
+                        color: Theme.text-disabled;
+                        font-size: 12.5px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    alias-input := SingleLineEdit {
+                        x: 10px;
+                        width: parent.width - 20px;
+                        height: 100%;
+                        text <=> root.proxy-name;
+                        font-size: 12.5px;
+                        text-color: Theme.text;
+                        selection-background: Theme.accent;
+                        selection-foreground: Theme.accent-text;
+                        mouse-pressed: root.mouse-pressed;
+                        text-changed(text) => { root.name-changed(text); }
+                    }
+                }
+            }
+
+            VerticalLayout {
+                height: 50px;
+                spacing: 4px;
+
+                Text {
+                    height: 14px;
+                    text: I18n.proxy_address;
+                    color: Theme.text-dim;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                }
+
+                Rectangle {
+                    height: 32px;
+                    border-radius: 6px;
+                    background: Theme.bg;
+                    border-width: 1px;
+                    border-color: addr-input.has-focus ? Theme.accent : Theme.card-border;
+
+                    if (root.proxy-url == "") : Text {
+                        x: 10px;
+                        width: parent.width - 20px;
+                        height: 100%;
+                        text: I18n.proxy_address_hint;
+                        color: Theme.text-disabled;
+                        font-size: 12.5px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    addr-input := SingleLineEdit {
+                        x: 10px;
+                        width: parent.width - 20px;
+                        height: 100%;
+                        text <=> root.proxy-url;
+                        font-size: 12.5px;
+                        text-color: Theme.text;
+                        selection-background: Theme.accent;
+                        selection-foreground: Theme.accent-text;
+                        mouse-pressed: root.mouse-pressed;
+                        text-changed(text) => { root.url-changed(text); }
+                    }
+                }
+            }
+
+            if (root.error-code != 0) : Text {
+                text: root.error-code == 1
+                    ? I18n.proxy_err_url
+                    : (root.error-code == 2 ? I18n.proxy_err_dup : I18n.proxy_err_format);
+                color: Theme.danger;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+
+            HorizontalLayout {
+                height: 34px;
+                spacing: 12px;
+                alignment: end;
+
+                DialogButton {
+                    text: I18n.cancel;
+                    clicked => { root.cancel(); }
+                }
+
+                DialogButton {
+                    text: root.edit-mode ? I18n.save : I18n.add;
                     primary: true;
                     clicked => { root.confirm(); }
                 }

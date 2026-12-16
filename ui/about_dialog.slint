@@ -1,0 +1,362 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme, AboutItem, AboutNote, AboutComponent } from "theme.slint";
+import { I18n } from "i18n.slint";
+import { DialogButton } from "dialog.slint";
+
+component CloseButton inherits Rectangle {
+    callback clicked();
+
+    width: 24px;
+    height: 24px;
+    border-radius: 4px;
+    background: ta.has-hover ? Theme.close-hover : transparent;
+
+    Path {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 9px;
+        height: 9px;
+        viewbox-width: 10;
+        viewbox-height: 10;
+        stroke: ta.has-hover ? #ffffff : Theme.text-dim;
+        stroke-width: 1.1px;
+        stroke-line-cap: round;
+        commands: "M 1.2 1.2 L 8.8 8.8 M 8.8 1.2 L 1.2 8.8";
+    }
+
+    ta := TouchArea {
+        width: 100%;
+        height: 100%;
+        clicked => { root.clicked(); }
+    }
+}
+
+component AboutRow inherits VerticalLayout {
+    in property <AboutItem> item;
+    callback open_link(string);
+    vertical-stretch: 0;
+
+    if (item.cells.length > 0) : Rectangle {
+        width: 100%;
+        height: tbl.preferred-height;
+        border-radius: 3px;
+        background: (tbl-ta.has-hover && item.link != "")
+            ? (#60A5FA).transparentize(0.86)
+            : transparent;
+
+        tbl-ta := TouchArea {
+            width: 100%;
+            height: 100%;
+            enabled: item.link != "";
+            clicked => { root.open_link(item.link); }
+        }
+
+        tbl := HorizontalLayout {
+            width: 100%;
+            spacing: 8px;
+
+            for cell in item.cells : Text {
+                text: cell.text;
+                color: cell.link != "" ? #60A5FA : Theme.text-dim;
+                font-size: 11.5px;
+                width: cell.width-px * 1px;
+                wrap: no-wrap;
+                overflow: elide;
+                vertical-alignment: top;
+            }
+        }
+    }
+
+    if (item.cells.length == 0) : HorizontalLayout {
+        width: 100%;
+        spacing: 6px;
+
+        if (item.badge != "") : Rectangle {
+            width: 48px;
+            height: 17px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 4px;
+            background: item.badge-color.transparentize(0.84);
+
+            Text {
+                text: item.badge;
+                color: item.badge-color;
+                font-size: 10px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                width: 100%;
+                height: 100%;
+            }
+        }
+
+        if (!item.has-link) : Text {
+            text: item.text;
+            color: Theme.text;
+            font-size: 12px;
+            wrap: no-wrap;
+            horizontal-stretch: 1;
+            horizontal-alignment: start;
+            vertical-alignment: top;
+        }
+
+        if (item.has-link) : Rectangle {
+            width: 100%;
+            height: seg-row.preferred-height;
+
+            seg-row := HorizontalLayout {
+                spacing: 0px;
+                alignment: start;
+
+                for seg in item.segments : Rectangle {
+                    width: seg-txt.preferred-width + (seg.link != "" ? 6px : 0px);
+                    height: seg-txt.preferred-height;
+                    border-radius: 3px;
+                    background: (seg-ta.has-hover
+                        && seg.link != ""
+                        && seg-ta.mouse-x >= seg.x-px * 1px - 2px
+                        && seg-ta.mouse-x < (seg.x-px + seg.w-px) * 1px + 4px)
+                        ? (#60A5FA).transparentize(0.86)
+                        : transparent;
+
+                    seg-txt := Text {
+                        text: seg.text;
+                        color: seg.link != "" ? #60A5FA : Theme.text;
+                        font-size: 12px;
+                        x: (seg.link != "" ? 3px : 0px);
+                    }
+                }
+            }
+
+            seg-ta := TouchArea {
+                width: 100%;
+                height: 100%;
+                enabled: root.item.line-link != "";
+                clicked => {
+                    if (root.item.line-link != "") {
+                        root.open_link(root.item.line-link);
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component AboutDialog inherits Rectangle {
+    in property <bool> open: false;
+    in property <string> version: "";
+    in property <string> build: "";
+    in property <string> update-status: "";
+    in property <bool> update-available: false;
+    in property <bool> update-ready: false;
+    in property <string> download-status: "";
+    in property <string> copy-status: "";
+    in property <[AboutItem]> update-notes: [];
+    in property <[AboutNote]> notes: [];
+    in property <[AboutComponent]> components: [];
+
+    callback closed();
+    callback check_update();
+    callback open_link(string);
+    callback open_release();
+    callback copy();
+
+    visible: root.open;
+    background: rgba(0, 0, 0, 0.55);
+
+    TouchArea {
+        width: 100%;
+        height: 100%;
+        clicked => { root.closed(); }
+    }
+
+    card := Rectangle {
+        width: min(parent.width - 80px, 720px);
+        height: min(parent.height - 80px, 680px);
+        x: (parent.width - self.width) / 2;
+        y: max(16px, (parent.height - self.height) / 2);
+        background: Theme.input-bg;
+        border-radius: 10px;
+        border-width: 1px;
+        border-color: Theme.card-border;
+        clip: true;
+
+        TouchArea {
+            width: 100%;
+            height: 100%;
+            clicked => { }
+        }
+
+        VerticalLayout {
+            padding: 20px;
+            spacing: 12px;
+
+            HorizontalLayout {
+                height: 26px;
+
+                Text {
+                    text: I18n.about;
+                    color: Theme.text;
+                    font-size: 16px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+
+                CloseButton {
+                    width: 26px;
+                    height: 26px;
+                    clicked => { root.closed(); }
+                }
+            }
+
+            about-scroll := ScrollView {
+                vertical-stretch: 1;
+                min-height: 0px;
+                width: 100%;
+                content-width: self.visible-width;
+
+                VerticalLayout {
+                    width: 100%;
+                    padding-right: 14px;
+                    padding-bottom: 4px;
+                    spacing: 10px;
+
+                    Text {
+                        text: I18n.about_version + " " + root.version + "    "
+                            + I18n.about_build + " " + root.build;
+                        color: Theme.text-dim;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                        horizontal-stretch: 1;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+
+                        DialogButton {
+                            text: root.update-ready ? I18n.about_restart_update : I18n.about_check_update;
+                            primary: root.update-ready;
+                            clicked => { root.check_update(); }
+                        }
+
+                        DialogButton {
+                            text: I18n.about_copy;
+                            clicked => { root.copy(); }
+                        }
+                    }
+
+                    if (root.download-status != "") : Text {
+                        text: root.download-status;
+                        color: root.update-ready ? Theme.accent : Theme.text-dim;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                        width: 100%;
+                    }
+
+                    if (root.copy-status != "") : Text {
+                        text: root.copy-status;
+                        color: Theme.accent;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                        width: 100%;
+                    }
+
+                    if (root.update-status != "") : Rectangle {
+                        background: (upd-status-ta.has-hover && root.update-available)
+                            ? (#60A5FA).transparentize(0.86)
+                            : transparent;
+                        border-radius: 4px;
+
+                        Text {
+                            text: root.update-status;
+                            color: root.update-available ? #60A5FA : Theme.text-dim;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                            width: 100%;
+                        }
+
+                        upd-status-ta := TouchArea {
+                            width: 100%;
+                            height: 100%;
+                            mouse-cursor: root.update-available ? pointer : default;
+                            clicked => {
+                                if (root.update-available) { root.open_release(); }
+                            }
+                        }
+                    }
+
+                    if (root.update-available && root.update-notes.length > 0) : VerticalLayout {
+                        width: 100%;
+                        spacing: 4px;
+
+                        Text {
+                            text: I18n.about_update_heading;
+                            color: Theme.text;
+                            font-size: 13px;
+                            font-weight: 600;
+                            overflow: elide;
+                        }
+
+                        for item in root.update-notes : AboutRow {
+                            item: item;
+                            open_link(url) => { root.open_link(url); }
+                        }
+                    }
+
+                    Text {
+                        text: I18n.about_history;
+                        color: Theme.text;
+                        font-size: 13px;
+                        font-weight: 600;
+                        overflow: elide;
+                    }
+
+                    for note in root.notes : VerticalLayout {
+                        width: 100%;
+                        spacing: 4px;
+
+                        Text {
+                            text: "v" + note.version + (note.current ? "  ·  " + I18n.about_current : "");
+                            color: note.current ? Theme.accent : Theme.text;
+                            font-size: 12.5px;
+                            font-weight: 600;
+                            overflow: elide;
+                        }
+
+                        for item in note.items : AboutRow {
+                            item: item;
+                            open_link(url) => { root.open_link(url); }
+                        }
+                    }
+
+                    Text {
+                        text: I18n.about_components;
+                        color: Theme.text;
+                        font-size: 13px;
+                        font-weight: 600;
+                        overflow: elide;
+                    }
+
+                    for comp in root.components : HorizontalLayout {
+                        spacing: 12px;
+                        Text {
+                            text: comp.name;
+                            width: 120px;
+                            color: Theme.text;
+                            font-size: 12px;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: comp.license;
+                            color: Theme.text-dim;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                            horizontal-stretch: 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

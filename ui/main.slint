@@ -1,8 +1,8 @@
 import { ScrollView } from "std-widgets.slint";
-import { Theme, VarCard, TreeRow, LibraryRow, CoverOption, TipLine, RuleConditionRow, TabButton } from "theme.slint";
+import { Theme, VarCard, TreeRow, LibraryRow, CoverOption, TipLine, RuleConditionRow, TabButton, AboutItem, AboutNote, AboutComponent } from "theme.slint";
 import { VarCardView } from "var_card.slint";
 import { TreeRowView } from "tree_row.slint";
-import { LibDialog, DeleteDialog, GroupDialog } from "dialog.slint";
+import { LibDialog, DeleteDialog, GroupDialog, ProxyDialog } from "dialog.slint";
 import { RuleDialog } from "rule_dialog.slint";
 import { I18n } from "i18n.slint";
 export { I18n } from "i18n.slint";
@@ -12,6 +12,7 @@ import { CoverPicker } from "cover_picker.slint";
 import { LibraryPage } from "library_page.slint";
 import { SearchBox } from "search_box.slint";
 import { VarPicker } from "var_picker.slint";
+import { AboutDialog } from "about_dialog.slint";
 
 export component MainWindow inherits Window {
     title: I18n.app_title;
@@ -162,6 +163,12 @@ export component MainWindow inherits Window {
     in-out property <string> group-edit-name: "";
     in property <int> group-edit-error: 0;
 
+    in-out property <bool> proxy-edit-open: false;
+    in property <bool> proxy-edit-mode: false;
+    in-out property <string> proxy-edit-name: "";
+    in-out property <string> proxy-edit-url: "";
+    in property <int> proxy-edit-error: 0;
+
     in property <[string]> game-names: [];
     in property <string> game-path: "";
     in property <string> game-name: "";
@@ -171,10 +178,30 @@ export component MainWindow inherits Window {
     in-out property <bool> settings-game-open: false;
     in property <bool> has-games: false;
     in-out property <int> game-index: 0;
+    in property <[string]> proxy-options: [];
+    in property <bool> has-proxies: false;
+    in-out property <bool> settings-proxy-open: false;
+    in-out property <int> proxy-index: 1;
     in-out property <bool> auto-dependencies: true;
     in-out property <bool> tray-icon: false;
     in-out property <bool> low-memory: true;
+    in-out property <bool> auto-check-updates: true;
     in-out property <int> thumb-cache-mb: 256;
+
+    in-out property <bool> about-open: false;
+    in property <string> about-version: "";
+    in property <string> about-build: "";
+    in property <[AboutNote]> about-notes: [];
+    in property <[AboutComponent]> about-components: [];
+    in property <string> update-status: "";
+    in property <bool> update-available: false;
+    in property <bool> update-ready: false;
+    in property <string> download-status: "";
+    in property <[AboutItem]> update-notes: [];
+    in property <string> update-url: "";
+    in property <string> update-notice: "";
+    in property <bool> update-error: false;
+    in property <string> about-copy-status: "";
     in property <string> thumb-cache-used: "";
     in-out property <int> page-index: 1;
     in property <int> page-count: 1;
@@ -198,9 +225,25 @@ export component MainWindow inherits Window {
     callback edit-game(index: int);
     callback delete-game(index: int);
     callback game-changed(index: int);
+    callback proxy-changed(index: int);
+    callback add-proxy();
+    callback edit-proxy(index: int);
+    callback delete-proxy(index: int);
+    callback proxy-edit-name-changed(text: string);
+    callback proxy-edit-url-changed(text: string);
+    callback proxy-edit-save();
+    callback proxy-edit-cancel();
     callback auto-dependencies-changed(on: bool);
     callback tray-icon-changed(on: bool);
     callback low-memory-changed(on: bool);
+    callback auto-check-updates-changed(on: bool);
+    callback about-open-dialog();
+    callback about-close();
+    callback check-update-clicked();
+    callback open-release-clicked();
+    callback about-open-link(string);
+    callback about-copy-clicked();
+    callback update-notice-clicked();
     callback thumb-cache-mb-changed(mb: int);
     callback clear-thumb-cache();
     callback page-selected(page: int);
@@ -330,9 +373,38 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                Rectangle { horizontal-stretch: 1; background: transparent; }
+                if (root.update-notice != "") : Rectangle {
+                    height: 26px;
+                    width: notice-txt.preferred-width + 22px;
+                    border-radius: 13px;
+                    background: root.update-error
+                        ? (notice-ta.has-hover ? Theme.danger.transparentize(0.78) : Theme.danger.transparentize(0.88))
+                        : (notice-ta.has-hover ? Theme.accent.transparentize(0.76) : Theme.accent.transparentize(0.86));
+                    border-width: 1px;
+                    border-color: root.update-error
+                        ? Theme.danger.transparentize(0.45)
+                        : Theme.accent.transparentize(0.48);
+                    animate background, border-color { duration: 120ms; easing: ease-out; }
 
-                if (root.status-code == 1 || root.status-code == 2) : Rectangle {
+                    notice-txt := Text {
+                        width: 100%;
+                        height: 100%;
+                        text: root.update-notice;
+                        color: root.update-error ? #ffc2c2 : #e8dcff;
+                        font-size: 11.5px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    notice-ta := TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        mouse-cursor: pointer;
+                        clicked => { root.update-notice-clicked(); }
+                    }
+                }
+
+                if (root.update-notice == "" && (root.status-code == 1 || root.status-code == 2)) : Rectangle {
                     height: 26px;
                     width: status-txt.preferred-width + 18px;
                     border-radius: 13px;
@@ -350,6 +422,8 @@ export component MainWindow inherits Window {
                         vertical-alignment: center;
                     }
                 }
+
+                Rectangle { horizontal-stretch: 1; background: transparent; }
 
                 if (root.page == 1) : SearchBox {
                     text <=> root.search-text;
@@ -816,20 +890,31 @@ export component MainWindow inherits Window {
             has-games: root.has-games;
             game-open <=> root.settings-game-open;
             game-index: root.game-index;
+            proxy-options: root.proxy-options;
+            has-proxies: root.has-proxies;
+            proxy-open <=> root.settings-proxy-open;
+            proxy-index: root.proxy-index;
             auto-dependencies <=> root.auto-dependencies;
             tray-icon <=> root.tray-icon;
             low-memory <=> root.low-memory;
+            auto-check-updates <=> root.auto-check-updates;
             thumb-cache-mb <=> root.thumb-cache-mb;
             thumb-cache-used: root.thumb-cache-used;
             game_changed(i) => { root.game-changed(i); }
             auto_dependencies_changed(on) => { root.auto-dependencies-changed(on); }
             tray_icon_changed(on) => { root.tray-icon-changed(on); }
             low_memory_changed(on) => { root.low-memory-changed(on); }
+            auto_check_updates_changed(on) => { root.auto-check-updates-changed(on); }
+            about_open => { root.about-open-dialog(); }
             thumb_cache_mb_changed(mb) => { root.thumb-cache-mb-changed(mb); }
             clear_thumb_cache => { root.clear-thumb-cache(); }
             add_game => { root.add-game(); }
             edit_game(i) => { root.edit-game(i); }
             delete_game(i) => { root.delete-game(i); }
+            proxy_changed(i) => { root.proxy-changed(i); }
+            add_proxy => { root.add-proxy(); }
+            edit_proxy(i) => { root.edit-proxy(i); }
+            delete_proxy(i) => { root.delete-proxy(i); }
         }
     }
 
@@ -932,6 +1017,18 @@ export component MainWindow inherits Window {
         cancel => { root.group-edit-cancel(); }
     }
 
+    if (root.proxy-edit-open) : ProxyDialog {
+        edit-mode: root.proxy-edit-mode;
+        proxy-name <=> root.proxy-edit-name;
+        proxy-url <=> root.proxy-edit-url;
+        error-code: root.proxy-edit-error;
+        mouse-pressed: root.mouse-left-pressed;
+        name-changed(text) => { root.proxy-edit-name-changed(text); }
+        url-changed(text) => { root.proxy-edit-url-changed(text); }
+        confirm => { root.proxy-edit-save(); }
+        cancel => { root.proxy-edit-cancel(); }
+    }
+
     if (root.var-picker-open) : VarPicker {
         open: true;
         tree: root.var-picker-tree;
@@ -954,6 +1051,25 @@ export component MainWindow inherits Window {
         page-selected(page) => { root.var-picker-page-selected(page); }
         page-size-changed(size) => { root.var-picker-page-size-changed(size); }
         scroll-changed(y) => { root.var-picker-scroll-pos = y; }
+    }
+
+    if (root.about-open) : AboutDialog {
+        open: true;
+        version: root.about-version;
+        build: root.about-build;
+        update-status: root.update-status;
+        update-available: root.update-available;
+        update-ready: root.update-ready;
+        download-status: root.download-status;
+        copy-status: root.about-copy-status;
+        update-notes: root.update-notes;
+        notes: root.about-notes;
+        components: root.about-components;
+        closed => { root.about-close(); }
+        check_update => { root.check-update-clicked(); }
+        open_link(url) => { root.about-open-link(url); }
+        open_release => { root.open-release-clicked(); }
+        copy => { root.about-copy-clicked(); }
     }
 
     if (root.cover-open) : CoverPicker {

@@ -5,6 +5,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use slint::{Model, ModelRc, VecModel};
@@ -36,6 +37,9 @@ enum DialogKind {
     EditGame(usize),
     DeleteGame(usize),
     DeleteRule(u64),
+    AddProxy,
+    EditProxy(usize),
+    DeleteProxy(usize),
 }
 
 /// 一次增量刷新的结果：只包含变动过的包，不为一个文件重扫整个库。
@@ -114,6 +118,14 @@ struct State {
     selection_gen: u64,
     /// 设置页缩略图占用量的上次刷新时间。
     thumb_usage_at: Option<Instant>,
+    /// 关于页/自动更新：发现的新版本内容与版本号。
+    update_items: Vec<crate::about::Item>,
+    update_version: String,
+    update_notice: String,
+    /// 上次推给界面的下载状态（值没变时不重复写 Slint 属性）。
+    update_dl_shown: (u8, u8, String),
+    /// 上次推给顶部提示条的下载文案（按 5% 分档）。
+    update_pill_shown: (bool, u8, String),
     thumb_usage_rx: Option<Receiver<u64>>,
     thumb_clear_rx: Option<Receiver<(Result<(), String>, u64)>>,
     /// 预览页当前页（0 起）；`visible` 始终保留完整筛选结果。
@@ -290,10 +302,40 @@ struct App {
 
 thread_local! {
     static TRAY_UI: RefCell<Option<slint::Weak<MainWindow>>> = const { RefCell::new(None) };
+    static APP: RefCell<Option<Rc<App>>> = const { RefCell::new(None) };
 }
 
 static TRAY_ENABLED: AtomicBool = AtomicBool::new(false);
 static LOW_MEMORY: AtomicBool = AtomicBool::new(true);
+/// 主窗口是否已经显示过；`--background` 启动时首次点托盘需要补一次居中与置前。
+static WINDOW_SHOWN: AtomicBool = AtomicBool::new(false);
+
+/// 更新检查是否在跑。
+static UPDATE_CHECKING: AtomicBool = AtomicBool::new(false);
+const UPDATE_DL_IDLE: u8 = 0;
+const UPDATE_DL_RUNNING: u8 = 1;
+const UPDATE_DL_READY: u8 = 2;
+
+struct UpdateDownload {
+    state: u8,
+    pct: u8,
+    version: String,
+    path: Option<PathBuf>,
+}
+
+static UPDATE_DL: Mutex<UpdateDownload> = Mutex::new(UpdateDownload {
+    state: UPDATE_DL_IDLE,
+    pct: 0,
+    version: String::new(),
+    path: None,
+});
+
+/// 已经点过「立即重启」，替换/重启只做一次。
+static UPDATE_RESTARTING: AtomicBool = AtomicBool::new(false);
+/// 新版是否已经躺到 exe 的位置上（下载完就换了，不等用户点按钮）。
+static UPDATE_APPLIED: AtomicBool = AtomicBool::new(false);
+/// 串行化「换 exe」：下载线程自动换版与用户点「立即重启」可能同时走到这里。
+static UPDATE_INSTALL: Mutex<()> = Mutex::new(());
 
 fn trim_working_set() {
     #[cfg(windows)]
@@ -307,16 +349,84 @@ fn trim_working_set() {
 pub fn wake_from_tray() {
     let weak = TRAY_UI.with(|slot| slot.borrow().clone());
     if let Some(ui) = weak.and_then(|w| w.upgrade()) {
-        let _ = ui.show();
+        let first_show = !WINDOW_SHOWN.load(Ordering::Acquire);
+        if ui.show().is_ok() && first_show {
+            WINDOW_SHOWN.store(true, Ordering::Release);
+            fit_window(&ui);
+        }
         focus_window(&ui);
         ui.window().request_redraw();
     }
+}
+
+fn current_app() -> Option<Rc<App>> {
+    APP.with(|slot| slot.borrow().clone())
+}
+
+fn bind_ipc_server() -> bool {
+    crate::daemon::spawn_server(|| {
+        let _ = slint::invoke_from_event_loop(wake_from_tray);
+    })
 }
 
 pub fn run() {
     crate::tray::init_process_theme();
     #[cfg(debug_assertions)]
     eprintln!("data dir: {}", crate::paths::data_dir().display());
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let await_pipe = args.iter().any(|a| a == "--await-pipe");
+    let background = args.iter().any(|a| a == "--background");
+    let await_pid: Option<u32> = args
+        .iter()
+        .position(|a| a == "--await-pid")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|v| v.parse().ok());
+
+    // ---- 单实例：已存在实例则唤醒它后退出 ----
+    // `--background` 静默启动不唤醒已有窗口；它是更新后交接出来的常驻新实例。
+    crate::daemon::hand_over_foreground();
+    if !await_pipe && !background && crate::daemon::try_wake() {
+        return;
+    }
+    let mut bound = false;
+    if await_pipe {
+        let marker = crate::daemon::restart_marker_path();
+        if let Some(parent) = marker.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(e) = std::fs::write(&marker, std::process::id().to_string()) {
+            eprintln!("--await-pipe: 写交接标记失败 {e}");
+        }
+        if let Some(pid) = await_pid
+            && !crate::daemon::wait_for_pid_exit(pid, Duration::from_secs(3))
+        {
+            eprintln!("--await-pipe: 老进程 pid={pid} 3 秒内没退出");
+        }
+        for _ in 0..30 {
+            bound = bind_ipc_server();
+            if bound {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    } else {
+        bound = bind_ipc_server();
+    }
+    if !bound {
+        if background && !await_pipe {
+            return;
+        }
+        for _ in 0..15 {
+            std::thread::sleep(Duration::from_millis(100));
+            if crate::daemon::try_wake() {
+                return;
+            }
+        }
+        eprintln!("单实例管道绑定失败，继续独立运行");
+    }
+
+    spawn_stale_exe_cleanup();
 
     let libs = library::load();
     let cfg = settings::load();
@@ -353,6 +463,7 @@ pub fn run() {
     ui.set_auto_dependencies(cfg.auto_dependencies);
     ui.set_tray_icon(cfg.tray_icon);
     ui.set_low_memory(cfg.low_memory_mode);
+    ui.set_auto_check_updates(cfg.check_updates);
     ui.set_thumb_cache_mb(cfg.thumb_cache_mb as i32);
     ui.set_page_size(cfg.page_size as i32);
     ui.set_cards(ModelRc::from(cards.clone()));
@@ -427,6 +538,11 @@ pub fn run() {
             libs_model: lib_rows,
             games_model: game_rows,
             cache: HashMap::new(),
+            update_items: Vec::new(),
+            update_version: String::new(),
+            update_notice: String::new(),
+            update_dl_shown: (UPDATE_DL_IDLE, 0, String::new()),
+            update_pill_shown: (false, 255, String::new()),
             failed: HashSet::new(),
             pending: HashSet::new(),
             key_index: HashMap::new(),
@@ -485,6 +601,7 @@ pub fn run() {
         pool: Pool::new(),
     });
 
+    APP.with(|slot| *slot.borrow_mut() = Some(app.clone()));
     TRAY_UI.with(|slot| *slot.borrow_mut() = Some(app.ui.as_weak()));
     {
         let st = app.st.borrow();
@@ -494,11 +611,17 @@ pub fn run() {
     let close_app = Rc::downgrade(&app);
     app.ui.window().on_close_requested(move || {
         if TRAY_ENABLED.load(Ordering::Acquire) {
-            if LOW_MEMORY.load(Ordering::Acquire)
-                && let Some(app) = close_app.upgrade()
-            {
-                app.st.borrow_mut().cache.clear();
-                trim_working_set();
+            if let Some(app) = close_app.upgrade() {
+                // 新版已经下好并换到 exe 位置：关到托盘时走静默交接，
+                // 用 `--background` 拉起新版常驻托盘，下次点托盘就是新版。
+                if app.update_ready() {
+                    app.restart_into_update(true);
+                    return slint::CloseRequestResponse::HideWindow;
+                }
+                if LOW_MEMORY.load(Ordering::Acquire) {
+                    app.st.borrow_mut().cache.clear();
+                    trim_working_set();
+                }
             }
             slint::CloseRequestResponse::HideWindow
         } else {
@@ -510,6 +633,7 @@ pub fn run() {
     app.ui.set_page(initial_page);
     app.rebuild_libraries();
     app.rebuild_games();
+    app.rebuild_proxies();
     // 恢复上次页面时可能不会经过预览页的重建，先把已保存的勾选数量同步到底栏。
     app.sync_selection_counts(&app.st.borrow());
     app.ensure_selection();
@@ -528,25 +652,47 @@ pub fn run() {
 
     // 在窗口创建前就写入目标尺寸和位置，避免先以默认大小出现在左上角。
     prepare_window(&app.ui);
-    app.ui.show().expect("显示窗口失败");
+    if !background {
+        app.ui.show().expect("显示窗口失败");
+        WINDOW_SHOWN.store(true, Ordering::Release);
+    }
     let tray_visible = app.st.borrow().settings.tray_icon;
     crate::tray::set_visible(tray_visible);
     // 立刻按 75% 居中一次，避免先看到默认大小再跳；延迟那一拍仍保留，
     // 用来兜住 winit 在窗口 map 后再次应用尺寸/位置的情况。
-    fit_window(&app.ui);
+    if !background {
+        fit_window(&app.ui);
+    }
+    app.restore_update_cache();
+
+    // 启动 10 秒后后台查一次新版本（失败静默、不重试）。
+    if app.st.borrow().settings.check_updates {
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(10));
+            let _ = slint::invoke_from_event_loop(|| {
+                if let Some(app) = current_app()
+                    && app.st.borrow().settings.check_updates
+                {
+                    app.spawn_update_check(false);
+                }
+            });
+        });
+    }
 
     // 窗口 map 之后 winit 还会应用一次尺寸/位置，延迟一拍再做 DPI 修正。
-    let fit_ui = app.ui.as_weak();
-    let fit_timer = slint::Timer::default();
-    fit_timer.start(
-        slint::TimerMode::SingleShot,
-        Duration::from_millis(200),
-        move || {
-            if let Some(ui) = fit_ui.upgrade() {
-                fit_window(&ui);
-            }
-        },
-    );
+    if !background {
+        let fit_ui = app.ui.as_weak();
+        let fit_timer = slint::Timer::default();
+        fit_timer.start(
+            slint::TimerMode::SingleShot,
+            Duration::from_millis(200),
+            move || {
+                if let Some(ui) = fit_ui.upgrade() {
+                    fit_window(&ui);
+                }
+            },
+        );
+    }
 
     let tick = app.clone();
     let timer = slint::Timer::default();
@@ -1052,6 +1198,69 @@ impl App {
         });
 
         let a = self.clone();
+        self.ui.on_auto_check_updates_changed(move |on| {
+            let mut st = a.st.borrow_mut();
+            st.settings.check_updates = on;
+            settings::save(&st.settings);
+        });
+
+        let a = self.clone();
+        self.ui.on_about_open_dialog(move || a.open_about());
+
+        let a = self.clone();
+        self.ui.on_about_close(move || a.ui.set_about_open(false));
+
+        let a = self.clone();
+        self.ui.on_check_update_clicked(move || {
+            if a.update_ready() {
+                a.restart_into_update(false);
+            } else {
+                a.spawn_update_check(true);
+            }
+        });
+
+        let a = self.clone();
+        self.ui.on_open_release_clicked(move || {
+            let url = a.ui.get_update_url().to_string();
+            if !url.is_empty() {
+                let _ = open_url(&url);
+            }
+        });
+
+        self.ui.on_about_open_link(move |url| {
+            let _ = open_url(url.as_str());
+        });
+
+        let a = self.clone();
+        self.ui.on_about_copy_clicked(move || {
+            let lang = i18n::resolve(&a.st.borrow().settings.language);
+            let text = crate::about::clipboard_text(lang);
+            if let Err(err) = set_clipboard_text(&text) {
+                eprintln!("[about] 复制失败：{err}");
+            } else {
+                let copied = a.ui.global::<I18n>().get_about_copied().to_string();
+                a.ui.set_about_copy_status(copied.clone().into());
+                let ui = a.ui.as_weak();
+                slint::Timer::single_shot(Duration::from_secs(2), move || {
+                    if let Some(ui) = ui.upgrade()
+                        && ui.get_about_copy_status().as_str() == copied
+                    {
+                        ui.set_about_copy_status(Default::default());
+                    }
+                });
+            }
+        });
+
+        let a = self.clone();
+        self.ui.on_update_notice_clicked(move || {
+            if a.update_ready() {
+                a.restart_into_update(false);
+            } else {
+                a.open_about();
+            }
+        });
+
+        let a = self.clone();
         self.ui.on_thumb_cache_mb_changed(move |mb| {
             let mb = (mb as u32).clamp(
                 crate::thumbs::MIN_CACHE_MB,
@@ -1105,6 +1314,32 @@ impl App {
 
         let a = self.clone();
         self.ui.on_game_changed(move |i| a.change_game(i));
+
+        let a = self.clone();
+        self.ui.on_proxy_changed(move |i| a.change_proxy(i));
+
+        let a = self.clone();
+        self.ui.on_add_proxy(move || a.add_proxy());
+
+        let a = self.clone();
+        self.ui.on_edit_proxy(move |i| a.edit_proxy(i as usize));
+
+        let a = self.clone();
+        self.ui.on_delete_proxy(move |i| a.delete_proxy(i as usize));
+
+        let a = self.clone();
+        self.ui
+            .on_proxy_edit_name_changed(move |_| a.proxy_edit_changed());
+
+        let a = self.clone();
+        self.ui
+            .on_proxy_edit_url_changed(move |_| a.proxy_edit_changed());
+
+        let a = self.clone();
+        self.ui.on_proxy_edit_save(move || a.save_proxy_edit());
+
+        let a = self.clone();
+        self.ui.on_proxy_edit_cancel(move || a.cancel_proxy_edit());
     }
 
     fn change_language(self: &Rc<Self>, index: i32) {
@@ -1119,7 +1354,473 @@ impl App {
             .set_lang(i18n::resolve(code).into());
         self.ui.set_language_index(index);
         self.rebuild_games();
+        self.rebuild_proxies();
         self.rebuild_tree();
+        self.sync_about_page();
+        self.refresh_update_texts();
+    }
+
+    fn about_avail(&self) -> f32 {
+        let scale = self.ui.window().scale_factor();
+        let win_w = self.ui.window().size().width as f32 / scale.max(0.5);
+        let card_w = (win_w - 80.0).clamp(320.0, 720.0);
+        (card_w - 54.0).max(160.0)
+    }
+
+    fn about_items_model(
+        items: Vec<crate::about::Item>,
+        lang: &str,
+        avail: f32,
+    ) -> ModelRc<AboutItem> {
+        use crate::about;
+        fn tag_color(tag: Option<about::Tag>) -> slint::Color {
+            match tag {
+                Some(about::Tag::New) => slint::Color::from_rgb_u8(139, 92, 246),
+                Some(about::Tag::Setting) => slint::Color::from_rgb_u8(96, 165, 250),
+                Some(about::Tag::Improved) => slint::Color::from_rgb_u8(217, 105, 78),
+                Some(about::Tag::Fixed) => slint::Color::from_rgb_u8(154, 154, 166),
+                None => slint::Color::from_rgb_u8(154, 154, 166),
+            }
+        }
+        ModelRc::new(VecModel::from(
+            items
+                .into_iter()
+                .map(|item| {
+                    let badge = item.badge(lang);
+                    let badge_color = tag_color(item.tag);
+                    let has_link = item.has_link();
+                    let line_link = item.line_link().unwrap_or_default();
+                    let link = item.link.clone().unwrap_or_default();
+                    AboutItem {
+                        badge: badge.clone().into(),
+                        badge_color,
+                        text: {
+                            let w = avail - if badge.is_empty() { 0.0 } else { 54.0 };
+                            about::wrap_px(&item.text, w, 12.0).into()
+                        },
+                        segments: ModelRc::new(VecModel::from({
+                            let mut x = 0.0f32;
+                            item.segments
+                                .into_iter()
+                                .map(|seg| {
+                                    let w = about::estimate_px(&seg.text, 12.0);
+                                    let is_link = seg.link.is_some();
+                                    let out = AboutSegment {
+                                        text: seg.text.into(),
+                                        link: seg.link.unwrap_or_default().into(),
+                                        x_px: x,
+                                        w_px: w,
+                                    };
+                                    x += w + if is_link { 6.0 } else { 0.0 };
+                                    out
+                                })
+                                .collect::<Vec<_>>()
+                        })),
+                        has_link,
+                        link: link.into(),
+                        line_link: line_link.into(),
+                        cells: {
+                            let gaps = (item.cells.len().saturating_sub(1)) as f32 * 8.0;
+                            let ideal: Vec<f32> =
+                                item.cells.iter().map(|c| c.weight as f32 * 6.2 + 8.0).collect();
+                            let sum: f32 = ideal.iter().sum();
+                            let scale = if sum + gaps > avail && sum > 0.0 {
+                                ((avail - gaps) / sum).max(0.3)
+                            } else {
+                                1.0
+                            };
+                            ModelRc::new(VecModel::from(
+                                item.cells
+                                    .into_iter()
+                                    .zip(ideal.iter())
+                                    .map(|(cell, w)| {
+                                        let px = (w * scale).max(48.0);
+                                        AboutCell {
+                                            text: about::wrap_px(&cell.text, px - 6.0, 11.5).into(),
+                                            link: cell.link.unwrap_or_default().into(),
+                                            weight: cell.weight,
+                                            width_px: px,
+                                        }
+                                    })
+                                    .collect::<Vec<_>>(),
+                            ))
+                        },
+                    }
+                })
+                .collect::<Vec<_>>(),
+        ))
+    }
+
+    fn sync_about_page(&self) {
+        use crate::about;
+        let (lang, update_items) = {
+            let st = self.st.borrow();
+            (
+                i18n::resolve(&st.settings.language).to_string(),
+                st.update_items.clone(),
+            )
+        };
+        let avail = self.about_avail();
+        self.ui.set_about_version(about::VERSION.into());
+        self.ui.set_about_build(about::build_id().into());
+        let notes: Vec<AboutNote> = about::notes()
+            .into_iter()
+            .map(|note| AboutNote {
+                version: note.version.into(),
+                current: note.current,
+                items: Self::about_items_model(note.items, &lang, avail),
+            })
+            .collect();
+        self.ui.set_about_notes(ModelRc::new(VecModel::from(notes)));
+        if !update_items.is_empty() {
+            self.ui.set_update_notes(Self::about_items_model(
+                update_items,
+                &lang,
+                avail,
+            ));
+        }
+        let components: Vec<AboutComponent> = about::components(&lang)
+            .into_iter()
+            .map(|(name, license)| AboutComponent {
+                name: name.into(),
+                license: license.into(),
+            })
+            .collect();
+        self.ui
+            .set_about_components(ModelRc::new(VecModel::from(components)));
+    }
+
+    fn open_about(self: &Rc<Self>) {
+        self.ui.set_about_open(true);
+        self.sync_about_page();
+        self.refresh_update_texts();
+    }
+
+    fn refresh_update_texts(&self) {
+        if self.ui.get_update_error() {
+            return;
+        }
+        let version = self.st.borrow().update_version.clone();
+        if version.is_empty() {
+            return;
+        }
+        let gi = self.ui.global::<I18n>();
+        let status = fill_template(&gi.get_update_found_page(), &[&version]);
+        let (state, pct) = UPDATE_DL
+            .lock()
+            .map(|s| (s.state, s.pct))
+            .unwrap_or((UPDATE_DL_IDLE, 0));
+        let pct_text = pct.to_string();
+        match state {
+            UPDATE_DL_RUNNING => {
+                self.ui.set_update_ready(false);
+                let downloading = fill_template(&gi.get_update_downloading(), &[&pct_text]);
+                self.ui.set_download_status(downloading.into());
+                let notice = fill_template(
+                    &gi.get_update_download_progress_notice(),
+                    &[&version, &pct_text],
+                );
+                self.st.borrow_mut().update_notice = notice.clone();
+                self.ui.set_update_notice(notice.into());
+            }
+            UPDATE_DL_READY => {
+                self.ui.set_update_ready(true);
+                let downloaded = fill_template(&gi.get_update_downloaded(), &[&version]);
+                self.ui.set_download_status(downloaded.into());
+                let notice = fill_template(&gi.get_update_downloaded_notice(), &[&version]);
+                self.st.borrow_mut().update_notice = notice.clone();
+                self.ui.set_update_notice(notice.into());
+            }
+            _ => {
+                self.ui.set_update_ready(false);
+                self.ui.set_download_status(Default::default());
+                let notice = fill_template(&gi.get_update_found_hint(), &[&version]);
+                self.st.borrow_mut().update_notice = notice.clone();
+                self.ui.set_update_notice(notice.into());
+            }
+        }
+        self.ui.set_update_error(false);
+        self.ui.set_update_available(true);
+        self.ui.set_update_status(status.into());
+    }
+
+    fn restore_update_cache(&self) {
+        let Some(release) = crate::update::load_cached() else {
+            return;
+        };
+        if !crate::update::is_newer(&release.version, crate::about::VERSION) {
+            crate::update::clear_cached();
+            return;
+        }
+        let lang = i18n::resolve(&self.st.borrow().settings.language).to_string();
+        let check_updates = self.st.borrow().settings.check_updates;
+        self.st.borrow_mut().update_items = release.items.clone();
+        self.st.borrow_mut().update_version = release.version.clone();
+        let avail = self.about_avail();
+        let notes = Self::about_items_model(release.items.clone(), &lang, avail);
+        self.ui.set_update_url(release.url.clone().into());
+        self.ui.set_update_notes(notes);
+        let gi = self.ui.global::<I18n>();
+        let status = fill_template(&gi.get_update_found_page(), &[&release.version]);
+        let notice = fill_template(&gi.get_update_found_hint(), &[&release.version]);
+        self.ui.set_update_available(true);
+        self.ui.set_update_status(status.into());
+        self.ui.set_update_error(false);
+        self.ui.set_update_notice(notice.clone().into());
+        self.st.borrow_mut().update_notice = notice;
+        if check_updates {
+            let proxy = self.st.borrow().settings.proxy_mode();
+            start_update_download(release, proxy);
+        }
+    }
+
+    fn spawn_update_check(self: &Rc<Self>, manual: bool) {
+        let auto_download = self.st.borrow().settings.check_updates;
+        if !manual && !auto_download {
+            return;
+        }
+        if UPDATE_CHECKING.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let checking = self.ui.global::<I18n>().get_update_checking().to_string();
+        if manual {
+            self.ui.set_update_status(checking.clone().into());
+        }
+        let proxy = self.st.borrow().settings.proxy_mode();
+        std::thread::spawn(move || {
+            let result = crate::update::check(&proxy);
+            match &result {
+                Ok(Some(release)) => crate::update::save_cached(release),
+                Ok(None) => crate::update::clear_cached(),
+                Err(_) => {}
+            }
+            let _ = slint::invoke_from_event_loop(move || {
+                UPDATE_CHECKING.store(false, Ordering::Release);
+                let Some(app) = current_app() else {
+                    return;
+                };
+                match result {
+                    Ok(Some(release)) => app.on_update_found(release, auto_download),
+                    Ok(None) => app.on_update_none(),
+                    Err(err) => {
+                        eprintln!("[update] 检查失败：{err}");
+                        if app.ui.get_update_status().as_str() == checking {
+                            app.ui.set_update_status(Default::default());
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    fn on_update_found(self: &Rc<Self>, release: crate::update::Release, auto_download: bool) {
+        let lang = i18n::resolve(&self.st.borrow().settings.language).to_string();
+        let avail = self.about_avail();
+        let notes = Self::about_items_model(release.items.clone(), &lang, avail);
+        let gi = self.ui.global::<I18n>();
+        let status = fill_template(&gi.get_update_found_page(), &[&release.version]);
+        let notice = fill_template(&gi.get_update_found_hint(), &[&release.version]);
+        self.ui.set_update_url(release.url.clone().into());
+        self.ui.set_update_notes(notes);
+        self.ui.set_update_available(true);
+        self.ui.set_update_status(status.into());
+        self.ui.set_update_error(false);
+        self.ui.set_update_notice(notice.clone().into());
+        {
+            let mut st = self.st.borrow_mut();
+            st.update_items = release.items.clone();
+            st.update_version = release.version.clone();
+            st.update_notice = notice;
+        }
+        if auto_download {
+            let proxy = self.st.borrow().settings.proxy_mode();
+            start_update_download(release, proxy);
+        }
+        if self.ui.get_about_open() {
+            self.sync_about_page();
+        }
+    }
+
+    fn on_update_none(self: &Rc<Self>) {
+        let up_to_date = self.ui.global::<I18n>().get_update_up_to_date().to_string();
+        self.ui.set_update_url(Default::default());
+        self.ui.set_update_notes(ModelRc::new(VecModel::from(Vec::new())));
+        self.ui.set_update_available(false);
+        self.ui.set_update_status(up_to_date.into());
+        self.ui.set_update_notice(Default::default());
+        self.ui.set_update_error(false);
+        {
+            let mut st = self.st.borrow_mut();
+            st.update_items.clear();
+            st.update_version.clear();
+            st.update_notice.clear();
+        }
+        if self.ui.get_about_open() {
+            self.sync_about_page();
+        }
+    }
+
+    fn update_ready(&self) -> bool {
+        UPDATE_DL
+            .lock()
+            .map(|state| state.state == UPDATE_DL_READY)
+            .unwrap_or(false)
+    }
+
+    fn poll_update_download(&self) {
+        let (state, pct, version) = match UPDATE_DL.lock() {
+            Ok(dl) => (dl.state, dl.pct, dl.version.clone()),
+            Err(_) => return,
+        };
+        let changed = {
+            let mut st = self.st.borrow_mut();
+            let key = (state, pct, version.clone());
+            if st.update_dl_shown == key {
+                false
+            } else {
+                st.update_dl_shown = key;
+                true
+            }
+        };
+        if !changed {
+            return;
+        }
+        let gi = self.ui.global::<I18n>();
+        match state {
+            UPDATE_DL_RUNNING => {
+                self.ui.set_update_ready(false);
+                let text = fill_template(&gi.get_update_downloading(), &[&pct.to_string()]);
+                self.ui.set_download_status(text.into());
+                self.push_download_progress(&version, pct, false);
+            }
+            UPDATE_DL_READY => {
+                self.ui.set_update_ready(true);
+                let text = fill_template(&gi.get_update_downloaded(), &[&version]);
+                self.ui.set_download_status(text.into());
+                self.push_download_progress(&version, 100, true);
+            }
+            _ => {
+                self.ui.set_update_ready(false);
+                self.ui.set_download_status(Default::default());
+                if !version.is_empty() {
+                    self.reset_download_notice(&version);
+                }
+            }
+        }
+    }
+
+    fn push_download_progress(&self, version: &str, pct: u8, ready: bool) {
+        let bucket = if ready { 20 } else { pct / 5 };
+        let key = (ready, bucket, version.to_string());
+        {
+            let mut st = self.st.borrow_mut();
+            if st.update_pill_shown == key {
+                return;
+            }
+            st.update_pill_shown = key;
+        }
+        let gi = self.ui.global::<I18n>();
+        let pct_text = pct.to_string();
+        let text = if ready {
+            fill_template(&gi.get_update_downloaded_notice(), &[version])
+        } else {
+            fill_template(
+                &gi.get_update_download_progress_notice(),
+                &[version, &pct_text],
+            )
+        };
+        self.ui.set_update_error(false);
+        self.ui.set_update_notice(text.clone().into());
+        self.st.borrow_mut().update_notice = text;
+    }
+
+    fn reset_download_notice(&self, version: &str) {
+        if self.ui.get_update_error() {
+            return;
+        }
+        let text = fill_template(
+            &self.ui.global::<I18n>().get_update_found_hint(),
+            &[version],
+        );
+        if self.st.borrow().update_notice != text {
+            self.st.borrow_mut().update_notice = text.clone();
+            self.ui.set_update_notice(text.into());
+        }
+    }
+
+    fn restart_into_update(self: &Rc<Self>, background: bool) {
+        let (ready, path) = match UPDATE_DL.lock() {
+            Ok(state) if state.state == UPDATE_DL_READY => (true, state.path.clone()),
+            _ => (false, None),
+        };
+        if !ready {
+            return;
+        }
+        if UPDATE_RESTARTING.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let applied = UPDATE_APPLIED.load(Ordering::Acquire);
+        if !applied && path.is_none() {
+            let text = self.ui.global::<I18n>().get_update_failed_replace().to_string();
+            fail_install(&self.ui.as_weak(), &text, "状态不一致");
+            return;
+        }
+        let gi = self.ui.global::<I18n>();
+        let restarting = gi.get_update_restarting().to_string();
+        let failed_replace = gi.get_update_failed_replace().to_string();
+        let failed_start = gi.get_update_failed_start().to_string();
+        self.ui.set_update_error(false);
+        self.ui.set_update_notice(restarting.clone().into());
+        self.st.borrow_mut().update_notice = restarting;
+        let ui = self.ui.as_weak();
+        std::thread::spawn(move || {
+            if !applied {
+                let Some(path) = path else { return };
+                let Ok(_guard) = UPDATE_INSTALL.lock() else {
+                    fail_install(&ui, &failed_replace, "安装锁异常");
+                    return;
+                };
+                if !UPDATE_APPLIED.load(Ordering::Acquire) {
+                    if !path.is_file() {
+                        fail_install(&ui, &failed_replace, "文件不在了");
+                        return;
+                    }
+                    match install_update_exe(&path) {
+                        Ok(old) => {
+                            eprintln!("[update] 新版已就位，旧程序留档 {}", old.display());
+                            UPDATE_APPLIED.store(true, Ordering::Release);
+                            if let Ok(mut state) = UPDATE_DL.lock() {
+                                state.path = None;
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("!! [update] 换新失败：{err}");
+                            fail_install(&ui, &failed_replace, &err);
+                            return;
+                        }
+                    }
+                }
+            }
+            let marker = crate::daemon::restart_marker_path();
+            let Some(mut child) = spawn_handoff_child(background) else {
+                report_update_error(&ui, &failed_start);
+                return;
+            };
+            for _ in 0..80 {
+                std::thread::sleep(Duration::from_millis(100));
+                if marker.exists() {
+                    eprintln!("[update] 新进程已就位，退出旧进程");
+                    std::process::exit(0);
+                }
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    break;
+                }
+            }
+            let _ = child.kill();
+            let _ = std::fs::remove_file(&marker);
+            eprintln!("[update] 新进程没走到交接点；新版已在盘上，下次启动生效");
+            report_update_error(&ui, &failed_start);
+        });
     }
 
     fn sync_links(self: &Rc<Self>) {
@@ -2049,6 +2750,7 @@ impl App {
     }
 
     fn poll(self: &Rc<Self>) {
+        self.poll_update_download();
         self.poll_pending_scroll();
         self.poll_pending_lib_scroll();
         self.poll_watch();
@@ -5749,6 +6451,156 @@ impl App {
         self.ui.set_delete_open(true);
     }
 
+    fn rebuild_proxies(self: &Rc<Self>) {
+        let gi = self.ui.global::<I18n>();
+        let mut names: Vec<slint::SharedString> =
+            vec![gi.get_proxy_none(), gi.get_proxy_system()];
+        let (index, has_proxies) = {
+            let st = self.st.borrow();
+            names.extend(
+                st.settings
+                    .proxies
+                    .iter()
+                    .map(|p| p.display_name().into()),
+            );
+            let max = 1 + st.settings.proxies.len();
+            let index = if st.settings.proxy_index <= max {
+                st.settings.proxy_index
+            } else {
+                1
+            };
+            (index as i32, !st.settings.proxies.is_empty())
+        };
+        self.ui
+            .set_proxy_options(ModelRc::from(Rc::new(VecModel::from(names))));
+        self.ui.set_has_proxies(has_proxies);
+        self.ui.set_proxy_index(index);
+    }
+
+    fn add_proxy(self: &Rc<Self>) {
+        self.st.borrow_mut().dialog = DialogKind::AddProxy;
+        self.ui.set_proxy_edit_mode(false);
+        self.ui.set_proxy_edit_name("".into());
+        self.ui.set_proxy_edit_url("".into());
+        self.ui.set_proxy_edit_error(0);
+        self.ui.set_proxy_edit_open(true);
+    }
+
+    fn edit_proxy(self: &Rc<Self>, option_index: usize) {
+        let Some(i) = option_index.checked_sub(2) else {
+            return;
+        };
+        let (name, url) = {
+            let st = self.st.borrow();
+            let Some(p) = st.settings.proxies.get(i) else {
+                return;
+            };
+            (p.name.clone(), p.url.clone())
+        };
+        self.st.borrow_mut().dialog = DialogKind::EditProxy(i);
+        self.ui.set_proxy_edit_mode(true);
+        self.ui.set_proxy_edit_name(name.into());
+        self.ui.set_proxy_edit_url(url.into());
+        self.ui.set_proxy_edit_error(0);
+        self.ui.set_proxy_edit_open(true);
+    }
+
+    fn delete_proxy(self: &Rc<Self>, option_index: usize) {
+        let Some(i) = option_index.checked_sub(2) else {
+            return;
+        };
+        let name = {
+            let st = self.st.borrow();
+            let Some(p) = st.settings.proxies.get(i) else {
+                return;
+            };
+            p.display_name()
+        };
+        self.st.borrow_mut().dialog = DialogKind::DeleteProxy(i);
+        self.ui.set_delete_kind(3);
+        self.ui.set_delete_target(name.into());
+        self.ui.set_delete_open(true);
+    }
+
+    fn change_proxy(self: &Rc<Self>, i: i32) {
+        {
+            let mut st = self.st.borrow_mut();
+            let max = (1 + st.settings.proxies.len()) as i32;
+            st.settings.proxy_index = i.clamp(0, max) as usize;
+            settings::save(&st.settings);
+        }
+        self.rebuild_proxies();
+    }
+
+    fn proxy_edit_changed(&self) {
+        if matches!(
+            self.st.borrow().dialog,
+            DialogKind::AddProxy | DialogKind::EditProxy(_)
+        ) {
+            self.ui.set_proxy_edit_error(0);
+        }
+    }
+
+    fn save_proxy_edit(self: &Rc<Self>) {
+        let name = self.ui.get_proxy_edit_name().trim().to_string();
+        let url = self.ui.get_proxy_edit_url().trim().to_string();
+        if url.is_empty() {
+            self.ui.set_proxy_edit_error(1);
+            return;
+        }
+        if crate::update::validate_proxy(&url).is_err() {
+            self.ui.set_proxy_edit_error(3);
+            return;
+        }
+        let kind = self.st.borrow().dialog;
+        if !matches!(kind, DialogKind::AddProxy | DialogKind::EditProxy(_)) {
+            return;
+        }
+        let dup = self
+            .st
+            .borrow()
+            .settings
+            .proxies
+            .iter()
+            .enumerate()
+            .any(|(i, p)| {
+                p.url.trim().eq_ignore_ascii_case(&url)
+                    && !matches!(kind, DialogKind::EditProxy(j) if i == j)
+            });
+        if dup {
+            self.ui.set_proxy_edit_error(2);
+            return;
+        }
+        {
+            let mut st = self.st.borrow_mut();
+            match kind {
+                DialogKind::AddProxy => {
+                    st.settings.proxies.push(crate::settings::Proxy { name, url });
+                    st.settings.proxy_index = st.settings.proxies.len() + 1;
+                }
+                DialogKind::EditProxy(i) => {
+                    if let Some(p) = st.settings.proxies.get_mut(i) {
+                        p.name = name;
+                        p.url = url;
+                    }
+                }
+                _ => return,
+            }
+            st.settings.normalize();
+            st.dialog = DialogKind::None;
+            crate::settings::save(&st.settings);
+        }
+        self.ui.set_proxy_edit_open(false);
+        self.ui.set_proxy_edit_error(0);
+        self.rebuild_proxies();
+    }
+
+    fn cancel_proxy_edit(self: &Rc<Self>) {
+        self.st.borrow_mut().dialog = DialogKind::None;
+        self.ui.set_proxy_edit_open(false);
+        self.ui.set_proxy_edit_error(0);
+    }
+
     fn change_game(self: &Rc<Self>, i: i32) {
         {
             let mut st = self.st.borrow_mut();
@@ -5996,6 +6848,27 @@ impl App {
             if refresh && self.st.borrow().page == 1 {
                 self.rebuild_cards();
             }
+            return;
+        }
+
+        if let DialogKind::DeleteProxy(i) = kind {
+            {
+                let mut st = self.st.borrow_mut();
+                if i < st.settings.proxies.len() {
+                    st.settings.proxies.remove(i);
+                    let removed = i + 2;
+                    if st.settings.proxy_index == removed {
+                        st.settings.proxy_index = 1;
+                    } else if st.settings.proxy_index > removed {
+                        st.settings.proxy_index -= 1;
+                    }
+                    st.settings.normalize();
+                    crate::settings::save(&st.settings);
+                }
+                st.dialog = DialogKind::None;
+            }
+            self.ui.set_delete_open(false);
+            self.rebuild_proxies();
             return;
         }
 
@@ -7823,6 +8696,385 @@ fn remember_preset_selection(st: &mut State) {
     list.sort();
     st.settings.preset_selections.insert(key, list);
     crate::settings::save(&st.settings);
+}
+
+fn fill_template(template: &str, args: &[&str]) -> String {
+    let mut text = template.to_string();
+    for arg in args {
+        text = text.replacen("{}", arg, 1);
+    }
+    text
+}
+
+fn open_url(url: &str) -> Result<(), String> {
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return Err(format!("不是 http(s) 地址：{url}"));
+    }
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::UI::Shell::{
+            SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let mut file: Vec<u16> = url.encode_utf16().chain([0]).collect();
+        let verb: Vec<u16> = "open".encode_utf16().chain([0]).collect();
+        let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+        info.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+        info.lpVerb = verb.as_ptr();
+        info.lpFile = file.as_mut_ptr();
+        info.nShow = SW_SHOWNORMAL;
+        if ShellExecuteExW(&mut info) != 0 {
+            return Ok(());
+        }
+        Err(format!(
+            "打开链接失败：{}",
+            std::io::Error::last_os_error()
+        ))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = url;
+        Ok(())
+    }
+}
+
+fn set_clipboard_text(text: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::DataExchange::{
+            CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+        };
+        use windows_sys::Win32::Foundation::GlobalFree;
+        use windows_sys::Win32::System::Memory::{GHND, GlobalAlloc, GlobalLock, GlobalUnlock};
+        use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
+        let mut wide: Vec<u16> = text.encode_utf16().collect();
+        wide.push(0);
+        let bytes = wide.len() * 2;
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return Err("OpenClipboard failed".into());
+        }
+        let result = (|| -> Result<(), String> {
+            if EmptyClipboard() == 0 {
+                return Err("EmptyClipboard failed".into());
+            }
+            let handle = GlobalAlloc(GHND, bytes);
+            if handle.is_null() {
+                return Err("GlobalAlloc failed".into());
+            }
+            let ptr = GlobalLock(handle);
+            if ptr.is_null() {
+                GlobalFree(handle);
+                return Err("GlobalLock failed".into());
+            }
+            std::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, ptr as *mut u8, bytes);
+            let _ = GlobalUnlock(handle);
+            if SetClipboardData(CF_UNICODETEXT as u32, handle).is_null() {
+                GlobalFree(handle);
+                return Err("SetClipboardData failed".into());
+            }
+            Ok(())
+        })();
+        let _ = CloseClipboard();
+        result
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = text;
+        Ok(())
+    }
+}
+
+fn fail_install(ui: &slint::Weak<MainWindow>, text: &str, reason: &str) {
+    UPDATE_RESTARTING.store(false, Ordering::Release);
+    UPDATE_APPLIED.store(false, Ordering::Release);
+    eprintln!("[update] 换版中止：{reason}");
+    if let Ok(mut state) = UPDATE_DL.lock() {
+        state.state = UPDATE_DL_IDLE;
+        state.path = None;
+    }
+    let text = text.to_string();
+    let ui = ui.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(app) = current_app() {
+            app.st.borrow_mut().update_notice = text.clone();
+        }
+        if let Some(ui) = ui.upgrade() {
+            ui.set_update_error(true);
+            ui.set_update_notice(text.as_str().into());
+            ui.set_download_status(Default::default());
+        }
+    });
+}
+
+fn report_update_error(ui: &slint::Weak<MainWindow>, text: &str) {
+    UPDATE_RESTARTING.store(false, Ordering::Release);
+    let text = text.to_string();
+    let ui = ui.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(app) = current_app() {
+            app.st.borrow_mut().update_notice = text.clone();
+        }
+        if let Some(ui) = ui.upgrade() {
+            ui.set_update_error(true);
+            ui.set_update_notice(text.as_str().into());
+        }
+    });
+}
+
+fn spawn_handoff_child(background: bool) -> Option<std::process::Child> {
+    let exe = std::env::current_exe().ok()?;
+    let marker = crate::daemon::restart_marker_path();
+    let _ = std::fs::remove_file(&marker);
+    let mut cmd = std::process::Command::new(exe);
+    if background {
+        cmd.arg("--background");
+    }
+    cmd.arg("--await-pipe")
+        .arg("--await-pid")
+        .arg(std::process::id().to_string())
+        .spawn()
+        .ok()
+}
+
+fn archive_dir(exe: &Path) -> PathBuf {
+    exe.parent()
+        .unwrap_or_else(|| Path::new(""))
+        .join("vvr_old")
+}
+
+fn archive_candidates(exe: &Path) -> Vec<PathBuf> {
+    let Some(name) = exe.file_name().and_then(|n| n.to_str()) else {
+        return Vec::new();
+    };
+    let dir = archive_dir(exe);
+    let mut out = vec![dir.join(format!("{name}.old"))];
+    for n in 2..=4 {
+        out.push(dir.join(format!("{name}.old{n}")));
+    }
+    out
+}
+
+fn free_archive_path(exe: &Path) -> Option<PathBuf> {
+    for candidate in archive_candidates(exe) {
+        let _ = std::fs::remove_file(&candidate);
+        if !candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn remove_stale_exe(stale: &Path) {
+    for attempt in 1..=20 {
+        match std::fs::remove_file(stale) {
+            Ok(()) => {
+                eprintln!("[update] 清掉旧程序 {}", stale.display());
+                return;
+            }
+            Err(err) if attempt == 20 => {
+                eprintln!("[update] 旧程序删不掉（{err}）：{}", stale.display());
+                return;
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(250)),
+        }
+    }
+}
+
+fn install_update_exe(new_exe: &Path) -> Result<PathBuf, String> {
+    let current = std::env::current_exe().map_err(|err| format!("拿不到自身路径：{err}"))?;
+    let old = free_archive_path(&current).ok_or("留档文件太多，腾不出名字")?;
+    if let Some(dir) = old.parent() {
+        std::fs::create_dir_all(dir).map_err(|err| format!("建留档目录失败：{err}"))?;
+    }
+    std::fs::rename(&current, &old).map_err(|err| format!("旧程序改名失败：{err}"))?;
+    let placed = match std::fs::rename(new_exe, &current) {
+        Ok(()) => Ok(()),
+        Err(_) => match std::fs::copy(new_exe, &current) {
+            Ok(_) => {
+                let _ = std::fs::remove_file(new_exe);
+                Ok(())
+            }
+            Err(err) => Err(err.to_string()),
+        },
+    };
+    match placed {
+        Ok(()) => Ok(old),
+        Err(err) => {
+            let _ = std::fs::rename(&old, &current);
+            Err(format!("新程序就位失败：{err}"))
+        }
+    }
+}
+
+fn spawn_stale_exe_cleanup() {
+    #[cfg(windows)]
+    {
+        let Ok(exe) = std::env::current_exe() else { return };
+        let archives = archive_candidates(&exe);
+        let downloads = crate::paths::data_dir().join("update");
+        let folder = archive_dir(&exe);
+        std::thread::spawn(move || {
+            let mut removed = 0usize;
+            for archive in &archives {
+                if archive.is_file() {
+                    remove_stale_exe(archive);
+                    removed += 1;
+                }
+            }
+            if removed > 0 {
+                let _ = std::fs::remove_dir(&folder);
+            }
+            if downloads.is_dir() {
+                prune_update_dir(&downloads);
+            }
+        });
+    }
+}
+
+fn prune_update_dir(dir: &Path) {
+    let mut removed = 0usize;
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+        if !stale_download(name, crate::about::VERSION) {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    if removed > 0 {
+        eprintln!("[update] 清掉 {removed} 个用不到的下载文件（{}）", dir.display());
+    }
+}
+
+fn stale_download(name: &str, current: &str) -> bool {
+    if name.ends_with(".part") {
+        return true;
+    }
+    match name.strip_prefix("vvr-").and_then(|n| n.strip_suffix(".exe")) {
+        Some(version) => !crate::update::is_newer(version, current),
+        None => false,
+    }
+}
+
+fn update_download_path(version: &str) -> PathBuf {
+    crate::paths::data_dir()
+        .join("update")
+        .join(format!("vvr-{version}.exe"))
+}
+
+fn apply_downloaded_update(dest: &Path) {
+    let Ok(_guard) = UPDATE_INSTALL.lock() else { return };
+    if UPDATE_APPLIED.load(Ordering::Acquire) {
+        return;
+    }
+    match install_update_exe(dest) {
+        Ok(old) => {
+            eprintln!("[update] 新版已就位，旧程序留档 {}；下次启动即新版", old.display());
+            UPDATE_APPLIED.store(true, Ordering::Release);
+            if let Ok(mut state) = UPDATE_DL.lock() {
+                state.path = None;
+            }
+        }
+        Err(err) => {
+            eprintln!("[update] 现在就换没换成（{err}），等点「立即重启」时再试");
+        }
+    }
+}
+
+fn start_update_download(
+    release: crate::update::Release,
+    proxy: crate::settings::ProxyMode,
+) {
+    if release.asset_url.is_empty() {
+        eprintln!("[update] {} 没有可下载的 exe 资产", release.version);
+        return;
+    }
+    let dest = update_download_path(&release.version);
+    let Ok(mut state) = UPDATE_DL.lock() else { return };
+    if state.state == UPDATE_DL_RUNNING
+        || (state.state == UPDATE_DL_READY && state.version == release.version)
+    {
+        return;
+    }
+    state.state = UPDATE_DL_RUNNING;
+    state.pct = 0;
+    state.version = release.version.clone();
+    state.path = None;
+    drop(state);
+    // 新版本重新开始下载：之前那一版换好了，也不代表这一版已经换好。
+    UPDATE_APPLIED.store(false, Ordering::Release);
+
+    let version = release.version.clone();
+    let size = release.asset_size;
+    std::thread::spawn(move || {
+        let already = std::fs::metadata(&dest).map(|m| m.len()).ok();
+        if size > 0 && already == Some(size) {
+            eprintln!("[update] 新版 {} 已经在本地，不用重下", version);
+            if let Ok(mut state) = UPDATE_DL.lock() {
+                state.state = UPDATE_DL_READY;
+                state.pct = 100;
+                state.path = Some(dest.clone());
+            }
+            apply_downloaded_update(&dest);
+            return;
+        }
+        eprintln!("[update] 开始下载 {} → {}", version, dest.display());
+        let mut attempt = 0;
+        let result = loop {
+            attempt += 1;
+            let got = crate::update::download(&release.asset_url, &dest, &proxy, &|done, total| {
+                let pct = done
+                    .checked_mul(100)
+                    .and_then(|v| v.checked_div(total))
+                    .map(|v| v.min(99) as u8)
+                    .unwrap_or(0);
+                if let Ok(mut state) = UPDATE_DL.lock() {
+                    state.pct = pct;
+                }
+            });
+            match got {
+                Ok(()) => break Ok(()),
+                Err(err) if attempt < 3 => {
+                    eprintln!("[update] 第 {attempt} 次下载失败（{err}），3 秒后重试");
+                    std::thread::sleep(Duration::from_secs(3));
+                    if let Ok(mut state) = UPDATE_DL.lock() {
+                        state.pct = 0;
+                    }
+                }
+                Err(err) => break Err(err),
+            }
+        };
+        let Ok(mut state) = UPDATE_DL.lock() else { return };
+        let got = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+        match result {
+            Ok(()) if size == 0 || got == size => {
+                eprintln!("[update] 新版 {} 已下载（{got} 字节）", version);
+                state.state = UPDATE_DL_READY;
+                state.pct = 100;
+                state.path = Some(dest.clone());
+                drop(state);
+                apply_downloaded_update(&dest);
+            }
+            Ok(()) => {
+                eprintln!("[update] 下载长度不符（{got}/{size} 字节），丢掉");
+                let _ = std::fs::remove_file(&dest);
+                state.state = UPDATE_DL_IDLE;
+                state.pct = 0;
+                state.path = None;
+            }
+            Err(err) => {
+                eprintln!("[update] 下载失败：{err}");
+                let _ = std::fs::remove_file(&dest);
+                state.state = UPDATE_DL_IDLE;
+                state.pct = 0;
+                state.path = None;
+            }
+        }
+    });
 }
 
 #[cfg(test)]

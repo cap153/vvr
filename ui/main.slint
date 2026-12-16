@@ -15,6 +15,7 @@ import { VarPicker } from "var_picker.slint";
 
 export component MainWindow inherits Window {
     title: I18n.app_title;
+    icon: @image-url("../assets/icon-256.png");
     background: Theme.bg;
     // 最小尺寸由 Rust 按显示器 75% 算好后写入；放在 Window 上，
     // 页面切换重建布局时不会被 Slint 的默认最小尺寸覆盖。
@@ -171,6 +172,8 @@ export component MainWindow inherits Window {
     in property <bool> has-games: false;
     in-out property <int> game-index: 0;
     in-out property <bool> auto-dependencies: true;
+    in-out property <bool> tray-icon: false;
+    in-out property <bool> low-memory: true;
     in-out property <int> thumb-cache-mb: 256;
     in property <string> thumb-cache-used: "";
     in-out property <int> page-index: 1;
@@ -196,6 +199,8 @@ export component MainWindow inherits Window {
     callback delete-game(index: int);
     callback game-changed(index: int);
     callback auto-dependencies-changed(on: bool);
+    callback tray-icon-changed(on: bool);
+    callback low-memory-changed(on: bool);
     callback thumb-cache-mb-changed(mb: int);
     callback clear-thumb-cache();
     callback page-selected(page: int);
@@ -812,10 +817,14 @@ export component MainWindow inherits Window {
             game-open <=> root.settings-game-open;
             game-index: root.game-index;
             auto-dependencies <=> root.auto-dependencies;
+            tray-icon <=> root.tray-icon;
+            low-memory <=> root.low-memory;
             thumb-cache-mb <=> root.thumb-cache-mb;
             thumb-cache-used: root.thumb-cache-used;
             game_changed(i) => { root.game-changed(i); }
             auto_dependencies_changed(on) => { root.auto-dependencies-changed(on); }
+            tray_icon_changed(on) => { root.tray-icon-changed(on); }
+            low_memory_changed(on) => { root.low-memory-changed(on); }
             thumb_cache_mb_changed(mb) => { root.thumb-cache-mb-changed(mb); }
             clear_thumb_cache => { root.clear-thumb-cache(); }
             add_game => { root.add-game(); }

@@ -1,0 +1,125 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="256" height="256">
+  <defs>
+    <!-- 底座：与 VVR 界面一致的深炭黑 -->
+    <linearGradient id="tile-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1E1F26"/>
+      <stop offset="100%" stop-color="#090A0E"/>
+    </linearGradient>
+
+    <!-- 文件夹后背夹层 -->
+    <linearGradient id="grad-back-tab" gradientUnits="userSpaceOnUse" x1="230" y1="130" x2="432" y2="130">
+      <stop offset="0%" stop-color="#475569"/>
+      <stop offset="100%" stop-color="#64748B"/>
+    </linearGradient>
+
+    <!-- 文件夹主体：克制的钛银金属渐变 -->
+    <linearGradient id="grad-folder-base" gradientUnits="userSpaceOnUse" x1="110" y1="56" x2="380" y2="442">
+      <stop offset="0%" stop-color="#F8FAFC"/>
+      <stop offset="50%" stop-color="#CBD5E1"/>
+      <stop offset="100%" stop-color="#8A99AE"/>
+    </linearGradient>
+
+    <!-- 右上角金属高光 -->
+    <radialGradient id="grad-folder-white" gradientUnits="userSpaceOnUse" cx="455" cy="155" r="240">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.7"/>
+      <stop offset="55%" stop-color="#E2E8F0" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#94A3B8" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- 左下斜切带 -->
+    <linearGradient id="grad-wedge" gradientUnits="userSpaceOnUse" x1="60" y1="440" x2="310" y2="300">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="45%" stop-color="#DCE4EE"/>
+      <stop offset="100%" stop-color="#7E8CA0"/>
+    </linearGradient>
+
+    <!-- 高纯度宝石霓虹紫：压低泛白、拉高饱和度，从钛银底上直接跳出来 -->
+    <linearGradient id="grad-violet-v" gradientUnits="userSpaceOnUse" x1="210" y1="180" x2="400" y2="390">
+      <stop offset="0%" stop-color="#EB5EFF"/>
+      <stop offset="48%" stop-color="#C42BFF"/>
+      <stop offset="100%" stop-color="#9618F2"/>
+    </linearGradient>
+    <linearGradient id="grad-violet-pill-1" gradientUnits="userSpaceOnUse" x1="24" y1="254" x2="182" y2="254">
+      <stop offset="0%" stop-color="#F06BFF"/>
+      <stop offset="55%" stop-color="#C933FF"/>
+      <stop offset="100%" stop-color="#9B1DF5"/>
+    </linearGradient>
+    <linearGradient id="grad-violet-pill-2" gradientUnits="userSpaceOnUse" x1="56" y1="309" x2="166" y2="309">
+      <stop offset="0%" stop-color="#EA5CFF"/>
+      <stop offset="55%" stop-color="#C029FF"/>
+      <stop offset="100%" stop-color="#9418F0"/>
+    </linearGradient>
+
+    <filter id="blur-shadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="10"/>
+    </filter>
+    <filter id="blur-rim" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="3.5"/>
+    </filter>
+
+    <path id="folder-path"
+          d="M 64 90
+             A 34 34 0 0 1 98 56
+             L 216 56
+             C 234 56 244 65.5 252 76
+             L 284 118
+             C 292 128.5 300 134 316 134
+             L 448 134
+             C 478 134 488 162 483 184
+             L 436 396
+             C 431 418 405 442 372 442
+             L 104 442
+             C 148 432 204 402 272 356
+             L 320 318
+             L 264 202
+             L 182 200
+             C 138 201 98 208 64 218 Z"/>
+
+    <path id="wedge-path"
+          d="M 56 442
+             Q 176 346 276 286
+             L 318 358
+             L 246 396
+             C 178 426 118 442 56 442 Z"/>
+
+    <!-- 加粗约 30% 的 V 标，分量感对齐 Rove 箭头 -->
+    <path id="v-mark-path"
+          d="M 202 190
+             L 254 190
+             Q 264 190 269 201
+             L 305 284
+             L 374 178
+             Q 380 168 392 168
+             L 444 168
+             Q 458 168 451 182
+             L 332 380
+             Q 305 422 278 380
+             L 186 202
+             Q 181 190 202 190 Z"/>
+
+    <clipPath id="shadow-clip">
+      <use href="#folder-path"/>
+      <use href="#wedge-path"/>
+    </clipPath>
+  </defs>
+
+  <rect x="16" y="16" width="480" height="480" rx="108" fill="url(#tile-bg)"/>
+  <rect x="17" y="17" width="478" height="478" rx="107" fill="none" stroke="#94A3B8" stroke-opacity="0.16" stroke-width="2"/>
+
+  <g transform="translate(256, 256) scale(0.81) translate(-252, -249)">
+    <path d="M 230 96 L 406 96 A 26 26 0 0 1 432 122 L 432 165 L 230 165 Z" fill="url(#grad-back-tab)"/>
+    <use href="#folder-path" fill="url(#grad-folder-base)"/>
+    <use href="#folder-path" fill="url(#grad-folder-white)"/>
+    <use href="#wedge-path" fill="url(#grad-wedge)"/>
+
+    <!-- 紧贴边缘的暗色内凹槽 + 柔和投影 -->
+    <g clip-path="url(#shadow-clip)">
+      <use href="#v-mark-path" fill="none" stroke="#080A12" stroke-width="14" stroke-linejoin="round" opacity="0.58" filter="url(#blur-rim)"/>
+      <use href="#v-mark-path" transform="translate(-3, 7)" fill="#090E1A" opacity="0.72" filter="url(#blur-shadow)"/>
+    </g>
+
+    <use href="#v-mark-path" fill="url(#grad-violet-v)"/>
+    <rect x="24" y="236" width="158" height="36" rx="18" fill="url(#grad-violet-pill-1)"/>
+    <rect x="56" y="292" width="110" height="34" rx="17" fill="url(#grad-violet-pill-2)"/>
+  </g>
+</svg>

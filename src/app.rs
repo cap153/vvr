@@ -288,7 +288,33 @@ struct App {
     pool: Pool,
 }
 
+thread_local! {
+    static TRAY_UI: RefCell<Option<slint::Weak<MainWindow>>> = const { RefCell::new(None) };
+}
+
+static TRAY_ENABLED: AtomicBool = AtomicBool::new(false);
+static LOW_MEMORY: AtomicBool = AtomicBool::new(true);
+
+fn trim_working_set() {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+/// 托盘点击后回到事件循环线程：显示、置前并恢复主窗口。
+pub fn wake_from_tray() {
+    let weak = TRAY_UI.with(|slot| slot.borrow().clone());
+    if let Some(ui) = weak.and_then(|w| w.upgrade()) {
+        let _ = ui.show();
+        focus_window(&ui);
+        ui.window().request_redraw();
+    }
+}
+
 pub fn run() {
+    crate::tray::init_process_theme();
     #[cfg(debug_assertions)]
     eprintln!("data dir: {}", crate::paths::data_dir().display());
 
@@ -325,6 +351,8 @@ pub fn run() {
     ui.set_language_index(i18n::index_of(&cfg.language));
     ui.set_sidebar_width(cfg.sidebar_width.clamp(180.0, 520.0));
     ui.set_auto_dependencies(cfg.auto_dependencies);
+    ui.set_tray_icon(cfg.tray_icon);
+    ui.set_low_memory(cfg.low_memory_mode);
     ui.set_thumb_cache_mb(cfg.thumb_cache_mb as i32);
     ui.set_page_size(cfg.page_size as i32);
     ui.set_cards(ModelRc::from(cards.clone()));
@@ -457,6 +485,27 @@ pub fn run() {
         pool: Pool::new(),
     });
 
+    TRAY_UI.with(|slot| *slot.borrow_mut() = Some(app.ui.as_weak()));
+    {
+        let st = app.st.borrow();
+        TRAY_ENABLED.store(st.settings.tray_icon, Ordering::Release);
+        LOW_MEMORY.store(st.settings.low_memory_mode, Ordering::Release);
+    }
+    let close_app = Rc::downgrade(&app);
+    app.ui.window().on_close_requested(move || {
+        if TRAY_ENABLED.load(Ordering::Acquire) {
+            if LOW_MEMORY.load(Ordering::Acquire)
+                && let Some(app) = close_app.upgrade()
+            {
+                app.st.borrow_mut().cache.clear();
+                trim_working_set();
+            }
+            slint::CloseRequestResponse::HideWindow
+        } else {
+            let _ = slint::quit_event_loop();
+            slint::CloseRequestResponse::HideWindow
+        }
+    });
     app.wire();
     app.ui.set_page(initial_page);
     app.rebuild_libraries();
@@ -480,6 +529,8 @@ pub fn run() {
     // 在窗口创建前就写入目标尺寸和位置，避免先以默认大小出现在左上角。
     prepare_window(&app.ui);
     app.ui.show().expect("显示窗口失败");
+    let tray_visible = app.st.borrow().settings.tray_icon;
+    crate::tray::set_visible(tray_visible);
     // 立刻按 75% 居中一次，避免先看到默认大小再跳；延迟那一拍仍保留，
     // 用来兜住 winit 在窗口 map 后再次应用尺寸/位置的情况。
     fit_window(&app.ui);
@@ -582,6 +633,87 @@ fn prepare_window(ui: &MainWindow) {
 
 #[cfg(not(windows))]
 fn prepare_window(_ui: &MainWindow) {}
+
+#[cfg(windows)]
+fn focus_window(ui: &MainWindow) {
+    focus_window_attempt(ui, 0);
+}
+
+#[cfg(not(windows))]
+fn focus_window(_ui: &MainWindow) {}
+
+#[cfg(windows)]
+fn activate_window(ui: &MainWindow) -> bool {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use slint::winit_030::WinitWindowAccessor;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+        SetForegroundWindow, ShowWindow, ShowWindowAsync, SW_RESTORE, SW_SHOW,
+    };
+
+    let mut activated = false;
+    ui.window().with_winit_window(|w| {
+        let Ok(handle) = w.window_handle() else {
+            return;
+        };
+        let RawWindowHandle::Win32(win) = handle.as_raw() else {
+            return;
+        };
+        let hwnd = win.hwnd.get() as windows_sys::Win32::Foundation::HWND;
+        unsafe {
+            let was_iconic = IsIconic(hwnd) != 0;
+            if was_iconic {
+                ShowWindow(hwnd, SW_RESTORE);
+            } else if IsWindowVisible(hwnd) == 0 {
+                ShowWindow(hwnd, SW_SHOW);
+            }
+            let mut set_ok = SetForegroundWindow(hwnd) != 0;
+            if !set_ok {
+                let foreground = GetForegroundWindow();
+                let foreground_thread =
+                    GetWindowThreadProcessId(foreground, std::ptr::null_mut());
+                let self_thread = windows_sys::Win32::System::Threading::GetCurrentThreadId();
+                if foreground_thread != 0 && foreground_thread != self_thread {
+                    let attached = windows_sys::Win32::System::Threading::AttachThreadInput(
+                        self_thread,
+                        foreground_thread,
+                        1,
+                    ) != 0;
+                    if attached {
+                        BringWindowToTop(hwnd);
+                        set_ok = SetForegroundWindow(hwnd) != 0;
+                        let _ = windows_sys::Win32::System::Threading::AttachThreadInput(
+                            self_thread,
+                            foreground_thread,
+                            0,
+                        );
+                    }
+                }
+            }
+            if IsIconic(hwnd) != 0 {
+                ShowWindowAsync(hwnd, SW_RESTORE);
+            }
+            activated = set_ok || GetForegroundWindow() == hwnd;
+        }
+    });
+    activated
+}
+
+#[cfg(windows)]
+fn focus_window_attempt(ui: &MainWindow, attempt: u32) {
+    if activate_window(ui) {
+        return;
+    }
+    if attempt >= 30 {
+        return;
+    }
+    let weak = ui.as_weak();
+    slint::Timer::single_shot(Duration::from_millis(50), move || {
+        if let Some(ui) = weak.upgrade() {
+            focus_window_attempt(&ui, attempt + 1);
+        }
+    });
+}
 
 /// 按窗口所在显示器的可用区域修正尺寸并居中（全部用物理像素，
 /// 绕开 Slint 逻辑坐标在高 DPI 下的换算偏差）。
@@ -898,6 +1030,25 @@ impl App {
             let mut st = a.st.borrow_mut();
             st.settings.auto_dependencies = on;
             settings::save(&st.settings);
+        });
+
+        let a = self.clone();
+        self.ui.on_tray_icon_changed(move |on| {
+            {
+                let mut st = a.st.borrow_mut();
+                st.settings.tray_icon = on;
+                settings::save(&st.settings);
+            }
+            TRAY_ENABLED.store(on, Ordering::Release);
+            crate::tray::set_visible(on);
+        });
+
+        let a = self.clone();
+        self.ui.on_low_memory_changed(move |on| {
+            let mut st = a.st.borrow_mut();
+            st.settings.low_memory_mode = on;
+            settings::save(&st.settings);
+            LOW_MEMORY.store(on, Ordering::Release);
         });
 
         let a = self.clone();

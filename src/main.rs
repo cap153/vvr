@@ -13,6 +13,7 @@ mod settings;
 mod sort;
 mod library;
 mod thumbs;
+mod tray;
 mod var_pkg;
 mod usn;
 mod watch;

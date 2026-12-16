@@ -68,6 +68,12 @@ pub struct Settings {
     /// 同步时自动把依赖的包一起链接过去（默认开）。
     #[serde(default = "default_auto_dependencies")]
     pub auto_dependencies: bool,
+    /// 关闭窗口时保留托盘图标并隐藏到托盘；关闭则直接退出（默认关）。
+    #[serde(default)]
+    pub tray_icon: bool,
+    /// 低内存模式：隐藏到托盘时释放缩略图内存并清理工作集（默认开）。
+    #[serde(default = "default_true")]
+    pub low_memory_mode: bool,
     /// 磁盘缩略图缓存上限（MB，默认 256）。
     #[serde(default = "default_thumb_cache_mb")]
     pub thumb_cache_mb: u32,
@@ -149,6 +155,8 @@ impl Default for Settings {
             sync_deps: HashMap::new(),
             sync_root: String::new(),
             auto_dependencies: true,
+            tray_icon: false,
+            low_memory_mode: true,
             thumb_cache_mb: crate::thumbs::DEFAULT_CACHE_MB,
             page_size: default_page_size(),
             last_page: 0,

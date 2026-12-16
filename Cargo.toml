@@ -9,8 +9,6 @@ slint = { version = "1.19", default-features = false, features = [
     "std",
     "backend-winit",
     "renderer-skia",
-    "renderer-femtovg",
-    "renderer-software",
     "compat-1-18",
     # 通过 winit 拿到原生 HWND，用于 DPI 感知的窗口定位。
     "unstable-winit-030",
@@ -22,7 +20,6 @@ zip = { version = "2.2", default-features = false, features = ["deflate"] }
 image = { version = "0.25", default-features = false, features = [
     "jpeg",
     "png",
-    "gif",
     "webp",
     "bmp",
 ] }

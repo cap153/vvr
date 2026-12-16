@@ -84,15 +84,18 @@ fn load_disk(key: u64) -> Option<(u32, u32, Vec<u8>)> {
 }
 
 fn store_disk(key: u64, w: u32, h: u32, rgba: &[u8]) {
-    let Some(img) = image::RgbaImage::from_raw(w, h, rgba.to_vec()) else {
+    if rgba.len() != (w as usize).saturating_mul(h as usize).saturating_mul(4) {
         return;
-    };
-    let rgb = image::DynamicImage::ImageRgba8(img).to_rgb8();
+    }
+    let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
+    for px in rgba.as_chunks::<4>().0 {
+        rgb.extend_from_slice(&px[..3]);
+    }
     let mut out = Vec::new();
     let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 82);
     if image::ImageEncoder::write_image(
         encoder,
-        rgb.as_raw(),
+        &rgb,
         w,
         h,
         image::ExtendedColorType::Rgb8,
@@ -218,7 +221,8 @@ pub fn clear_disk_cache() -> Result<(), String> {
 impl Pool {
     pub fn new() -> Self {
         let (tx, job_rx) = channel::<Job>();
-        let (out_tx, rx) = channel::<Loaded>();
+        // 小缓冲形成背压：界面来不及消费时，worker 不要继续把解码后的 RGBA 堆在通道里。
+        let (out_tx, rx) = std::sync::mpsc::sync_channel::<Loaded>(8);
         let job_rx = Arc::new(Mutex::new(job_rx));
 
         let threads = thread::available_parallelism()

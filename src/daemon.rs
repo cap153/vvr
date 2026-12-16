@@ -1,4 +1,4 @@
-//! 单实例守护与更新重启交接：基于命名管道 `\.\pipe\vvr_ipc`。
+//! 单实例守护与更新重启交接：基于命名管道 `\\.\pipe\vvr_ipc`。
 //!
 //! - 首个实例创建管道服务端，收到唤醒消息后在 UI 线程显示主窗口；
 //! - 后续实例把唤醒消息写入管道后立即退出；
@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 
 /// IPC 管道名。
-pub const PIPE_NAME: &str = r"\.\pipe\vvr_ipc";
+pub const PIPE_NAME: &str = "\\\\.\\pipe\\vvr_ipc";
 
 /// 静默重启的交接标记文件。
 pub fn restart_marker_path() -> PathBuf {

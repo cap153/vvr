@@ -1,11 +1,11 @@
 //! 应用主体：库页面、预览页面、缩略图调度。
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use slint::{Model, ModelRc, VecModel};
@@ -136,6 +136,8 @@ struct State {
     libs_model: Rc<VecModel<LibraryRow>>,
     games_model: Rc<VecModel<slint::SharedString>>,
     cache: HashMap<u64, slint::Image>,
+    /// `cache` 的最近使用顺序；超过预算时先丢最久没用的图。
+    cache_order: VecDeque<u64>,
     failed: HashSet<u64>,
     pending: HashSet<u64>,
     key_index: HashMap<u64, usize>,
@@ -156,8 +158,8 @@ struct State {
     scan_gen: u64,
     scan_scope: Option<ScanScope>,
     usn: HashMap<String, UsnCheckpoint>,
-    /// 包元数据缓存（按 key），启动扫描和增量刷新共用。
-    pkg_cache: HashMap<u64, VarPackage>,
+    /// 扫描种子缓存（按 key）。只在扫描期间保留，完成后置空，不在内存里和 `all` 再存一份。
+    pkg_cache: Option<Arc<HashMap<u64, VarPackage>>>,
     watchers: Option<watch::Watchers>,
     watch_tx: Sender<WatchMsg>,
     watch_rx: Receiver<WatchMsg>,
@@ -198,6 +200,72 @@ struct State {
     /// 拖动期间模型被要求重建时先记下来，拖完再补一次。
     tree_dirty: bool,
     settings: Settings,
+}
+
+/// 缩略图内存缓存上限：当前各视图每页张数 + 固定余量。
+const IMAGE_CACHE_EXTRA: usize = 64;
+
+fn image_cache_limit(st: &State) -> usize {
+    let page = (st.settings.page_size as usize)
+        .max(st.cover.page_size)
+        .max(st.var_picker.page_size)
+        .max(1);
+    page + IMAGE_CACHE_EXTRA
+}
+
+fn touch_image_cache(st: &mut State, key: u64) {
+    if let Some(pos) = st.cache_order.iter().position(|k| *k == key) {
+        st.cache_order.remove(pos);
+    }
+    st.cache_order.push_back(key);
+}
+
+fn cached_image(st: &mut State, key: u64) -> Option<slint::Image> {
+    let img = st.cache.get(&key).cloned()?;
+    touch_image_cache(st, key);
+    Some(img)
+}
+
+fn trim_image_cache(st: &mut State) {
+    let limit = image_cache_limit(st);
+    while st.cache.len() > limit {
+        let mut victim = None;
+        for (i, key) in st.cache_order.iter().enumerate() {
+            if !st.key_index.contains_key(key)
+                && !st.cover_key_index.contains_key(key)
+                && !st.var_picker_key_index.contains_key(key)
+                && !st.cover_index.contains_key(key)
+            {
+                victim = Some(i);
+                break;
+            }
+        }
+        let Some(i) = victim else { break };
+        if let Some(key) = st.cache_order.remove(i) {
+            st.cache.remove(&key);
+        }
+    }
+}
+
+fn insert_cached_image(st: &mut State, key: u64, img: slint::Image) {
+    st.cache.insert(key, img);
+    touch_image_cache(st, key);
+    trim_image_cache(st);
+}
+
+fn clear_image_cache(st: &mut State) {
+    st.cache.clear();
+    st.cache_order.clear();
+}
+
+fn scan_cache(st: &mut State) -> Arc<HashMap<u64, VarPackage>> {
+    if let Some(cache) = &st.pkg_cache {
+        return cache.clone();
+    }
+    let map: HashMap<u64, VarPackage> = st.all.iter().map(|p| (p.key, p.clone())).collect();
+    let cache = Arc::new(map);
+    st.pkg_cache = Some(cache.clone());
+    cache
 }
 
 /// 预览侧栏分区标题的一次拖动。
@@ -442,7 +510,11 @@ pub fn run() {
         .filter(|p| !p.is_empty())
         .map(PathBuf::from)
         .collect();
-    let pkg_cache = cache::load();
+    let pkg_cache = if libs.is_empty() {
+        None
+    } else {
+        Some(Arc::new(cache::load()))
+    };
     let usn_checkpoints = cache::load_usn();
     let (watch_tx, watch_rx) = channel();
 
@@ -538,6 +610,7 @@ pub fn run() {
             libs_model: lib_rows,
             games_model: game_rows,
             cache: HashMap::new(),
+            cache_order: VecDeque::new(),
             update_items: Vec::new(),
             update_version: String::new(),
             update_notice: String::new(),
@@ -619,7 +692,10 @@ pub fn run() {
                     return slint::CloseRequestResponse::HideWindow;
                 }
                 if LOW_MEMORY.load(Ordering::Acquire) {
-                    app.st.borrow_mut().cache.clear();
+                    {
+                        let mut st = app.st.borrow_mut();
+                        clear_image_cache(&mut st);
+                    }
                     trim_working_set();
                 }
             }
@@ -2250,7 +2326,7 @@ impl App {
             let end = (start + page_size).min(total);
             let mut options = Vec::with_capacity(end.saturating_sub(start));
             for (i, p) in refs[start..end].iter().enumerate() {
-                let cached = st.cache.get(&p.key).cloned();
+                let cached = cached_image(&mut st, p.key);
                 let has = cached.is_some();
                 options.push(CoverOption {
                     name: p.package.clone().into(),
@@ -2602,7 +2678,6 @@ impl App {
         }
         st.all = by_path.into_values().collect();
         st.all.sort_by(|a, b| a.path.cmp(&b.path));
-        st.pkg_cache = st.all.iter().map(|p| (p.key, p.clone())).collect();
 
         let known: HashSet<String> = st.all.iter().map(|p| path_key(&p.path)).collect();
         let before = st.selection.len();
@@ -2623,7 +2698,7 @@ impl App {
         if st.search_active {
             self.refresh_search(&mut st);
         }
-        let cache = st.pkg_cache.clone();
+        let cache = st.all.iter().map(|p| (p.key, p.clone())).collect();
         drop(st);
         cache::save_owned(cache);
 
@@ -2666,7 +2741,7 @@ impl App {
                 st.scan_rx = None;
                 st.scan_scope = None;
                 st.all.clear();
-                st.pkg_cache.clear();
+                st.pkg_cache = None;
                 st.visible.clear();
                 st.key_index.clear();
                 st.cover_index.clear();
@@ -2684,8 +2759,8 @@ impl App {
 
         let (tx, rx) = channel();
         let (cache, checkpoints) = {
-            let st = self.st.borrow();
-            (st.pkg_cache.clone(), st.usn.clone())
+            let mut st = self.st.borrow_mut();
+            (scan_cache(&mut st), st.usn.clone())
         };
         {
             let mut st = self.st.borrow_mut();
@@ -2701,7 +2776,7 @@ impl App {
 
         std::thread::spawn(move || {
             let started = Instant::now();
-            let out = scan_roots(roots, cache, checkpoints, force_full);
+            let out = scan_roots(roots, cache.as_ref(), checkpoints, force_full);
             #[cfg(debug_assertions)]
             eprintln!(
                 "scan: {:?}, {} packages (usn: {})",
@@ -2725,7 +2800,7 @@ impl App {
             st.scan_gen = st.scan_gen.wrapping_add(1);
             st.scan_gen
         };
-        let cache = self.st.borrow().pkg_cache.clone();
+        let cache = scan_cache(&mut self.st.borrow_mut());
         let (tx, rx) = channel();
         {
             let mut st = self.st.borrow_mut();
@@ -2737,7 +2812,7 @@ impl App {
         self.rebuild_tree();
         std::thread::spawn(move || {
             let started = Instant::now();
-            let packages = var_pkg::scan_cached(&root, &cache);
+            let packages = var_pkg::scan_cached(&root, cache.as_ref());
             #[cfg(debug_assertions)]
             eprintln!(
                 "scan root {:?}: {:?}, {} packages",
@@ -2936,7 +3011,7 @@ impl App {
                 st.failed.insert(r.key);
             }
             if let Some(img) = &decoded {
-                st.cache.insert(r.key, img.clone());
+                insert_cached_image(&mut st, r.key, img.clone());
             }
 
             // 库封面
@@ -2987,9 +3062,7 @@ impl App {
         }
 
         let mut st = self.st.borrow_mut();
-        if st.cache.len() > 600 {
-            st.cache.clear();
-        }
+        trim_image_cache(&mut st);
     }
 
     fn apply_scan(self: &Rc<Self>, out: ScanOutput) {
@@ -2997,7 +3070,7 @@ impl App {
         {
             let mut st = self.st.borrow_mut();
             st.all = out.packages;
-            st.pkg_cache = st.all.iter().map(|p| (p.key, p.clone())).collect();
+            st.pkg_cache = None;
             if let Some(cps) = out.usn {
                 st.usn = cps;
             }
@@ -3038,7 +3111,7 @@ impl App {
         let usn_snapshot;
         {
             let st = self.st.borrow();
-            cache_snapshot = st.pkg_cache.clone();
+            cache_snapshot = st.all.iter().map(|p| (p.key, p.clone())).collect();
             usn_snapshot = checkpoints.is_some().then(|| st.usn.clone());
         }
         cache::save_owned_with_usn(cache_snapshot, usn_snapshot);
@@ -3079,7 +3152,7 @@ impl App {
             }
             st.all = by_path.into_values().collect();
             st.all.sort_by(|a, b| a.path.cmp(&b.path));
-            st.pkg_cache = st.all.iter().map(|p| (p.key, p.clone())).collect();
+            st.pkg_cache = None;
             st.scan_rx = None;
             st.scan_scope = None;
 
@@ -3111,7 +3184,13 @@ impl App {
                 self.refresh_search(&mut st);
             }
         }
-        let cache_snapshot = self.st.borrow().pkg_cache.clone();
+        let cache_snapshot = self
+            .st
+            .borrow()
+            .all
+            .iter()
+            .map(|p| (p.key, p.clone()))
+            .collect();
         cache::save_owned(cache_snapshot);
         self.ui.set_status_code(0);
         self.sync_selection_counts(&self.st.borrow());
@@ -3183,8 +3262,8 @@ impl App {
                         && let Some(preview) = &p.preview
                     {
                         cover_key = Some(p.key);
-                        if let Some(img) = st.cache.get(&p.key) {
-                            cover_img = Some(img.clone());
+                        if let Some(img) = cached_image(&mut st, p.key) {
+                            cover_img = Some(img);
                         } else if !st.pending.contains(&p.key) {
                             st.pending.insert(p.key);
                             jobs.push(Job {
@@ -3614,7 +3693,7 @@ impl App {
         let mut jobs = Vec::new();
 
         for (idx, p) in list[start..end].iter().enumerate() {
-            let cached = st.cache.get(&p.key).cloned();
+            let cached = cached_image(&mut st, p.key);
             let has = cached.is_some();
             let (r, g, b) = p.kind.rgb();
             let (tip_lines, tip_measure) =
@@ -3730,7 +3809,7 @@ impl App {
         let mut jobs = Vec::new();
 
         for (idx, (cat_idx, p)) in items[start..end].iter().enumerate() {
-            let cached = st.cache.get(&p.key).cloned();
+            let cached = cached_image(&mut st, p.key);
             let has = cached.is_some();
             let (r, g, b) = preset_kind_rgb(*cat_idx);
             let (tip_lines, tip_measure) =
@@ -3960,7 +4039,7 @@ impl App {
                 else {
                     continue;
                 };
-                let cached = st.cache.get(&item.key).cloned();
+                let cached = cached_image(&mut st, item.key);
                 let has = cached.is_some();
                 let (r, g, b) = preset_kind_rgb(cat_idx);
                 let name_hl = mark_dot_hits(
@@ -4007,7 +4086,7 @@ impl App {
                 let Some(p) = st.all.iter().find(|p| p.path == hit.path).cloned() else {
                     continue;
                 };
-                let cached = st.cache.get(&p.key).cloned();
+                let cached = cached_image(&mut st, p.key);
                 let has = cached.is_some();
                 let (r, g, b) = p.kind.rgb();
                 let name_hl = mark_dot_hits(
@@ -5619,7 +5698,7 @@ impl App {
             let end = (start + page_size).min(total);
             let mut cards = Vec::with_capacity(end.saturating_sub(start));
             for (idx, (p, _)) in refs[start..end].iter().enumerate() {
-                let cached = st.cache.get(&p.key).cloned();
+                let cached = cached_image(&mut st, p.key);
                 let has = cached.is_some();
                 let (r, g, b) = p.kind.rgb();
                 let name_hl = mark_dot_hits(
@@ -6999,7 +7078,7 @@ fn volume_of(path: &Path) -> Option<String> {
 /// 启动扫描：能读 USN 的卷只应用日志增量，其余卷才遍历目录。
 fn scan_roots(
     roots: Vec<PathBuf>,
-    cache: HashMap<u64, VarPackage>,
+    cache: &HashMap<u64, VarPackage>,
     checkpoints: HashMap<String, UsnCheckpoint>,
     force_full: bool,
 ) -> ScanOutput {
@@ -7072,7 +7151,7 @@ fn scan_roots(
                 );
             }
             if !r.rebuild && !r.incomplete && r.changes.len() <= 20_000 {
-                apply_usn_changes(&mut map, &cache, &r.changes);
+                apply_usn_changes(&mut map, cache, &r.changes);
                 ok_volumes.insert(r.volume.clone());
             }
         }
@@ -7091,7 +7170,7 @@ fn scan_roots(
             continue;
         }
         retain_outside(&mut map, std::slice::from_ref(root));
-        for pkg in var_pkg::scan_cached(root, &cache) {
+        for pkg in var_pkg::scan_cached(root, cache) {
             map.insert(pkg.path.clone(), pkg);
         }
     }

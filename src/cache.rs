@@ -4,6 +4,7 @@
 //! 自然失效，不会把旧的作者/依赖/预览信息带到界面上。
 
 use std::collections::HashMap;
+use std::io::{BufReader, BufWriter, Write};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -12,7 +13,7 @@ use crate::var_pkg::VarPackage;
 
 const VERSION: u32 = 2;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct Store {
     version: u32,
     packages: Vec<VarPackage>,
@@ -24,10 +25,10 @@ fn file() -> PathBuf {
 
 pub fn load() -> HashMap<u64, VarPackage> {
     let path = file();
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    let Ok(file) = std::fs::File::open(&path) else {
         return HashMap::new();
     };
-    let Ok(store) = serde_json::from_str::<Store>(&text) else {
+    let Ok(store) = serde_json::from_reader::<_, Store>(BufReader::new(file)) else {
         let _ = std::fs::remove_file(&path);
         return HashMap::new();
     };
@@ -51,21 +52,33 @@ static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn save_now(cache: &HashMap<u64, VarPackage>) {
     // 同步保存和后台保存可能同时发生：共用一把锁，避免两边写同一个 tmp 文件。
     let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let store = Store {
+
+    #[derive(Serialize)]
+    struct StoreRef<'a> {
+        version: u32,
+        packages: Vec<&'a VarPackage>,
+    }
+
+    let store = StoreRef {
         version: VERSION,
-        packages: cache.values().cloned().collect(),
-    };
-    let Ok(text) = serde_json::to_string(&store) else {
-        return;
+        packages: cache.values().collect(),
     };
     let path = file();
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
     let tmp = path.with_extension("json.tmp");
-    if std::fs::write(&tmp, text).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
+    let Ok(file) = std::fs::File::create(&tmp) else {
+        return;
+    };
+    let mut writer = BufWriter::new(file);
+    if serde_json::to_writer(&mut writer, &store).is_err() || writer.flush().is_err() {
+        drop(writer);
+        let _ = std::fs::remove_file(&tmp);
+        return;
     }
+    drop(writer);
+    let _ = std::fs::rename(&tmp, &path);
 }
 
 struct PendingSave {

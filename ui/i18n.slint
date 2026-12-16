@@ -181,8 +181,8 @@ export global I18n {
         : "Release thumbnail memory and trim the working set while in the tray; waking is slightly slower";
     out property <string> thumb_cache: zh ? "缩略图缓存" : "Thumbnail cache";
     out property <string> thumb_cache_hint: zh
-        ? "磁盘上限；超出后自动清理旧缩略图"
-        : "Disk budget; oldest thumbnails are removed when exceeded";
+        ? "磁盘占用上限，超出后自动清理最旧的缩略图"
+        : "Maximum disk usage; oldest thumbnails are removed automatically when exceeded";
     out property <string> thumb_cache_clear: zh ? "清空" : "Clear";
     out property <string> game_hint: zh
         ? "同步时会写入所选游戏的 AddonPackages/vvr-link"

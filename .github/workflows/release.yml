@@ -55,6 +55,7 @@ jobs:
 
       - uses: actions/download-artifact@v5
         with:
+          name: skia
           path: dist
 
       - name: Check version matches tag
@@ -75,10 +76,8 @@ jobs:
           TAG: ${{ inputs.tag || github.event.release.tag_name }}
         run: |
           set -euo pipefail
-          mkdir -p dist/final
-          cp dist/skia/vvr.exe dist/final/vvr.exe
-          ls -l dist/final
-          gh release upload "$TAG" dist/final/vvr.exe --clobber
+          ls -l dist
+          gh release upload "$TAG" dist/vvr.exe --clobber
 
       - name: Compose body
         env:

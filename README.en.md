@@ -4,7 +4,7 @@
 
 # VVR
 
-A Windows VaM `.var` package manager.
+A VaM `.var` package manager.
 
 **One executable, no installer — just run it.**
 

@@ -95,6 +95,8 @@ struct State {
     selected_lib: Option<usize>,
     /// 刚添加、尚未点击过的库根；用于把左侧箭头/圆点标成淡绿色。
     new_libs: HashSet<String>,
+    /// 刚添加的库；回到库页面时滚动到它的卡片。
+    pending_lib_reveal: Option<String>,
     /// 卡片顺序对应的条目引用（库包用下标，预设用分类/条目下标）。
     visible: Vec<VisibleItem>,
     selection: HashSet<PathBuf>,
@@ -115,6 +117,9 @@ struct State {
     pending_tree_scroll: Option<PendingScrollY>,
     pending_lib_scroll: Option<PendingScrollY>,
     pending_settings_scroll: Option<PendingScrollY>,
+    /// 预览页卡片/目录树模型是否需要重建。
+    cards_dirty: bool,
+    tree_stale: bool,
     /// 预览页搜索词 / 是否有有效搜索 / 当前完整命中。
     search_text: String,
     search_active: bool,
@@ -271,6 +276,7 @@ fn clear_image_cache(st: &mut State) {
 
 /// 释放 Slint 模型行里持有的图片，避免清掉缓存后模型本身还留着整页位图。
 fn release_model_images(st: &mut State) {
+    st.cards_dirty = true;
     for i in 0..st.cards.row_count() {
         if let Some(mut card) = st.cards.row_data(i) {
             card.image = slint::Image::default();
@@ -667,6 +673,7 @@ pub fn run() {
             selected_dir: initial_dir,
             selected_lib: None,
             new_libs: HashSet::new(),
+            pending_lib_reveal: None,
             visible: Vec::new(),
             selection: initial_selection,
             dep_paths: initial_dep_paths,
@@ -679,6 +686,8 @@ pub fn run() {
             pending_tree_scroll: None,
             pending_lib_scroll: None,
             pending_settings_scroll: None,
+            cards_dirty: true,
+            tree_stale: true,
             search_text: String::new(),
             search_active: false,
             search_hits: Vec::new(),
@@ -1026,10 +1035,9 @@ fn fit_window(ui: &MainWindow) {
         GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetClientRect, GetWindowRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER,
+        GetWindowRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER,
     };
 
-    let mut min_logical: Option<(f32, f32)> = None;
     ui.window().with_winit_window(|w: &winit::window::Window| unsafe {
         let Ok(handle) = w.window_handle() else { return };
         let RawWindowHandle::Win32(h) = handle.as_raw() else {
@@ -1050,24 +1058,6 @@ fn fit_window(ui: &MainWindow) {
         let scale = if dpi > 0.0 { dpi / 96.0 } else { 1.0 };
         let screen_w = (mi.rcMonitor.right - mi.rcMonitor.left) as f32 / scale;
         let screen_h = (mi.rcMonitor.bottom - mi.rcMonitor.top) as f32 / scale;
-
-        // 最小尺寸限制在「外框」的 75%：winit 只能限制客户区，
-        // 所以先量出标题栏/边框占用的像素，再从 75% 里扣掉。
-        let mut wr: windows_sys::Win32::Foundation::RECT = std::mem::zeroed();
-        let mut cr: windows_sys::Win32::Foundation::RECT = std::mem::zeroed();
-        let (frame_w, frame_h) =
-            if GetWindowRect(hwnd, &mut wr) != 0 && GetClientRect(hwnd, &mut cr) != 0 {
-                (
-                    ((wr.right - wr.left - (cr.right - cr.left)) as f32 / scale).max(0.0),
-                    ((wr.bottom - wr.top - (cr.bottom - cr.top)) as f32 / scale).max(0.0),
-                )
-            } else {
-                (0.0, 0.0)
-            };
-        let min_w = (screen_w * 0.75 - frame_w).max(1.0);
-        let min_h = (screen_h * 0.75 - frame_h).max(1.0);
-        w.set_min_inner_size(Some(winit::dpi::LogicalSize::new(min_w, min_h)));
-        min_logical = Some((min_w, min_h));
 
         // 启动时外框占屏幕 75%，然后按真实外框居中。
         let want_w = (screen_w * 0.75 * scale).min(aw);
@@ -1100,12 +1090,6 @@ fn fit_window(ui: &MainWindow) {
             SWP_NOZORDER | SWP_NOACTIVATE,
         );
     });
-    // 同步到 Slint 的 Window.min-width/min-height：winit 的 min inner size
-    // 会在页面布局重建时被重新写入，Window 属性则一直有效。
-    if let Some((min_w, min_h)) = min_logical {
-        ui.set_window_min_w(min_w);
-        ui.set_window_min_h(min_h);
-    }
 }
 
 #[cfg(not(windows))]
@@ -1154,9 +1138,10 @@ impl App {
             clear_image_cache(&mut st);
             return;
         }
+        self.st.borrow_mut().cards_dirty = true;
         self.rebuild_libraries();
         if self.st.borrow().page == 1 {
-            self.rebuild_cards();
+            self.rebuild_cards_keep_scroll();
         }
         if self.st.borrow().cover.open {
             self.rebuild_cover_tree();
@@ -2241,6 +2226,9 @@ impl App {
             st.dep_paths = marks;
             // 链接已经写进 vvr-link，粉框也要跟着落盘，重启后不用再点一次同步。
             remember_dep_paths(&mut st);
+            if st.page != 1 {
+                st.cards_dirty = true;
+            }
             st.page
         };
         self.sync_selection_counts(&self.st.borrow());
@@ -2613,6 +2601,22 @@ impl App {
         self.ui.set_cards_scroll_token(token);
     }
 
+    fn rebuild_cards_keep_scroll(self: &Rc<Self>) {
+        let restore = {
+            let mut st = self.st.borrow_mut();
+            if st.page == 1 && st.pending_scroll.is_none() {
+                save_cards_scroll(&self.ui, &mut st);
+                cards_view_key(&st).map(|key| (key, st.card_page))
+            } else {
+                None
+            }
+        };
+        self.rebuild_cards();
+        if let Some((key, page)) = restore {
+            self.schedule_cards_scroll(key, page);
+        }
+    }
+
     fn poll_pending_scroll(self: &Rc<Self>) {
         let y = {
             let mut st = self.st.borrow_mut();
@@ -2739,18 +2743,11 @@ impl App {
             let lib_y = if page == 0 { st.lib_scroll } else { 0.0 };
             let settings_y = if page == 2 { st.settings_scroll } else { 0.0 };
             if page == 1 {
-                st.pending_tree_scroll = Some(PendingScrollY {
-                    y: tree_y,
-                    settle: false,
-                });
                 st.pending_scroll = None;
             }
             remember_nav(&mut st);
             (tree_y, cards_y, lib_y, settings_y)
         };
-        if page != 1 {
-            self.pool.cancel_scope(Scope::Cards);
-        }
         match page {
             0 => self.ui.set_library_scroll_target(lib_y),
             1 => {
@@ -2764,6 +2761,7 @@ impl App {
         if page == 0 {
             let token = self.ui.get_library_scroll_token().wrapping_add(1);
             self.ui.set_library_scroll_token(token);
+            self.reveal_pending_library();
         } else if page == 2 {
             let token = self.ui.get_settings_scroll_token().wrapping_add(1);
             self.ui.set_settings_scroll_token(token);
@@ -2780,9 +2778,29 @@ impl App {
                     self.ensure_presets(&key, false);
                 }
             }
-            self.ensure_selection();
-            self.rebuild_tree();
-            self.rebuild_cards();
+            let selection_changed = self.ensure_selection();
+            let (need_tree, need_cards) = {
+                let st = self.st.borrow();
+                (
+                    selection_changed || st.tree_stale,
+                    selection_changed || st.cards_dirty,
+                )
+            };
+            if need_tree {
+                self.st.borrow_mut().pending_tree_scroll = Some(PendingScrollY {
+                    y: tree_y,
+                    settle: false,
+                });
+                self.rebuild_tree();
+            } else {
+                self.st.borrow_mut().pending_tree_scroll = None;
+                self.ui.set_tree_scroll_target(tree_y);
+                let token = self.ui.get_tree_scroll_token().wrapping_add(1);
+                self.ui.set_tree_scroll_token(token);
+            }
+            if need_cards {
+                self.rebuild_cards();
+            }
             let (key, page) = {
                 let st = self.st.borrow();
                 (cards_view_key(&st), st.card_page)
@@ -2811,11 +2829,12 @@ impl App {
         });
     }
 
-    fn ensure_selection(self: &Rc<Self>) {
+    fn ensure_selection(self: &Rc<Self>) -> bool {
         let mut st = self.st.borrow_mut();
         if st.libs.is_empty() {
+            let had = !st.selected_dir.as_os_str().is_empty();
             st.selected_dir.clear();
-            return;
+            return had;
         }
         let ok = !st.selected_dir.as_os_str().is_empty()
             && st.selected_dir.is_dir()
@@ -2863,6 +2882,7 @@ impl App {
         if dirty {
             remember_nav(&mut st);
         }
+        dirty
     }
 
     // ── 实时刷新（目录监视 + 增量重建） ───────────────────────
@@ -2983,6 +3003,15 @@ impl App {
     }
 
     fn apply_delta(self: &Rc<Self>, patch: DeltaPatch) {
+        let scroll_restore = {
+            let mut st = self.st.borrow_mut();
+            if st.page == 1 && st.pending_scroll.is_none() {
+                save_cards_scroll(&self.ui, &mut st);
+                cards_view_key(&st).map(|key| (key, st.card_page))
+            } else {
+                None
+            }
+        };
         let mut st = self.st.borrow_mut();
         let mut map: HashMap<PathBuf, VarPackage> = std::mem::take(&mut st.all)
             .into_iter()
@@ -3028,6 +3057,7 @@ impl App {
         if st.search_active {
             self.refresh_search(&mut st);
         }
+        st.cards_dirty = true;
         let cache = st.all.iter().map(|p| (p.key, p.clone())).collect();
         drop(st);
         cache::save_owned(cache);
@@ -3037,6 +3067,9 @@ impl App {
         self.rebuild_tree();
         if self.st.borrow().page == 1 {
             self.rebuild_cards();
+        }
+        if let Some((key, page)) = scroll_restore {
+            self.schedule_cards_scroll(key, page);
         }
         if self.st.borrow().cover.open {
             self.rebuild_cover_tree();
@@ -3086,6 +3119,7 @@ impl App {
                 clear_image_cache(&mut st);
                 st.cards.set_vec(Vec::new());
                 st.tree.set_vec(Vec::new());
+                st.cards_dirty = true;
                 if st.search_active {
                     self.refresh_search(&mut st);
                 }
@@ -3113,7 +3147,7 @@ impl App {
         self.rebuild_libraries();
         self.rebuild_tree();
         if self.st.borrow().page == 1 {
-            self.rebuild_cards();
+            self.rebuild_cards_keep_scroll();
         }
 
         std::thread::spawn(move || {
@@ -3311,6 +3345,9 @@ impl App {
                     st.presets.insert(key, items);
                     updated = true;
                 }
+                if updated {
+                    st.cards_dirty = true;
+                }
                 // 重扫后的卡片重建会把 ScrollView 夹回顶部，先记下当前位置再恢复。
                 // 已有待恢复位置时不要读：那一刻 content-y 可能正是被夹出来的假 0。
                 if st.search_active {
@@ -3414,6 +3451,15 @@ impl App {
     }
 
     fn apply_scan(self: &Rc<Self>, out: ScanOutput) {
+        let scroll_restore = {
+            let mut st = self.st.borrow_mut();
+            if st.page == 1 && st.pending_scroll.is_none() {
+                save_cards_scroll(&self.ui, &mut st);
+                cards_view_key(&st).map(|key| (key, st.card_page))
+            } else {
+                None
+            }
+        };
         let checkpoints = out.usn.clone();
         {
             let mut st = self.st.borrow_mut();
@@ -3454,6 +3500,7 @@ impl App {
             if st.search_active {
                 self.refresh_search(&mut st);
             }
+            st.cards_dirty = true;
         }
         let cache_snapshot;
         let usn_snapshot;
@@ -3470,6 +3517,9 @@ impl App {
         self.rebuild_tree();
         if self.st.borrow().page == 1 {
             self.rebuild_cards();
+        }
+        if let Some((key, page)) = scroll_restore {
+            self.schedule_cards_scroll(key, page);
         }
         if self.st.borrow().cover.open {
             self.rebuild_cover_tree();
@@ -3531,6 +3581,7 @@ impl App {
             if st.search_active {
                 self.refresh_search(&mut st);
             }
+            st.cards_dirty = true;
         }
         let cache_snapshot = self
             .st
@@ -3560,12 +3611,74 @@ impl App {
 
     // ── 模型重建 ─────────────────────────────────────────────
 
+    /// 把新添加的库卡片最小幅度滚进可视区（已在视口内则不动）。
+    fn reveal_pending_library(self: &Rc<Self>) {
+        let Some(key) = self.st.borrow().pending_lib_reveal.clone() else {
+            return;
+        };
+        let (idx, current) = {
+            let st = self.st.borrow();
+            if st.page != 0 {
+                return;
+            }
+            let Some(idx) = st.libs.iter().position(|l| path_key(&l.path) == key) else {
+                drop(st);
+                self.st.borrow_mut().pending_lib_reveal = None;
+                return;
+            };
+            let current = st
+                .pending_lib_scroll
+                .as_ref()
+                .map(|p| p.y)
+                .unwrap_or_else(|| self.ui.get_library_scroll_pos().max(0.0));
+            (idx, current)
+        };
+        self.st.borrow_mut().pending_lib_reveal = None;
+
+        // 与 LibraryPage 网格一致：左右各 22px，网格内边距 8px，间距 12px，
+        // 卡片最小 160px；顶部栏 8+30+8px，主窗口头部 44px。
+        let scale = self.ui.window().scale_factor().max(0.5);
+        let size = self.ui.window().size();
+        let win_w = size.width as f32 / scale;
+        let win_h = size.height as f32 / scale;
+        let grid_w = (win_w - 44.0).max(0.0);
+        let cols = ((grid_w - 16.0) / 200.0).floor().max(1.0) as usize;
+        let card_w =
+            ((grid_w - 16.0 - cols.saturating_sub(1) as f32 * 12.0) / cols as f32).max(160.0);
+        let view_h = (win_h - 90.0).max(1.0);
+        let row = idx / cols;
+        let top = 8.0 + row as f32 * (card_w + 12.0);
+        let bottom = top + card_w;
+        let target = if top < current {
+            top
+        } else if bottom > current + view_h {
+            bottom - view_h
+        } else {
+            current
+        }
+        .max(0.0);
+        if (target - current).abs() <= 0.5 {
+            return;
+        }
+        {
+            let mut st = self.st.borrow_mut();
+            st.lib_scroll = target;
+            st.pending_lib_scroll = Some(PendingScrollY {
+                y: target,
+                settle: false,
+            });
+        }
+    }
+
     fn rebuild_libraries(self: &Rc<Self>) {
         let (lib_scroll, on_lib_page) = {
             let st = self.st.borrow();
             let on_lib_page = st.page == 0;
             let y = if on_lib_page {
-                self.ui.get_library_scroll_pos().max(0.0)
+                st.pending_lib_scroll
+                    .as_ref()
+                    .map(|p| p.y)
+                    .unwrap_or_else(|| self.ui.get_library_scroll_pos().max(0.0))
             } else {
                 st.lib_scroll
             };
@@ -3964,6 +4077,7 @@ impl App {
             st.tree_scroll
         };
         st.tree_scroll = scroll;
+        st.tree_stale = false;
         st.tree.set_vec(rows);
         if st.page == 1 {
             self.ui.set_tree_scroll_target(scroll);
@@ -4106,6 +4220,7 @@ impl App {
         }
 
         st.cards.set_vec(cards);
+        st.cards_dirty = false;
         st.all = all;
         let selected = st.selection.len() + st.preset_selection.len();
         let page_index = st.card_page + 1;
@@ -4239,6 +4354,7 @@ impl App {
         let selected = st.selection.len() + st.preset_selection.len();
         let page_index = st.card_page + 1;
         st.cards.set_vec(cards);
+        st.cards_dirty = false;
         st.presets = presets;
         drop(st);
 
@@ -4554,6 +4670,7 @@ impl App {
         let page_index = st.card_page + 1;
         st.visible = st.search_hits.clone();
         st.cards.set_vec(cards);
+        st.cards_dirty = false;
         drop(st);
 
         self.schedule_thumbs(Scope::Cards, jobs);
@@ -4867,6 +4984,8 @@ impl App {
                 st.presets.clear();
                 st.preset_rx.clear();
                 st.preset_gen = st.preset_gen.wrapping_add(1);
+                st.cards_dirty = true;
+                st.tree_stale = true;
             }
             if !force
                 && (st.presets.contains_key(key) || st.preset_rx.contains_key(key))
@@ -4908,6 +5027,8 @@ impl App {
             st.presets.clear();
             st.preset_rx.clear();
             st.preset_gen = st.preset_gen.wrapping_add(1);
+            st.cards_dirty = true;
+            st.tree_stale = true;
             st.scroll_memo.clear();
             st.pending_scroll = None;
             st.search_return_page = None;
@@ -5626,6 +5747,9 @@ impl App {
         let refresh = refresh_rule || refresh_group;
         if refresh {
             st.card_page = 0;
+            if st.page != 1 {
+                st.cards_dirty = true;
+            }
         }
         drop(st);
         self.ui.set_rule_open(false);
@@ -6676,8 +6800,12 @@ impl App {
             refresh
         };
         self.rebuild_tree();
-        if refresh_cards && self.st.borrow().page == 1 {
-            self.rebuild_cards();
+        if refresh_cards {
+            if self.st.borrow().page == 1 {
+                self.rebuild_cards();
+            } else {
+                self.st.borrow_mut().cards_dirty = true;
+            }
         }
     }
 
@@ -7286,6 +7414,7 @@ impl App {
                         cover: None,
                     });
                     st.new_libs.insert(path_key(&path));
+                    st.pending_lib_reveal = Some(path_key(&path));
                     new_root_scan = Some(path);
                     // 「库目录」分区收着时新库看不见，容易以为添加失败。
                     st.settings.preview_libs_expanded = true;
@@ -7296,10 +7425,15 @@ impl App {
                         l.name = name;
                         l.path = path.clone();
                         // 改名保留封面；换路径后旧封面没有意义，退回自动封面。
-                        if path_key(&old) != path_key(&path) {
+                        let old_key = path_key(&old);
+                        let new_key = path_key(&path);
+                        if old_key != new_key {
                             l.cover = None;
-                            if st.new_libs.remove(&path_key(&old)) {
-                                st.new_libs.insert(path_key(&path));
+                            if st.new_libs.remove(&old_key) {
+                                st.new_libs.insert(new_key.clone());
+                            }
+                            if st.pending_lib_reveal.as_deref() == Some(old_key.as_str()) {
+                                st.pending_lib_reveal = Some(new_key);
                             }
                         }
                         if let Some(rel) = strip_prefix_ci(&st.selected_dir, &old) {
@@ -7313,6 +7447,7 @@ impl App {
                 _ => return,
             }
             st.dialog = DialogKind::None;
+            st.cards_dirty = true;
             remember_nav(&mut st);
             library::save(&st.libs);
         }
@@ -7322,6 +7457,7 @@ impl App {
         self.restart_watchers();
         if let Some(root) = new_root_scan {
             self.start_scan_new_root(root);
+            self.reveal_pending_library();
         } else {
             self.start_scan_all(true);
         }
@@ -7381,8 +7517,12 @@ impl App {
             self.ui.set_delete_open(false);
             self.cancel_rule();
             self.rebuild_tree();
-            if refresh && self.st.borrow().page == 1 {
-                self.rebuild_cards();
+            if refresh {
+                if self.st.borrow().page == 1 {
+                    self.rebuild_cards();
+                } else {
+                    self.st.borrow_mut().cards_dirty = true;
+                }
             }
             return;
         }
@@ -7453,14 +7593,19 @@ impl App {
             let mut st = self.st.borrow_mut();
             if i < st.libs.len() {
                 let lib = st.libs.remove(i);
+                let key = path_key(&lib.path);
                 st.expanded.remove(&lib.path);
-                st.new_libs.remove(&path_key(&lib.path));
+                st.new_libs.remove(&key);
+                if st.pending_lib_reveal.as_deref() == Some(key.as_str()) {
+                    st.pending_lib_reveal = None;
+                }
                 if under(&st.selected_dir, &lib.path) {
                     st.selected_dir.clear();
                     st.selection.clear();
                 }
                 remember_selection(&mut st);
                 remember_nav(&mut st);
+                st.cards_dirty = true;
                 library::save(&st.libs);
             }
             st.dialog = DialogKind::None;

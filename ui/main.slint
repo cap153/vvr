@@ -18,13 +18,6 @@ export component MainWindow inherits Window {
     title: I18n.app_title;
     icon: @image-url("../assets/icon-256.png");
     background: Theme.bg;
-    // 最小尺寸由 Rust 按显示器 75% 算好后写入；放在 Window 上，
-    // 页面切换重建布局时不会被 Slint 的默认最小尺寸覆盖。
-    min-width: root.window-min-w;
-    min-height: root.window-min-h;
-
-    in-out property <length> window-min-w: 0px;
-    in-out property <length> window-min-h: 0px;
     in-out property <int> page: 0;
     in property <int> status-code: 0;
     in-out property <int> language-index: 0;

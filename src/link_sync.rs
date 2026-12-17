@@ -1,8 +1,8 @@
-//! 把选中的 .var 以符号链接的方式同步到 `AddonPackages/vvr-link`。
+//! 把选中的 .var 以符号链接的方式同步到 `AddonPackages/link-packages`。
 //!
 //! 规则：
-//! - 有选中：`vvr-link` 里的符号链接与选区一一对应（多退少补）。
-//! - 没有选中：删掉 `vvr-link` 里所有符号链接；目录空了就把目录删掉。
+//! - 有选中：`link-packages` 里的符号链接与选区一一对应（多退少补）。
+//! - 没有选中：删掉 `link-packages` 里所有符号链接；目录空了就把目录删掉。
 //! - 只动符号链接。用户手动放进去的普通文件/文件夹一律不碰；
 //!   同名普通文件挡住了目标名时跳过，绝不删文件。
 
@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const LINK_DIR: &str = "vvr-link";
+pub const LINK_DIR: &str = "link-packages";
 
 #[derive(Debug, Default)]
 pub struct Report {
@@ -34,7 +34,7 @@ pub fn sync(root: &Path, selected: &[PathBuf]) -> Outcome {
     let link_dir = root.join(LINK_DIR);
     if is_reparse_point(&link_dir) {
         return Outcome::Failed(
-            "vvr-link 本身是符号链接或目录联接，拒绝在里面操作".to_string(),
+            "link-packages 本身是符号链接或目录联接，拒绝在里面操作".to_string(),
         );
     }
 
@@ -45,7 +45,7 @@ pub fn sync(root: &Path, selected: &[PathBuf]) -> Outcome {
         };
     }
 
-    // 第一次同步时 vvr-link 是我们刚建的：失败（例如没有符号链接权限）
+    // 第一次同步时 link-packages 是我们刚建的：失败（例如没有符号链接权限）
     // 就不要留下一个空目录。
     let created_dir = !link_dir.exists();
     match reconcile(&link_dir, selected) {
@@ -66,7 +66,7 @@ fn clear(link_dir: &Path) -> Result<Report, String> {
     }
     remove_all_links(link_dir, &mut report)?;
     if is_empty_dir(link_dir)? {
-        fs::remove_dir(link_dir).map_err(|e| format!("删除 vvr-link 失败: {e}"))?;
+        fs::remove_dir(link_dir).map_err(|e| format!("删除 link-packages 失败: {e}"))?;
         report.dir_removed = true;
     }
     Ok(report)
@@ -91,16 +91,16 @@ fn reconcile(link_dir: &Path, selected: &[PathBuf]) -> Result<Report, String> {
         return Ok(report);
     }
 
-    fs::create_dir_all(link_dir).map_err(|e| format!("创建 vvr-link 失败: {e}"))?;
+    fs::create_dir_all(link_dir).map_err(|e| format!("创建 link-packages 失败: {e}"))?;
 
     // 扫描现有内容：只处理符号链接，普通文件留原样。
     let mut present: HashSet<String> = HashSet::new();
     let mut to_remove: Vec<PathBuf> = Vec::new();
     let mut to_replace: Vec<(String, PathBuf)> = Vec::new();
 
-    let entries = fs::read_dir(link_dir).map_err(|e| format!("读取 vvr-link 失败: {e}"))?;
+    let entries = fs::read_dir(link_dir).map_err(|e| format!("读取 link-packages 失败: {e}"))?;
     for entry in entries {
-        let entry = entry.map_err(|e| format!("读取 vvr-link 失败: {e}"))?;
+        let entry = entry.map_err(|e| format!("读取 link-packages 失败: {e}"))?;
         let name = entry.file_name().to_string_lossy().to_string();
         let key = name.to_lowercase();
         let is_link = entry
@@ -219,9 +219,9 @@ fn is_reparse_meta(_meta: &fs::Metadata) -> bool {
 }
 
 fn remove_all_links(dir: &Path, report: &mut Report) -> Result<(), String> {
-    let entries = fs::read_dir(dir).map_err(|e| format!("读取 vvr-link 失败: {e}"))?;
+    let entries = fs::read_dir(dir).map_err(|e| format!("读取 link-packages 失败: {e}"))?;
     for entry in entries {
-        let entry = entry.map_err(|e| format!("读取 vvr-link 失败: {e}"))?;
+        let entry = entry.map_err(|e| format!("读取 link-packages 失败: {e}"))?;
         if entry
             .file_type()
             .map(|t| t.is_symlink())
@@ -235,7 +235,7 @@ fn remove_all_links(dir: &Path, report: &mut Report) -> Result<(), String> {
 }
 
 fn is_empty_dir(dir: &Path) -> Result<bool, String> {
-    let mut it = fs::read_dir(dir).map_err(|e| format!("读取 vvr-link 失败: {e}"))?;
+    let mut it = fs::read_dir(dir).map_err(|e| format!("读取 link-packages 失败: {e}"))?;
     Ok(it.next().is_none())
 }
 

@@ -27,7 +27,7 @@ Notes for agents working in this repo.
 ## Data safety
 
 - Never delete, move, or rewrite user `.var` files. Sync only manages symlinks inside
-  `AddonPackages\vvr-link`.
+  `AddonPackages\link-packages`.
 - Treat library directories as read-only.
 
 ## Code conventions

@@ -33,6 +33,9 @@ component CloseButton inherits Rectangle {
 
 component AboutRow inherits VerticalLayout {
     in property <AboutItem> item;
+    in property <length> badge-width: 0px;
+    in property <length> badge-gap: 0px;
+    in property <length> table-gap: 0px;
     callback open_link(string);
     vertical-stretch: 0;
 
@@ -53,7 +56,7 @@ component AboutRow inherits VerticalLayout {
 
         tbl := HorizontalLayout {
             width: 100%;
-            spacing: 8px;
+            spacing: root.table-gap;
 
             for cell in item.cells : Text {
                 text: cell.text;
@@ -69,10 +72,10 @@ component AboutRow inherits VerticalLayout {
 
     if (item.cells.length == 0) : HorizontalLayout {
         width: 100%;
-        spacing: 6px;
+        spacing: root.badge-gap;
 
         if (item.badge != "") : Rectangle {
-            width: 48px;
+            width: root.badge-width;
             height: 17px;
             y: (parent.height - self.height) / 2;
             border-radius: 4px;
@@ -113,8 +116,8 @@ component AboutRow inherits VerticalLayout {
                     border-radius: 3px;
                     background: (seg-ta.has-hover
                         && seg.link != ""
-                        && seg-ta.mouse-x >= seg.x-px * 1px - 2px
-                        && seg-ta.mouse-x < (seg.x-px + seg.w-px) * 1px + 4px)
+                        && seg-ta.mouse-x >= seg-row.x + self.x - 2px
+                        && seg-ta.mouse-x < seg-row.x + self.x + self.width + 4px)
                         ? (#60A5FA).transparentize(0.86)
                         : transparent;
 
@@ -159,9 +162,37 @@ export component AboutDialog inherits Rectangle {
     callback open_link(string);
     callback open_release();
     callback copy();
+    callback content-metrics-changed(width: float, badge-inset: float, table-gap: float);
+
+    property <length> badge-width: 48px;
+    property <length> badge-gap: 6px;
+    property <length> table-gap: 8px;
+    property <length> content-pad-right: 14px;
+    property <length> content-width: about-scroll.visible-width - root.content-pad-right;
 
     visible: root.open;
     background: rgba(0, 0, 0, 0.55);
+
+    Timer {
+        interval: 0ms;
+        running: true;
+        triggered => {
+            self.running = false;
+            root.content-metrics-changed(
+                root.content-width / 1px,
+                (root.badge-width + root.badge-gap) / 1px,
+                root.table-gap / 1px
+            );
+        }
+    }
+
+    changed content-width => {
+        root.content-metrics-changed(
+            root.content-width / 1px,
+            (root.badge-width + root.badge-gap) / 1px,
+            root.table-gap / 1px
+        );
+    }
 
     TouchArea {
         width: 100%;
@@ -217,7 +248,7 @@ export component AboutDialog inherits Rectangle {
 
                 VerticalLayout {
                     width: 100%;
-                    padding-right: 14px;
+                    padding-right: root.content-pad-right;
                     padding-bottom: 4px;
                     spacing: 10px;
 
@@ -300,6 +331,9 @@ export component AboutDialog inherits Rectangle {
 
                         for item in root.update-notes : AboutRow {
                             item: item;
+                            badge-width: root.badge-width;
+                            badge-gap: root.badge-gap;
+                            table-gap: root.table-gap;
                             open_link(url) => { root.open_link(url); }
                         }
                     }
@@ -326,6 +360,9 @@ export component AboutDialog inherits Rectangle {
 
                         for item in note.items : AboutRow {
                             item: item;
+                            badge-width: root.badge-width;
+                            badge-gap: root.badge-gap;
+                            table-gap: root.table-gap;
                             open_link(url) => { root.open_link(url); }
                         }
                     }

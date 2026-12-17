@@ -530,6 +530,8 @@ export component LibraryPage inherits Rectangle {
     in-out property <length> scroll-pos: 0px;
     in property <length> scroll-target: 0px;
     in property <int> scroll-token: 0;
+    in property <int> reveal-index: -1;
+    in property <int> reveal-token: 0;
     in property <string> game-name: "";
     in property <string> game-path: "";
     in property <string> vr-bat: "";
@@ -671,6 +673,18 @@ export component LibraryPage inherits Rectangle {
                     property <int> restore-token: root.scroll-token;
                     changed restore-token => {
                         self.content-y = -root.scroll-target;
+                    }
+                    property <int> reveal-token-now: root.reveal-token;
+                    changed reveal-token-now => {
+                        if (root.reveal-index >= 0 && root.reveal-index < root.libraries.length) {
+                            let row = root.reveal-index / self.lib-cols;
+                            let top = 8px + row * (self.lib-card-w + 12px);
+                            let bottom = top + self.lib-card-w;
+                            let view-h = self.height;
+                            let cur = -self.content-y;
+                            let target = bottom > cur + view-h ? bottom - view-h : (top < cur ? top : cur);
+                            self.content-y = -Math.max(0px, target);
+                        }
                     }
 
                     property <length> grid-width: self.width - 35px;

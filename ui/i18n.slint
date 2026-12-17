@@ -195,8 +195,8 @@ export global I18n {
         : "Maximum disk usage; oldest thumbnails are removed automatically when exceeded";
     out property <string> thumb_cache_clear: zh ? "清空" : "Clear";
     out property <string> game_hint: zh
-        ? "同步时会写入所选游戏的 AddonPackages/vvr-link"
-        : "Sync writes links into the selected game's AddonPackages/vvr-link";
+        ? "同步时会写入所选游戏的 AddonPackages/link-packages"
+        : "Sync writes links into the selected game's AddonPackages/link-packages";
     out property <string> proxy: zh ? "代理" : "Proxy";
     out property <string> proxy_hint: zh
         ? "用于版本更新和后续的依赖补全"
@@ -299,7 +299,7 @@ export global I18n {
 
     public pure function sync_cleared(n: int, removed_dir: bool) -> string {
         return removed_dir
-            ? (zh ? "已清空并删除 vvr-link" : "vvr-link cleared and removed")
+            ? (zh ? "已清空并删除 link-packages" : "link-packages cleared and removed")
             : (n == 0
                 ? (zh ? "没有需要清理的链接" : "Nothing to clean up")
                 : (zh ? "已清理 " + n + " 个链接" : "Cleared " + n + " links"));

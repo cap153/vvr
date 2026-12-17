@@ -126,13 +126,24 @@ export component MainWindow inherits Window {
     in-out property <length> library-scroll-pos: 0px;
     in-out property <length> library-scroll-target: 0px;
     in-out property <int> library-scroll-token: 0;
+    in-out property <int> library-reveal-index: -1;
+    in-out property <int> library-reveal-token: 0;
     in-out property <length> tree-scroll-pos: 0px;
     in-out property <length> tree-scroll-target: 0px;
     in-out property <int> tree-scroll-token: 0;
+    in-out property <int> tree-reveal-index: -1;
+    in-out property <int> tree-reveal-token: 0;
     in-out property <length> settings-scroll-pos: 0px;
     in-out property <length> settings-scroll-target: 0px;
     in-out property <int> settings-scroll-token: 0;
     in-out property <length> sidebar-width: 236px;
+    in property <length> sidebar-min-width: 180px;
+    in property <length> sidebar-max-width: 520px;
+    in property <length> sidebar-content-min-width: 420px;
+    // 目录树行距/内边距由这里统一提供，滚动定位与 Rust 拖拽计算共用。
+    in property <length> tree-row-height: 30px;
+    in property <length> tree-row-gap: 3px;
+    in property <length> tree-pad-top: 10px;
     in property <int> sync-code: 0;
     in property <int> sync-added: 0;
     in property <int> sync-removed: 0;
@@ -252,6 +263,7 @@ export component MainWindow inherits Window {
     callback page-selected(page: int);
     callback page-size-changed(size: int);
     callback sidebar-width-changed(width: float);
+    callback about-metrics-changed(width: float, badge-inset: float, table-gap: float);
     callback sync-links();
 
     callback tree-select(path: string, index: int);
@@ -455,6 +467,8 @@ export component MainWindow inherits Window {
             scroll-pos <=> root.library-scroll-pos;
             scroll-target: root.library-scroll-target;
             scroll-token: root.library-scroll-token;
+            reveal-index: root.library-reveal-index;
+            reveal-token: root.library-reveal-token;
             vr-bat: root.vr-bat;
             desktop-bat: root.desktop-bat;
             config-bat: root.config-bat;
@@ -505,6 +519,17 @@ export component MainWindow inherits Window {
             changed tree-scroll-token-now => {
                 sidebar-scroll.content-y = -root.tree-scroll-target;
             }
+            property <int> tree-reveal-token-now: root.tree-reveal-token;
+            changed tree-reveal-token-now => {
+                if (root.tree-reveal-index >= 0 && root.tree-reveal-index < root.tree.length) {
+                    let top = root.tree-pad-top + root.tree-reveal-index * (root.tree-row-height + root.tree-row-gap);
+                    let bottom = top + root.tree-row-height;
+                    let view-h = sidebar-scroll.height;
+                    let cur = -sidebar-scroll.content-y;
+                    let target = bottom > cur + view-h ? bottom - view-h : (top < cur ? top : cur);
+                    sidebar-scroll.content-y = -Math.max(0px, target);
+                }
+            }
 
             VerticalLayout {
                 spacing: 0px;
@@ -542,13 +567,15 @@ export component MainWindow inherits Window {
                             }
 
                             VerticalLayout {
-                                padding-top: 10px;
+                                padding-top: root.tree-pad-top;
                                 padding-bottom: 10px;
                                 padding-left: 6px;
                                 padding-right: 6px;
-                                spacing: 3px;
+                                spacing: root.tree-row-gap;
 
                                 for row[i] in root.tree : TreeRowView {
+                                    height: root.tree-row-height;
+                                    guide-gap: root.tree-row-gap;
                                     item: root.tree[i];
                                     row-index: i;
                                     tree-drag-row: root.tree-drag-row;
@@ -695,9 +722,9 @@ export component MainWindow inherits Window {
                             moved => {
                                 if (self.pressed) {
                                     let raw = self.absolute-position.x + self.mouse-x - body.absolute-position.x;
-                                    let maxw = Math.min(520px, body.width - 420px);
-                                    if (maxw > 180px) {
-                                        root.sidebar-width = Math.max(180px, Math.min(maxw, raw));
+                                    let maxw = Math.min(root.sidebar-max-width, body.width - root.sidebar-content-min-width);
+                                    if (maxw > root.sidebar-min-width) {
+                                        root.sidebar-width = Math.max(root.sidebar-min-width, Math.min(maxw, raw));
                                     }
                                 }
                             }
@@ -1099,6 +1126,9 @@ export component MainWindow inherits Window {
         update-notes: root.update-notes;
         notes: root.about-notes;
         components: root.about-components;
+        content-metrics-changed(width, badge-inset, table-gap) => {
+            root.about-metrics-changed(width, badge-inset, table-gap);
+        }
         closed => { root.about-close(); }
         check_update => { root.check-update-clicked(); }
         open_link(url) => { root.about-open-link(url); }

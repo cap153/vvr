@@ -115,7 +115,11 @@ struct State {
     /// 预览页侧边栏树的滚动位置与待恢复值。
     tree_scroll: f32,
     pending_tree_scroll: Option<PendingScrollY>,
+    /// 启动后首次显示预览页时，把上次选中的目录滚进可视区。
+    pending_tree_reveal: bool,
+    tree_reveal_wait: u8,
     pending_lib_scroll: Option<PendingScrollY>,
+    lib_reveal_wait: u8,
     pending_settings_scroll: Option<PendingScrollY>,
     /// 预览页卡片/目录树模型是否需要重建。
     cards_dirty: bool,
@@ -131,6 +135,10 @@ struct State {
     /// 设置页缩略图占用量的上次刷新时间。
     thumb_usage_at: Option<Instant>,
     /// 关于页/自动更新：发现的新版本内容与版本号。
+    /// 关于对话框正文可用宽度与布局间距（由 Slint 实际布局回传）。
+    about_width: f32,
+    about_badge_inset: f32,
+    about_table_gap: f32,
     update_items: Vec<crate::about::Item>,
     update_version: String,
     update_notice: String,
@@ -202,6 +210,8 @@ struct State {
     preset_gen: u64,
     /// 这批预设属于哪个游戏根目录。
     preset_game: String,
+    /// 预设尚未加载时点击勾选，等扫描完成后要应用的批量勾选目标。
+    pending_preset_toggle: Option<(String, bool)>,
     /// 侧栏分区标题拖动（只在拖动期间有值）。
     tree_drag: Option<TreeDrag>,
     /// 规则行拖动（只在拖动期间有值）。
@@ -614,7 +624,10 @@ pub fn run() {
     ui.global::<I18n>()
         .set_lang(i18n::resolve(&cfg.language).into());
     ui.set_language_index(i18n::index_of(&cfg.language));
-    ui.set_sidebar_width(cfg.sidebar_width.clamp(180.0, 520.0));
+    ui.set_sidebar_width(
+        cfg.sidebar_width
+            .clamp(ui.get_sidebar_min_width(), ui.get_sidebar_max_width()),
+    );
     ui.set_close_after_launch(cfg.close_after_launch);
     ui.set_auto_dependencies(cfg.auto_dependencies);
     ui.set_tray_icon(cfg.tray_icon);
@@ -684,7 +697,10 @@ pub fn run() {
             settings_scroll: 0.0,
             tree_scroll: 0.0,
             pending_tree_scroll: None,
+            pending_tree_reveal: true,
+            tree_reveal_wait: 3,
             pending_lib_scroll: None,
+            lib_reveal_wait: 0,
             pending_settings_scroll: None,
             cards_dirty: true,
             tree_stale: true,
@@ -704,6 +720,9 @@ pub fn run() {
             games_model: game_rows,
             cache: HashMap::new(),
             cache_order: VecDeque::new(),
+            about_width: 0.0,
+            about_badge_inset: 0.0,
+            about_table_gap: 0.0,
             update_items: Vec::new(),
             update_version: String::new(),
             update_notice: String::new(),
@@ -757,6 +776,7 @@ pub fn run() {
             preset_rx: HashMap::new(),
             preset_gen: 0,
             preset_game: String::new(),
+            pending_preset_toggle: None,
             tree_drag: None,
             rule_drag: None,
             rule_group_drag: None,
@@ -803,6 +823,7 @@ pub fn run() {
     app.sync_selection_counts(&app.st.borrow());
     app.ensure_selection();
     app.rebuild_tree();
+    app.scan_all_presets();
     if initial_page == 1 {
         app.rebuild_cards();
     } else if initial_page == 2 {
@@ -871,6 +892,9 @@ pub fn run() {
     cache::flush();
 }
 
+const WINDOW_SCREEN_FRACTION: f32 = 0.75;
+const DRAG_THRESHOLD: f32 = 4.0;
+
 /// 在窗口创建前，按鼠标所在显示器的工作区写入初始尺寸和居中位置。
 /// 否则 winit 会先以默认大小把窗口映射到左上角，再由 fit_window 跳到 75%。
 #[cfg(windows)]
@@ -902,8 +926,8 @@ fn prepare_window(ui: &MainWindow) {
     let monitor_w = (info.rcMonitor.right - info.rcMonitor.left) as f32;
     let monitor_h = (info.rcMonitor.bottom - info.rcMonitor.top) as f32;
     // 与 fit_window 使用同一目标：75% 显示器，并受工作区限制。
-    let target_w = (monitor_w * 0.75).min(aw);
-    let target_h = (monitor_h * 0.75).min(ah);
+    let target_w = (monitor_w * WINDOW_SCREEN_FRACTION).min(aw);
+    let target_h = (monitor_h * WINDOW_SCREEN_FRACTION).min(ah);
 
     // Slint 的 set_size 是客户区，fit_window 调整的是外框；先扣掉标题栏和边框。
     let mut dpi_x = 0u32;
@@ -1060,8 +1084,8 @@ fn fit_window(ui: &MainWindow) {
         let screen_h = (mi.rcMonitor.bottom - mi.rcMonitor.top) as f32 / scale;
 
         // 启动时外框占屏幕 75%，然后按真实外框居中。
-        let want_w = (screen_w * 0.75 * scale).min(aw);
-        let want_h = (screen_h * 0.75 * scale).min(ah);
+        let want_w = (screen_w * WINDOW_SCREEN_FRACTION * scale).min(aw);
+        let want_h = (screen_h * WINDOW_SCREEN_FRACTION * scale).min(ah);
         SetWindowPos(
             hwnd,
             std::ptr::null_mut(),
@@ -1483,6 +1507,11 @@ impl App {
         self.ui.on_about_open_dialog(move || a.open_about());
 
         let a = self.clone();
+        self.ui.on_about_metrics_changed(move |width, badge_inset, table_gap| {
+            a.set_about_metrics(width, badge_inset, table_gap)
+        });
+
+        let a = self.clone();
         self.ui.on_about_close(move || a.ui.set_about_open(false));
 
         let a = self.clone();
@@ -1635,17 +1664,42 @@ impl App {
         self.refresh_update_texts();
     }
 
-    fn about_avail(&self) -> f32 {
-        let scale = self.ui.window().scale_factor();
-        let win_w = self.ui.window().size().width as f32 / scale.max(0.5);
-        let card_w = (win_w - 80.0).clamp(320.0, 720.0);
-        (card_w - 54.0).max(160.0)
+    fn about_metrics(&self) -> (f32, f32, f32) {
+        let st = self.st.borrow();
+        (st.about_width, st.about_badge_inset, st.about_table_gap)
+    }
+
+    fn set_about_metrics(self: &Rc<Self>, width: f32, badge_inset: f32, table_gap: f32) {
+        let changed = {
+            let mut st = self.st.borrow_mut();
+            let changed = (st.about_width - width).abs() > 0.5
+                || (st.about_badge_inset - badge_inset).abs() > 0.5
+                || (st.about_table_gap - table_gap).abs() > 0.5;
+            if changed {
+                st.about_width = width;
+                st.about_badge_inset = badge_inset;
+                st.about_table_gap = table_gap;
+            }
+            changed
+        };
+        if !changed {
+            return;
+        }
+        let refresh = {
+            let st = self.st.borrow();
+            self.ui.get_about_open() || !st.update_items.is_empty()
+        };
+        if refresh {
+            self.sync_about_page();
+        }
     }
 
     fn about_items_model(
         items: Vec<crate::about::Item>,
         lang: &str,
         avail: f32,
+        badge_inset: f32,
+        table_gap: f32,
     ) -> ModelRc<AboutItem> {
         use crate::about;
         fn tag_color(tag: Option<about::Tag>) -> slint::Color {
@@ -1670,32 +1724,23 @@ impl App {
                         badge: badge.clone().into(),
                         badge_color,
                         text: {
-                            let w = avail - if badge.is_empty() { 0.0 } else { 54.0 };
+                            let w = avail - if badge.is_empty() { 0.0 } else { badge_inset };
                             about::wrap_px(&item.text, w, 12.0).into()
                         },
-                        segments: ModelRc::new(VecModel::from({
-                            let mut x = 0.0f32;
+                        segments: ModelRc::new(VecModel::from(
                             item.segments
                                 .into_iter()
-                                .map(|seg| {
-                                    let w = about::estimate_px(&seg.text, 12.0);
-                                    let is_link = seg.link.is_some();
-                                    let out = AboutSegment {
-                                        text: seg.text.into(),
-                                        link: seg.link.unwrap_or_default().into(),
-                                        x_px: x,
-                                        w_px: w,
-                                    };
-                                    x += w + if is_link { 6.0 } else { 0.0 };
-                                    out
+                                .map(|seg| AboutSegment {
+                                    text: seg.text.into(),
+                                    link: seg.link.unwrap_or_default().into(),
                                 })
-                                .collect::<Vec<_>>()
-                        })),
+                                .collect::<Vec<_>>(),
+                        )),
                         has_link,
                         link: link.into(),
                         line_link: line_link.into(),
                         cells: {
-                            let gaps = (item.cells.len().saturating_sub(1)) as f32 * 8.0;
+                            let gaps = (item.cells.len().saturating_sub(1)) as f32 * table_gap;
                             let ideal: Vec<f32> =
                                 item.cells.iter().map(|c| c.weight as f32 * 6.2 + 8.0).collect();
                             let sum: f32 = ideal.iter().sum();
@@ -1713,7 +1758,6 @@ impl App {
                                         AboutCell {
                                             text: about::wrap_px(&cell.text, px - 6.0, 11.5).into(),
                                             link: cell.link.unwrap_or_default().into(),
-                                            weight: cell.weight,
                                             width_px: px,
                                         }
                                     })
@@ -1735,24 +1779,34 @@ impl App {
                 st.update_items.clone(),
             )
         };
-        let avail = self.about_avail();
+        let (avail, badge_inset, table_gap) = self.about_metrics();
         self.ui.set_about_version(about::VERSION.into());
         self.ui.set_about_build(about::build_id().into());
-        let notes: Vec<AboutNote> = about::notes()
-            .into_iter()
-            .map(|note| AboutNote {
-                version: note.version.into(),
-                current: note.current,
-                items: Self::about_items_model(note.items, &lang, avail),
-            })
-            .collect();
-        self.ui.set_about_notes(ModelRc::new(VecModel::from(notes)));
-        if !update_items.is_empty() {
-            self.ui.set_update_notes(Self::about_items_model(
-                update_items,
-                &lang,
-                avail,
-            ));
+        if avail > 0.0 {
+            let notes: Vec<AboutNote> = about::notes()
+                .into_iter()
+                .map(|note| AboutNote {
+                    version: note.version.into(),
+                    current: note.current,
+                    items: Self::about_items_model(
+                        note.items,
+                        &lang,
+                        avail,
+                        badge_inset,
+                        table_gap,
+                    ),
+                })
+                .collect();
+            self.ui.set_about_notes(ModelRc::new(VecModel::from(notes)));
+            if !update_items.is_empty() {
+                self.ui.set_update_notes(Self::about_items_model(
+                    update_items,
+                    &lang,
+                    avail,
+                    badge_inset,
+                    table_gap,
+                ));
+            }
         }
         let components: Vec<AboutComponent> = about::components(&lang)
             .into_iter()
@@ -1831,10 +1885,18 @@ impl App {
         let check_updates = self.st.borrow().settings.check_updates;
         self.st.borrow_mut().update_items = release.items.clone();
         self.st.borrow_mut().update_version = release.version.clone();
-        let avail = self.about_avail();
-        let notes = Self::about_items_model(release.items.clone(), &lang, avail);
+        let (avail, badge_inset, table_gap) = self.about_metrics();
         self.ui.set_update_url(release.url.clone().into());
-        self.ui.set_update_notes(notes);
+        if avail > 0.0 {
+            let notes = Self::about_items_model(
+                release.items.clone(),
+                &lang,
+                avail,
+                badge_inset,
+                table_gap,
+            );
+            self.ui.set_update_notes(notes);
+        }
         let gi = self.ui.global::<I18n>();
         let status = fill_template(&gi.get_update_found_page(), &[&release.version]);
         let notice = fill_template(&gi.get_update_found_hint(), &[&release.version]);
@@ -1890,13 +1952,23 @@ impl App {
 
     fn on_update_found(self: &Rc<Self>, release: crate::update::Release, auto_download: bool) {
         let lang = i18n::resolve(&self.st.borrow().settings.language).to_string();
-        let avail = self.about_avail();
-        let notes = Self::about_items_model(release.items.clone(), &lang, avail);
+        let (avail, badge_inset, table_gap) = self.about_metrics();
+        let notes = (avail > 0.0).then(|| {
+            Self::about_items_model(
+                release.items.clone(),
+                &lang,
+                avail,
+                badge_inset,
+                table_gap,
+            )
+        });
         let gi = self.ui.global::<I18n>();
         let status = fill_template(&gi.get_update_found_page(), &[&release.version]);
         let notice = fill_template(&gi.get_update_found_hint(), &[&release.version]);
         self.ui.set_update_url(release.url.clone().into());
-        self.ui.set_update_notes(notes);
+        if let Some(notes) = notes {
+            self.ui.set_update_notes(notes);
+        }
         self.ui.set_update_available(true);
         self.ui.set_update_status(status.into());
         self.ui.set_update_error(false);
@@ -2224,7 +2296,7 @@ impl App {
                 return;
             }
             st.dep_paths = marks;
-            // 链接已经写进 vvr-link，粉框也要跟着落盘，重启后不用再点一次同步。
+            // 链接已经写进 link-packages，粉框也要跟着落盘，重启后不用再点一次同步。
             remember_dep_paths(&mut st);
             if st.page != 1 {
                 st.cards_dirty = true;
@@ -2293,8 +2365,10 @@ impl App {
     }
 
     fn save_sidebar_width(self: &Rc<Self>, width: f32) {
+        let min = self.ui.get_sidebar_min_width();
+        let max = self.ui.get_sidebar_max_width();
         let mut st = self.st.borrow_mut();
-        st.settings.sidebar_width = width.clamp(180.0, 520.0);
+        st.settings.sidebar_width = width.clamp(min, max);
         settings::save(&st.settings);
     }
 
@@ -3319,6 +3393,8 @@ impl App {
         }
         if !preset_done.is_empty() {
             let mut updated = false;
+            let mut updated_keys = Vec::new();
+            let affects_cards;
             let mut selected_count = None;
             let mut scroll_restore = None;
             {
@@ -3342,10 +3418,54 @@ impl App {
                                 Some(st.selection.len() + st.preset_selection.len());
                         }
                     }
+                    updated_keys.push(key.clone());
                     st.presets.insert(key, items);
                     updated = true;
                 }
-                if updated {
+                if updated
+                    && let Some((key, target)) = st.pending_preset_toggle.clone()
+                {
+                    let ready = if key == ALL_PRESETS {
+                        presets::CATEGORIES
+                            .iter()
+                            .all(|cat| st.presets.contains_key(cat.key))
+                    } else {
+                        st.presets.contains_key(&key)
+                    };
+                    if ready {
+                        st.pending_preset_toggle = None;
+                        let paths: Vec<PathBuf> = if key == ALL_PRESETS {
+                            st.presets.values().flatten().map(|p| p.vap.clone()).collect()
+                        } else {
+                            st.presets
+                                .get(&key)
+                                .map(|items| items.iter().map(|p| p.vap.clone()).collect())
+                                .unwrap_or_default()
+                        };
+                        if !paths.is_empty() {
+                            for path in paths {
+                                if target {
+                                    st.preset_selection.insert(path);
+                                } else {
+                                    st.preset_selection.remove(&path);
+                                }
+                            }
+                            self.selection_changed(&mut st);
+                            forget_dep_paths(&mut st);
+                            remember_preset_selection(&mut st);
+                            refresh_selected_cards(&mut st);
+                            selected_count =
+                                Some(st.selection.len() + st.preset_selection.len());
+                        }
+                    }
+                }
+                affects_cards = st.search_active
+                    || match st.preset_cat.as_deref() {
+                        Some(ALL_PRESETS) => updated,
+                        Some(key) => updated_keys.iter().any(|k| k == key),
+                        None => false,
+                    };
+                if updated && affects_cards {
                     st.cards_dirty = true;
                 }
                 // 重扫后的卡片重建会把 ScrollView 夹回顶部，先记下当前位置再恢复。
@@ -3353,7 +3473,7 @@ impl App {
                 if st.search_active {
                     self.refresh_search(&mut st);
                 }
-                if updated && st.page == 1 && st.pending_scroll.is_none() {
+                if updated && affects_cards && st.page == 1 && st.pending_scroll.is_none() {
                     save_cards_scroll(&self.ui, &mut st);
                     scroll_restore = cards_view_key(&st).map(|k| (k, st.card_page));
                 }
@@ -3366,7 +3486,7 @@ impl App {
             }
             if updated {
                 self.rebuild_tree();
-                if self.st.borrow().page == 1 {
+                if affects_cards && self.st.borrow().page == 1 {
                     self.rebuild_cards();
                 }
             }
@@ -3377,11 +3497,14 @@ impl App {
             results.push(r);
         }
         if results.is_empty() {
+            self.poll_scroll_reveals();
             return;
         }
 
         let mut st = self.st.borrow_mut();
         if st.models_released || st.settings.no_images {
+            drop(st);
+            self.poll_scroll_reveals();
             return;
         }
         let mut retry_cover = false;
@@ -3448,6 +3571,8 @@ impl App {
 
         let mut st = self.st.borrow_mut();
         trim_image_cache(&mut st);
+        drop(st);
+        self.poll_scroll_reveals();
     }
 
     fn apply_scan(self: &Rc<Self>, out: ScanOutput) {
@@ -3611,63 +3736,88 @@ impl App {
 
     // ── 模型重建 ─────────────────────────────────────────────
 
-    /// 把新添加的库卡片最小幅度滚进可视区（已在视口内则不动）。
-    fn reveal_pending_library(self: &Rc<Self>) {
-        let Some(key) = self.st.borrow().pending_lib_reveal.clone() else {
+    /// 滚动定位放在每轮刷新末尾，避免同轮后续重建把刚应用的定位冲掉。
+    fn poll_scroll_reveals(self: &Rc<Self>) {
+        self.maybe_reveal_selected_tree();
+        self.poll_library_reveal();
+    }
+
+    /// 启动后首次显示预览页时，把上次选中的目录树节点滚进可视区。
+    fn maybe_reveal_selected_tree(self: &Rc<Self>) {
+        let mut st = self.st.borrow_mut();
+        if !st.pending_tree_reveal
+            || st.page != 1
+            || st.pending_tree_scroll.is_some()
+            || !WINDOW_SHOWN.load(Ordering::Acquire)
+        {
+            return;
+        }
+        if st.tree_reveal_wait > 0 {
+            st.tree_reveal_wait -= 1;
+            return;
+        }
+        let Some(idx) = (0..st.tree.row_count()).find(|&i| {
+            st.tree
+                .row_data(i)
+                .is_some_and(|row| row.selected && !row.header)
+        }) else {
+            // 启动扫描还没完成时，上次选中的深层目录还没出现在树里，继续等它出现；
+            // 扫描结束后仍没有可见的选中行（例如所属分区被收起），就别再每轮轮询。
+            let scanning = st.scan_rx.is_some()
+                || st.delta_rx.is_some()
+                || !st.preset_rx.is_empty();
+            if !scanning {
+                st.pending_tree_reveal = false;
+            }
             return;
         };
-        let (idx, current) = {
-            let st = self.st.borrow();
+        st.pending_tree_reveal = false;
+        drop(st);
+        self.ui.set_tree_reveal_index(idx as i32);
+        let token = self.ui.get_tree_reveal_token().wrapping_add(1);
+        self.ui.set_tree_reveal_token(token);
+    }
+
+    /// 记录新添加的库，等模型和布局稳定后再让 Slint 把对应卡片滚进可视区。
+    fn reveal_pending_library(self: &Rc<Self>) {
+        let mut st = self.st.borrow_mut();
+        let Some(key) = st.pending_lib_reveal.clone() else {
+            return;
+        };
+        if st.page != 0 {
+            return;
+        }
+        if !st.libs.iter().any(|l| path_key(&l.path) == key) {
+            st.pending_lib_reveal = None;
+            return;
+        }
+        st.lib_reveal_wait = 2;
+    }
+
+    fn poll_library_reveal(self: &Rc<Self>) {
+        let idx = {
+            let mut st = self.st.borrow_mut();
+            let Some(key) = st.pending_lib_reveal.clone() else {
+                return;
+            };
             if st.page != 0 {
                 return;
             }
             let Some(idx) = st.libs.iter().position(|l| path_key(&l.path) == key) else {
-                drop(st);
-                self.st.borrow_mut().pending_lib_reveal = None;
+                st.pending_lib_reveal = None;
                 return;
             };
-            let current = st
-                .pending_lib_scroll
-                .as_ref()
-                .map(|p| p.y)
-                .unwrap_or_else(|| self.ui.get_library_scroll_pos().max(0.0));
-            (idx, current)
+            if st.lib_reveal_wait > 0 {
+                st.lib_reveal_wait -= 1;
+                return;
+            }
+            st.pending_lib_reveal = None;
+            st.pending_lib_scroll = None;
+            idx
         };
-        self.st.borrow_mut().pending_lib_reveal = None;
-
-        // 与 LibraryPage 网格一致：左右各 22px，网格内边距 8px，间距 12px，
-        // 卡片最小 160px；顶部栏 8+30+8px，主窗口头部 44px。
-        let scale = self.ui.window().scale_factor().max(0.5);
-        let size = self.ui.window().size();
-        let win_w = size.width as f32 / scale;
-        let win_h = size.height as f32 / scale;
-        let grid_w = (win_w - 44.0).max(0.0);
-        let cols = ((grid_w - 16.0) / 200.0).floor().max(1.0) as usize;
-        let card_w =
-            ((grid_w - 16.0 - cols.saturating_sub(1) as f32 * 12.0) / cols as f32).max(160.0);
-        let view_h = (win_h - 90.0).max(1.0);
-        let row = idx / cols;
-        let top = 8.0 + row as f32 * (card_w + 12.0);
-        let bottom = top + card_w;
-        let target = if top < current {
-            top
-        } else if bottom > current + view_h {
-            bottom - view_h
-        } else {
-            current
-        }
-        .max(0.0);
-        if (target - current).abs() <= 0.5 {
-            return;
-        }
-        {
-            let mut st = self.st.borrow_mut();
-            st.lib_scroll = target;
-            st.pending_lib_scroll = Some(PendingScrollY {
-                y: target,
-                settle: false,
-            });
-        }
+        self.ui.set_library_reveal_index(idx as i32);
+        let token = self.ui.get_library_reveal_token().wrapping_add(1);
+        self.ui.set_library_reveal_token(token);
     }
 
     fn rebuild_libraries(self: &Rc<Self>) {
@@ -5006,7 +5156,8 @@ impl App {
         });
     }
 
-    /// 只在查看全部预设或搜索时扫描四个分类；普通浏览按分类懒加载。
+    /// 一次把四个预设分类都扫一遍，只是列目录，开销很小；
+    /// 这样侧栏的数量和全选不用先点开分类就能使用。
     fn scan_all_presets(self: &Rc<Self>) {
         for cat in presets::CATEGORIES {
             self.ensure_presets(cat.key, false);
@@ -5019,14 +5170,15 @@ impl App {
         }
     }
 
-    /// 换游戏/改游戏路径后调用：预设结果全部作废，只重扫当前正在看的范围。
+    /// 换游戏/改游戏路径后调用：预设结果全部作废，并按新路径重新扫全部分类。
     fn presets_game_changed(self: &Rc<Self>) {
-        let (search_active, preset_key, on_preview) = {
+        {
             let mut st = self.st.borrow_mut();
             st.preset_game.clear();
             st.presets.clear();
             st.preset_rx.clear();
             st.preset_gen = st.preset_gen.wrapping_add(1);
+            st.pending_preset_toggle = None;
             st.cards_dirty = true;
             st.tree_stale = true;
             st.scroll_memo.clear();
@@ -5035,19 +5187,8 @@ impl App {
             if st.search_active {
                 self.refresh_search(&mut st);
             }
-            (st.search_active, st.preset_cat.clone(), st.page == 1)
-        };
-        if search_active {
-            self.scan_all_presets();
-        } else if on_preview
-            && let Some(key) = preset_key
-        {
-            if key == ALL_PRESETS {
-                self.scan_all_presets();
-            } else {
-                self.ensure_presets(&key, false);
-            }
         }
+        self.scan_all_presets();
     }
 
     fn toggle_dir(self: &Rc<Self>, dir: PathBuf) {
@@ -5176,12 +5317,50 @@ impl App {
             return;
         }
         if let Some(key) = dir.to_str().and_then(|s| s.strip_prefix("preset:")) {
+            let key = key.to_string();
             let count = {
                 let mut st = self.st.borrow_mut();
+                let ready = if key == ALL_PRESETS {
+                    presets::CATEGORIES
+                        .iter()
+                        .all(|cat| st.presets.contains_key(cat.key))
+                } else {
+                    st.presets.contains_key(&key)
+                };
+                if !ready {
+                    if st.settings.selected_game().is_none() {
+                        return;
+                    }
+                    let all_selected = if key == ALL_PRESETS {
+                        let mut any = false;
+                        let mut all = true;
+                        for p in st.presets.values().flatten() {
+                            any = true;
+                            if !st.preset_selection.contains(&p.vap) {
+                                all = false;
+                                break;
+                            }
+                        }
+                        any && all
+                    } else {
+                        let items = st.presets.get(&key).map(Vec::as_slice).unwrap_or(&[]);
+                        !items.is_empty()
+                            && items.iter().all(|p| st.preset_selection.contains(&p.vap))
+                    };
+                    st.pending_preset_toggle = Some((key.clone(), !all_selected));
+                    drop(st);
+                    if key == ALL_PRESETS {
+                        self.scan_all_presets();
+                    } else {
+                        self.ensure_presets(&key, false);
+                    }
+                    return;
+                }
+                st.pending_preset_toggle = None;
                 let items: Vec<PresetItem> = if key == ALL_PRESETS {
                     st.presets.values().flatten().cloned().collect()
                 } else {
-                    st.presets.get(key).cloned().unwrap_or_default()
+                    st.presets.get(&key).cloned().unwrap_or_default()
                 };
                 if items.is_empty() {
                     return;
@@ -6325,9 +6504,10 @@ impl App {
     }
 
     /// 侧栏行拖拽（分区标题 / 规则；phase：0 按下 / 1 拖动 / 2 松开）。
-    /// 行高固定为 30 + 3 间距，指针的内容坐标可以直接按行号算出来。
+    /// 行高、间距与顶部内边距来自界面布局，指针的内容坐标按行号算出。
     fn tree_row_pointer(self: &Rc<Self>, index: usize, phase: i32, y_in_row: f32) {
-        let metrics = tree_row_metrics(&self.st.borrow());
+        let metrics = tree_row_metrics(&self.ui, &self.st.borrow());
+        let gap = self.ui.get_tree_row_gap();
         let Some(&(row_top, _)) = metrics.get(index) else {
             self.cancel_tree_row_drag();
             return;
@@ -6340,11 +6520,11 @@ impl App {
             .row_data(index)
             .map_or((false, false), |row| (row.rule, row.rule_group));
         if is_rule {
-            self.tree_rule_pointer(index, phase, pointer_y, &metrics);
+            self.tree_rule_pointer(index, phase, pointer_y, &metrics, gap);
             return;
         }
         if is_rule_group {
-            self.tree_rule_group_pointer(index, phase, pointer_y, &metrics);
+            self.tree_rule_group_pointer(index, phase, pointer_y, &metrics, gap);
             return;
         }
 
@@ -6390,7 +6570,7 @@ impl App {
                 {
                     let mut st = self.st.borrow_mut();
                     let Some(mut drag) = st.tree_drag.take() else { return };
-                    drag.moved = drag.moved || (pointer_y - drag.start_y).abs() > 4.0;
+                    drag.moved = drag.moved || (pointer_y - drag.start_y).abs() > DRAG_THRESHOLD;
                     if drag.moved {
                         st.suppress_tree_click = Some(Instant::now());
                         let from_pos = drag
@@ -6398,7 +6578,8 @@ impl App {
                             .iter()
                             .position(|i| *i == drag.from)
                             .unwrap_or(0);
-                        let slot = header_drop_slot(&metrics, &drag.members, drag.from, pointer_y);
+                        let slot =
+                            header_drop_slot(&metrics, &drag.members, drag.from, pointer_y, gap);
                         let slides = tree_group_slides(
                             &metrics,
                             &drag.members,
@@ -6406,6 +6587,7 @@ impl App {
                             from_pos,
                             slot,
                             st.tree.row_count(),
+                            gap,
                         );
                         visual = Some((drag.from as i32, pointer_y - drag.start_y, slides));
                     }
@@ -6426,8 +6608,13 @@ impl App {
                     finish = drag.and_then(|drag| {
                         drag.moved.then(|| {
                             st.suppress_tree_click = Some(Instant::now());
-                            let slot =
-                                header_drop_slot(&metrics, &drag.members, drag.from, pointer_y);
+                            let slot = header_drop_slot(
+                                &metrics,
+                                &drag.members,
+                                drag.from,
+                                pointer_y,
+                                gap,
+                            );
                             (drag.from, slot)
                         })
                     });
@@ -6448,6 +6635,7 @@ impl App {
         phase: i32,
         pointer_y: f32,
         metrics: &[(f32, f32)],
+        gap: f32,
     ) {
         match phase {
             0 => {
@@ -6480,7 +6668,7 @@ impl App {
                     let Some(mut drag) = st.rule_drag.take() else {
                         return;
                     };
-                    drag.moved = drag.moved || (pointer_y - drag.start_y).abs() > 4.0;
+                    drag.moved = drag.moved || (pointer_y - drag.start_y).abs() > DRAG_THRESHOLD;
                     visual = drag.moved.then(|| {
                         st.suppress_tree_click = Some(Instant::now());
                         let target = rule_drop_target(
@@ -6489,6 +6677,7 @@ impl App {
                             &drag.display,
                             drag.from,
                             pointer_y,
+                            gap,
                         );
                         let slides = target.as_ref().map_or_else(
                             || vec![0.0_f32; metrics.len()],
@@ -6498,6 +6687,7 @@ impl App {
                                     drag.from,
                                     target.row,
                                     target.section_end,
+                                    gap,
                                 )
                             },
                         );
@@ -6522,7 +6712,7 @@ impl App {
                             return None;
                         }
                         st.suppress_tree_click = Some(Instant::now());
-                        rule_drop_target(&st, metrics, &drag.display, drag.from, pointer_y)
+                        rule_drop_target(&st, metrics, &drag.display, drag.from, pointer_y, gap)
                             .map(|target| (drag.from, target))
                     });
                 }
@@ -6542,6 +6732,7 @@ impl App {
         phase: i32,
         pointer_y: f32,
         metrics: &[(f32, f32)],
+        gap: f32,
     ) {
         match phase {
             0 => {
@@ -6613,7 +6804,7 @@ impl App {
                     let Some(mut drag) = st.rule_group_drag.take() else {
                         return;
                     };
-                    drag.moved = drag.moved || (pointer_y - drag.start_y).abs() > 4.0;
+                    drag.moved = drag.moved || (pointer_y - drag.start_y).abs() > DRAG_THRESHOLD;
                     visual = drag.moved.then(|| {
                         st.suppress_tree_click = Some(Instant::now());
                         let from_pos = drag
@@ -6627,6 +6818,7 @@ impl App {
                             drag.from,
                             pointer_y,
                             drag.section_end,
+                            gap,
                         );
                         let mut slides = tree_group_slides(
                             metrics,
@@ -6635,6 +6827,7 @@ impl App {
                             from_pos,
                             slot,
                             drag.section_end,
+                            gap,
                         );
                         slides.resize(metrics.len(), 0.0);
                         (
@@ -6668,6 +6861,7 @@ impl App {
                             drag.from,
                             pointer_y,
                             drag.section_end,
+                            gap,
                         );
                         Some((drag.from, slot))
                     });
@@ -6866,6 +7060,7 @@ impl App {
         let mut st = self.st.borrow_mut();
         st.selection.clear();
         st.preset_selection.clear();
+        st.pending_preset_toggle = None;
         self.selection_changed(&mut st);
         forget_dep_paths(&mut st);
         for i in 0..st.cards.row_count() {
@@ -8508,14 +8703,16 @@ fn save_cards_scroll(ui: &MainWindow, st: &mut State) {
     st.scroll_memo.insert((key, st.card_page), y.max(0.0));
 }
 
-/// 预览侧栏每行的内容坐标（顶 y、行高）。行高固定 30，行间距 3，顶部内边距 10。
-fn tree_row_metrics(st: &State) -> Vec<(f32, f32)> {
+/// 预览侧栏每行的内容坐标（顶 y、行高），几何来自界面布局属性。
+fn tree_row_metrics(ui: &MainWindow, st: &State) -> Vec<(f32, f32)> {
     let n = st.tree.row_count();
     let mut out = Vec::with_capacity(n);
-    let mut y = 10.0_f32;
+    let height = ui.get_tree_row_height();
+    let step = height + ui.get_tree_row_gap();
+    let mut y = ui.get_tree_pad_top();
     for _ in 0..n {
-        out.push((y, 30.0));
-        y += 33.0;
+        out.push((y, height));
+        y += step;
     }
     out
 }
@@ -8533,10 +8730,11 @@ fn header_drop_slot(
     members: &[usize],
     from: usize,
     pointer_y: f32,
+    gap: f32,
 ) -> usize {
     let list_end = metrics
         .last()
-        .map(|(top, height)| top + height + 3.0)
+        .map(|(top, height)| top + height + gap)
         .unwrap_or(0.0);
     block_drop_slot(metrics, members, from, pointer_y, list_end)
 }
@@ -8548,6 +8746,7 @@ fn rule_group_drop_slot(
     from: usize,
     pointer_y: f32,
     section_end: usize,
+    gap: f32,
 ) -> usize {
     let list_end = metrics
         .get(section_end)
@@ -8555,7 +8754,7 @@ fn rule_group_drop_slot(
         .unwrap_or_else(|| {
             metrics
                 .last()
-                .map(|(top, height)| top + height + 3.0)
+                .map(|(top, height)| top + height + gap)
                 .unwrap_or(0.0)
         });
     block_drop_slot(metrics, members, from, pointer_y, list_end)
@@ -8661,6 +8860,7 @@ fn rule_drop_target(
     display: &[(u64, String)],
     from_row: usize,
     pointer_y: f32,
+    gap: f32,
 ) -> Option<RuleDrop> {
     let row_count = st.tree.row_count();
     let header = (0..row_count).find(|i| {
@@ -8699,7 +8899,7 @@ fn rule_drop_target(
         .unwrap_or_else(|| {
             metrics
                 .last()
-                .map(|(top, height)| top + height + 3.0)
+                .map(|(top, height)| top + height + gap)
                 .unwrap_or(pointer_y)
         });
     if pointer_y >= section_bottom {
@@ -8721,7 +8921,7 @@ fn rule_drop_target(
     }
     for i in all_row..section_end {
         let (top, height) = *metrics.get(i)?;
-        if pointer_y >= top + height + 3.0 {
+        if pointer_y >= top + height + gap {
             continue;
         }
         let row = st.tree.row_data(i)?;
@@ -8772,12 +8972,16 @@ fn rule_drag_slides(
     from: usize,
     target: usize,
     section_end: usize,
+    gap: f32,
 ) -> Vec<f32> {
     let mut out = vec![0.0_f32; metrics.len()];
     if from >= out.len() || target == from || target == from + 1 {
         return out;
     }
-    let step = 33.0;
+    let step = metrics
+        .first()
+        .map(|(_, height)| *height + gap)
+        .unwrap_or(0.0);
     let end = section_end.min(out.len());
     if target > from {
         for slot in out.iter_mut().take(target.min(end)).skip(from + 1) {
@@ -8799,6 +9003,7 @@ fn tree_group_slides(
     from_pos: usize,
     slot: usize,
     n_rows: usize,
+    gap: f32,
 ) -> Vec<f32> {
     let mut out = vec![0.0_f32; n_rows];
     let m = members.len();
@@ -8815,7 +9020,7 @@ fn tree_group_slides(
                 bottom = bottom.max(t + h);
             }
         }
-        (bottom - start_top).max(0.0) + 3.0
+        (bottom - start_top).max(0.0) + gap
     };
     let mut order: Vec<usize> = (0..m).filter(|p| *p != from_pos).collect();
     order.insert(slot.min(order.len()), from_pos);
@@ -9801,15 +10006,15 @@ mod tests {
     fn rule_drag_slides_only_moves_gap_rows() {
         let metrics = vec![(0.0, 30.0); 6];
         assert_eq!(
-            rule_drag_slides(&metrics, 1, 4, 6),
+            rule_drag_slides(&metrics, 1, 4, 6, 3.0),
             vec![0.0, 0.0, -33.0, -33.0, 0.0, 0.0]
         );
         assert_eq!(
-            rule_drag_slides(&metrics, 4, 1, 6),
+            rule_drag_slides(&metrics, 4, 1, 6, 3.0),
             vec![0.0, 33.0, 33.0, 33.0, 0.0, 0.0]
         );
         assert_eq!(
-            rule_drag_slides(&metrics, 2, 3, 6),
+            rule_drag_slides(&metrics, 2, 3, 6, 3.0),
             vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
         );
     }

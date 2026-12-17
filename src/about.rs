@@ -81,13 +81,6 @@ pub struct Cell {
     pub weight: i32,
 }
 
-/// 估算一段文字的渲染宽度（px）：中日韩字符按 1 个字号、其余按 0.52 个字号。
-pub fn estimate_px(text: &str, font_px: f32) -> f32 {
-    text.chars()
-        .map(|c| if c.is_ascii() { font_px * 0.52 } else { font_px })
-        .sum()
-}
-
 /// 文字宽度权重：中日韩字符占两格，其余占一格。
 pub fn text_weight(text: &str) -> i32 {
     text.chars()

@@ -1,4 +1,4 @@
-//! 提权常驻服务：以 SYSTEM 身份执行 `AddonPackages/vvr-link` 的符号链接同步。
+//! 提权常驻服务：以 SYSTEM 身份执行 `AddonPackages/link-packages` 的符号链接同步。
 //!
 //! 普通权限下创建符号链接需要管理员权限或开发者模式。这里照 Rove 的做法：
 //! 第一次需要时用 `runas` 弹一次提权把服务装上（服务 exe 拷到

@@ -133,6 +133,12 @@ export component MainWindow inherits Window {
     in-out property <length> library-scroll-pos: 0px;
     in-out property <length> library-scroll-target: 0px;
     in-out property <int> library-scroll-token: 0;
+    in-out property <length> tree-scroll-pos: 0px;
+    in-out property <length> tree-scroll-target: 0px;
+    in-out property <int> tree-scroll-token: 0;
+    in-out property <length> settings-scroll-pos: 0px;
+    in-out property <length> settings-scroll-target: 0px;
+    in-out property <int> settings-scroll-token: 0;
     in-out property <length> sidebar-width: 236px;
     in property <int> sync-code: 0;
     in property <int> sync-added: 0;
@@ -182,6 +188,7 @@ export component MainWindow inherits Window {
     in property <bool> has-proxies: false;
     in-out property <bool> settings-proxy-open: false;
     in-out property <int> proxy-index: 1;
+    in-out property <bool> close-after-launch: true;
     in-out property <bool> auto-dependencies: true;
     in-out property <bool> tray-icon: false;
     in-out property <bool> low-memory: true;
@@ -233,6 +240,7 @@ export component MainWindow inherits Window {
     callback proxy-edit-url-changed(text: string);
     callback proxy-edit-save();
     callback proxy-edit-cancel();
+    callback close-after-launch-changed(on: bool);
     callback auto-dependencies-changed(on: bool);
     callback tray-icon-changed(on: bool);
     callback low-memory-changed(on: bool);
@@ -433,7 +441,17 @@ export component MainWindow inherits Window {
             }
         }
 
-        if (root.page == 0) : LibraryPage {
+        page-host := Rectangle {
+            vertical-stretch: 1;
+            min-height: 0px;
+            background: Theme.bg;
+
+        LibraryPage {
+            visible: root.page == 0;
+            x: 0px;
+            y: 0px;
+            width: 100%;
+            height: 100%;
             libraries: root.libraries;
             can-launch: root.game-path != "";
             viewport-w: root.width;
@@ -471,9 +489,12 @@ export component MainWindow inherits Window {
         }
 
         // ── 预览页面 ───────────────────────────────────────────
-        if (root.page == 1) : preview := Rectangle {
-            vertical-stretch: 1;
-            min-height: 0px;
+        preview := Rectangle {
+            visible: root.page == 1;
+            x: 0px;
+            y: 0px;
+            width: 100%;
+            height: 100%;
             background: Theme.bg;
 
             // 统一采用封面选择器的紧凑尺寸：每格目标宽度约 170px，间距 12px。
@@ -484,6 +505,10 @@ export component MainWindow inherits Window {
             property <int> scroll-token: root.cards-scroll-token;
             changed scroll-token => {
                 cards-scroll.content-y = -root.cards-scroll-target;
+            }
+            property <int> tree-scroll-token-now: root.tree-scroll-token;
+            changed tree-scroll-token-now => {
+                sidebar-scroll.content-y = -root.tree-scroll-target;
             }
 
             VerticalLayout {
@@ -513,10 +538,13 @@ export component MainWindow inherits Window {
                             wrap: word-wrap;
                         }
 
-                        ScrollView {
+                        sidebar-scroll := ScrollView {
                             width: 100%;
                             height: 100%;
                             content-width: self.visible-width;
+                            changed content-y => {
+                                root.tree-scroll-pos = -sidebar-scroll.content-y;
+                            }
 
                             VerticalLayout {
                                 padding-top: 10px;
@@ -880,9 +908,12 @@ export component MainWindow inherits Window {
             }
         }
 
-        if (root.page == 2) : SettingsPage {
-            vertical-stretch: 1;
-            min-height: 0px;
+        SettingsPage {
+            visible: root.page == 2;
+            x: 0px;
+            y: 0px;
+            width: 100%;
+            height: 100%;
             language-index <=> root.language-index;
             language_changed(i) => { root.language-changed(i); }
             game-names: root.game-names;
@@ -894,13 +925,18 @@ export component MainWindow inherits Window {
             has-proxies: root.has-proxies;
             proxy-open <=> root.settings-proxy-open;
             proxy-index: root.proxy-index;
+            close-after-launch <=> root.close-after-launch;
             auto-dependencies <=> root.auto-dependencies;
             tray-icon <=> root.tray-icon;
             low-memory <=> root.low-memory;
             auto-check-updates <=> root.auto-check-updates;
             thumb-cache-mb <=> root.thumb-cache-mb;
             thumb-cache-used: root.thumb-cache-used;
+            scroll-pos <=> root.settings-scroll-pos;
+            scroll-target: root.settings-scroll-target;
+            scroll-token: root.settings-scroll-token;
             game_changed(i) => { root.game-changed(i); }
+            close_after_launch_changed(on) => { root.close-after-launch-changed(on); }
             auto_dependencies_changed(on) => { root.auto-dependencies-changed(on); }
             tray_icon_changed(on) => { root.tray-icon-changed(on); }
             low_memory_changed(on) => { root.low-memory-changed(on); }
@@ -915,6 +951,7 @@ export component MainWindow inherits Window {
             add_proxy => { root.add-proxy(); }
             edit_proxy(i) => { root.edit-proxy(i); }
             delete_proxy(i) => { root.delete-proxy(i); }
+        }
         }
     }
 

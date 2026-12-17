@@ -99,6 +99,9 @@ pub struct Settings {
     /// 旧版单一路径；仅用于从旧配置迁移，保存时跟选中游戏保持一致。
     #[serde(default)]
     pub sync_root: String,
+    /// 启动 VAM 后自动关闭 vvr 窗口（默认开）。
+    #[serde(default = "default_true")]
+    pub close_after_launch: bool,
     /// 同步时自动把依赖的包一起链接过去（默认开）。
     #[serde(default = "default_auto_dependencies")]
     pub auto_dependencies: bool,
@@ -197,6 +200,7 @@ impl Default for Settings {
             preset_selections: HashMap::new(),
             sync_deps: HashMap::new(),
             sync_root: String::new(),
+            close_after_launch: true,
             auto_dependencies: true,
             tray_icon: false,
             low_memory_mode: true,

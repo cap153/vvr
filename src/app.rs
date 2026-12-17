@@ -18,7 +18,7 @@ use crate::library::{self, Library};
 use crate::link_sync;
 use crate::presets::{self, PresetItem};
 use crate::settings::{self, Settings};
-use crate::thumbs::{Job, Pool};
+use crate::thumbs::{Job, Pool, Scope};
 use crate::var_pkg::{self, Preview, VarPackage};
 use crate::watch::{self, WatchMsg};
 
@@ -95,8 +95,8 @@ struct State {
     selected_lib: Option<usize>,
     /// 刚添加、尚未点击过的库根；用于把左侧箭头/圆点标成淡绿色。
     new_libs: HashSet<String>,
-    /// 卡片顺序对应的包路径（下标 -> 路径）。
-    visible: Vec<PathBuf>,
+    /// 卡片顺序对应的条目引用（库包用下标，预设用分类/条目下标）。
+    visible: Vec<VisibleItem>,
     selection: HashSet<PathBuf>,
     /// 点击同步后算出来的依赖包（按大小写不敏感的路径去重），只用于画粉框。
     dep_paths: HashSet<String>,
@@ -111,7 +111,7 @@ struct State {
     /// 预览页搜索词 / 是否有有效搜索 / 当前完整命中。
     search_text: String,
     search_active: bool,
-    search_hits: Vec<SearchHit>,
+    search_hits: Vec<VisibleItem>,
     /// 进入搜索前的普通页页码；清空搜索后回到原页。
     search_return_page: Option<usize>,
     /// 勾选每变一次 +1：同步回来晚了也不要把旧粉框贴上去。
@@ -139,7 +139,8 @@ struct State {
     /// `cache` 的最近使用顺序；超过预算时先丢最久没用的图。
     cache_order: VecDeque<u64>,
     failed: HashSet<u64>,
-    pending: HashSet<u64>,
+    /// 低内存模式隐藏到托盘时已释放模型里的图片，重新显示时需要重建。
+    models_released: bool,
     key_index: HashMap<u64, usize>,
     /// 每个库的封面图用的包 key -> 库下标（多个库可以用同一张封面）。
     cover_index: HashMap<u64, Vec<usize>>,
@@ -258,6 +259,38 @@ fn clear_image_cache(st: &mut State) {
     st.cache_order.clear();
 }
 
+/// 释放 Slint 模型行里持有的图片，避免清掉缓存后模型本身还留着整页位图。
+fn release_model_images(st: &mut State) {
+    for i in 0..st.cards.row_count() {
+        if let Some(mut card) = st.cards.row_data(i) {
+            card.image = slint::Image::default();
+            card.has_preview = false;
+            st.cards.set_row_data(i, card);
+        }
+    }
+    for i in 0..st.libs_model.row_count() {
+        if let Some(mut row) = st.libs_model.row_data(i) {
+            row.cover = slint::Image::default();
+            row.has_cover = false;
+            st.libs_model.set_row_data(i, row);
+        }
+    }
+    for i in 0..st.cover_options.row_count() {
+        if let Some(mut option) = st.cover_options.row_data(i) {
+            option.image = slint::Image::default();
+            option.has_preview = false;
+            st.cover_options.set_row_data(i, option);
+        }
+    }
+    for i in 0..st.var_picker_cards.row_count() {
+        if let Some(mut card) = st.var_picker_cards.row_data(i) {
+            card.image = slint::Image::default();
+            card.has_preview = false;
+            st.var_picker_cards.set_row_data(i, card);
+        }
+    }
+}
+
 fn scan_cache(st: &mut State) -> Arc<HashMap<u64, VarPackage>> {
     if let Some(cache) = &st.pkg_cache {
         return cache.clone();
@@ -318,11 +351,37 @@ struct PendingScroll {
     settle: bool,
 }
 
-/// 一条搜索命中：包或预设。
-#[derive(Clone)]
-struct SearchHit {
-    path: PathBuf,
-    preset: bool,
+/// 卡片/搜索命中的轻量引用，避免为每个条目再克隆一份路径。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VisibleItem {
+    Package(u32),
+    Preset(u16, u32),
+}
+
+fn visible_item_path(st: &State, item: VisibleItem) -> Option<&Path> {
+    match item {
+        VisibleItem::Package(i) => st.all.get(i as usize).map(|p| p.path.as_path()),
+        VisibleItem::Preset(cat, i) => {
+            let cat = presets::CATEGORIES.get(cat as usize)?;
+            st.presets
+                .get(cat.key)?
+                .get(i as usize)
+                .map(|p| p.vap.as_path())
+        }
+    }
+}
+
+fn visible_item_name(st: &State, item: VisibleItem) -> Option<&str> {
+    match item {
+        VisibleItem::Package(i) => st.all.get(i as usize).map(|p| p.package.as_str()),
+        VisibleItem::Preset(cat, i) => {
+            let cat = presets::CATEGORIES.get(cat as usize)?;
+            st.presets
+                .get(cat.key)?
+                .get(i as usize)
+                .map(|p| p.name.as_str())
+        }
+    }
 }
 
 /// 封面选择器的一次会话。
@@ -334,8 +393,8 @@ struct CoverPickerState {
     source: usize,
     page: usize,
     page_size: usize,
-    /// 来源库的全部候选包路径，已按修改时间排序。
-    paths: Vec<PathBuf>,
+    /// 来源库的全部候选包在 `all` 里的下标，已按修改时间排序。
+    paths: Vec<u32>,
     /// 「来源 + 页码」的滚动位置。
     scroll_memo: HashMap<(String, usize), f32>,
     /// 每个来源上次停留的页码。
@@ -354,8 +413,8 @@ struct VarPickerState {
     search: String,
     page: usize,
     page_size: usize,
-    /// 当前搜索条件下的完整结果。
-    paths: Vec<PathBuf>,
+    /// 当前搜索条件下的完整结果在 `all` 里的下标。
+    paths: Vec<u32>,
     /// 「视图 + 页码」的滚动位置。
     scroll_memo: HashMap<(String, usize), f32>,
     /// 每个视图上次停留的页码。
@@ -421,6 +480,9 @@ pub fn wake_from_tray() {
         if ui.show().is_ok() && first_show {
             WINDOW_SHOWN.store(true, Ordering::Release);
             fit_window(&ui);
+        }
+        if let Some(app) = current_app() {
+            app.restore_after_tray();
         }
         focus_window(&ui);
         ui.window().request_redraw();
@@ -617,7 +679,7 @@ pub fn run() {
             update_dl_shown: (UPDATE_DL_IDLE, 0, String::new()),
             update_pill_shown: (false, 255, String::new()),
             failed: HashSet::new(),
-            pending: HashSet::new(),
+            models_released: false,
             key_index: HashMap::new(),
             cover_index: HashMap::new(),
             cover: CoverPickerState {
@@ -692,11 +754,7 @@ pub fn run() {
                     return slint::CloseRequestResponse::HideWindow;
                 }
                 if LOW_MEMORY.load(Ordering::Acquire) {
-                    {
-                        let mut st = app.st.borrow_mut();
-                        clear_image_cache(&mut st);
-                    }
-                    trim_working_set();
+                    app.release_for_tray();
                 }
             }
             slint::CloseRequestResponse::HideWindow
@@ -714,7 +772,6 @@ pub fn run() {
     app.sync_selection_counts(&app.st.borrow());
     app.ensure_selection();
     app.rebuild_tree();
-    app.scan_all_presets();
     if initial_page == 1 {
         app.rebuild_cards();
     } else if initial_page == 2 {
@@ -1033,6 +1090,63 @@ fn fit_window(ui: &MainWindow) {
 fn fit_window(_ui: &MainWindow) {}
 
 impl App {
+    /// 低内存模式隐藏到托盘：取消未完成的缩略图任务，并释放模型行里持有的图片。
+    fn release_for_tray(self: &Rc<Self>) {
+        self.pool.cancel_all();
+        {
+            let mut st = self.st.borrow_mut();
+            if st.page == 1 {
+                save_cards_scroll(&self.ui, &mut st);
+            }
+            release_model_images(&mut st);
+            clear_image_cache(&mut st);
+            st.models_released = true;
+        }
+        trim_working_set();
+    }
+
+    fn schedule_thumbs(&self, scope: Scope, jobs: Vec<Job>) {
+        if self.st.borrow().models_released {
+            return;
+        }
+        self.pool.schedule(scope, jobs);
+    }
+
+    /// 从托盘恢复窗口时按当前页面重建被释放的模型图片。
+    fn restore_after_tray(self: &Rc<Self>) {
+        let (released, page) = {
+            let mut st = self.st.borrow_mut();
+            let released = st.models_released;
+            st.models_released = false;
+            (released, st.page)
+        };
+        if !released {
+            return;
+        }
+        self.rebuild_libraries();
+        self.rebuild_tree();
+        if page == 1 {
+            self.rebuild_cards();
+            let (key, page) = {
+                let st = self.st.borrow();
+                (cards_view_key(&st), st.card_page)
+            };
+            if let Some(key) = key {
+                self.schedule_cards_scroll(key, page);
+            }
+        } else if page == 2 {
+            self.st.borrow_mut().thumb_usage_at = Some(Instant::now());
+            self.refresh_thumb_cache_usage();
+        }
+        if self.st.borrow().cover.open {
+            self.rebuild_cover_tree();
+            self.rebuild_cover_options();
+        }
+        if self.st.borrow().var_picker.open {
+            self.refresh_var_picker();
+        }
+    }
+
     fn wire(self: &Rc<Self>) {
         let a = self.clone();
         self.ui.on_nav(move |page| a.nav(page));
@@ -2036,10 +2150,13 @@ impl App {
             let st = self.st.borrow_mut();
             let offset = st.card_page * st.settings.page_size as usize;
             for i in 0..st.cards.row_count() {
-                let Some(path) = st.visible.get(offset + i) else {
-                    break;
+                let dep = {
+                    let Some(&item) = st.visible.get(offset + i) else {
+                        break;
+                    };
+                    visible_item_path(&st, item)
+                        .is_some_and(|path| st.dep_paths.contains(&crate::deps::path_key(path)))
                 };
-                let dep = st.dep_paths.contains(&crate::deps::path_key(path));
                 if let Some(mut card) = st.cards.row_data(i)
                     && card.dependency != dep {
                         card.dependency = dep;
@@ -2182,6 +2299,7 @@ impl App {
             st.cover_key_index.clear();
             st.cover_options.set_vec(Vec::new());
         }
+        self.pool.cancel_scope(Scope::Cover);
         self.ui.set_cover_open(false);
     }
 
@@ -2251,7 +2369,8 @@ impl App {
             st.cover
                 .paths
                 .get(st.cover.page * st.cover.page_size + index)
-                .cloned()
+                .and_then(|&idx| st.all.get(idx as usize))
+                .map(|p| p.path.clone())
         }) else {
             return;
         };
@@ -2307,14 +2426,16 @@ impl App {
             st.cover_key_index.clear();
             let source = st.libs.get(st.cover.source).map(|l| l.path.clone());
             let all = std::mem::take(&mut st.all);
-            let mut refs: Vec<&VarPackage> = match &source {
+            let mut refs: Vec<usize> = match &source {
                 Some(dir) if dir.is_dir() => all
                     .iter()
-                    .filter(|p| under(&p.path, dir) && p.preview.is_some())
+                    .enumerate()
+                    .filter(|(_, p)| under(&p.path, dir) && p.preview.is_some())
+                    .map(|(i, _)| i)
                     .collect(),
                 _ => Vec::new(),
             };
-            refs.sort_by(|a, b| card_order(a, b));
+            refs.sort_by(|&a, &b| card_order(&all[a], &all[b]));
 
             let total = refs.len();
             let page_size = st.cover.page_size.max(1);
@@ -2325,7 +2446,8 @@ impl App {
             let start = st.cover.page * page_size;
             let end = (start + page_size).min(total);
             let mut options = Vec::with_capacity(end.saturating_sub(start));
-            for (i, p) in refs[start..end].iter().enumerate() {
+            for (i, &pi) in refs[start..end].iter().enumerate() {
+                let p = &all[pi];
                 let cached = cached_image(&mut st, p.key);
                 let has = cached.is_some();
                 options.push(CoverOption {
@@ -2336,10 +2458,8 @@ impl App {
                 st.cover_key_index.insert(p.key, i);
                 if !has
                     && !st.failed.contains(&p.key)
-                    && !st.pending.contains(&p.key)
                     && let Some(preview) = &p.preview
                 {
-                    st.pending.insert(p.key);
                     jobs.push(Job {
                         key: p.key,
                         var: p.path.clone(),
@@ -2347,7 +2467,7 @@ impl App {
                     });
                 }
             }
-            st.cover.paths = refs.iter().map(|p| p.path.clone()).collect();
+            st.cover.paths = refs.into_iter().map(|i| i as u32).collect();
             st.cover_options.set_vec(options);
             st.all = all;
             page_info = (page_count, st.cover.page + 1, page_size);
@@ -2359,9 +2479,7 @@ impl App {
         self.ui.set_cover_page_tokens(ModelRc::from(Rc::new(VecModel::from(
             page_tokens(page_index, page_count),
         ))));
-        for job in jobs {
-            self.pool.submit(job);
-        }
+        self.schedule_thumbs(Scope::Cover, jobs);
     }
 
     /// 记下目标视图/页码的滚动位置，等下一拍布局完成后再推给 ScrollView。
@@ -2432,6 +2550,9 @@ impl App {
             }
             st.page = page;
             remember_nav(&mut st);
+        }
+        if page != 1 {
+            self.pool.cancel_scope(Scope::Cards);
         }
         self.ui.set_page(page);
         if page != 2 {
@@ -2736,6 +2857,7 @@ impl App {
             .collect();
 
         if roots.is_empty() {
+            self.pool.cancel_all();
             {
                 let mut st = self.st.borrow_mut();
                 st.scan_rx = None;
@@ -2745,8 +2867,19 @@ impl App {
                 st.visible.clear();
                 st.key_index.clear();
                 st.cover_index.clear();
+                st.cover.paths.clear();
+                st.cover_key_index.clear();
+                st.cover_options.set_vec(Vec::new());
+                st.var_picker.paths.clear();
+                st.var_picker_key_index.clear();
+                st.var_picker_cards.set_vec(Vec::new());
+                st.var_picker_tree.set_vec(Vec::new());
+                clear_image_cache(&mut st);
                 st.cards.set_vec(Vec::new());
                 st.tree.set_vec(Vec::new());
+                if st.search_active {
+                    self.refresh_search(&mut st);
+                }
             }
             self.ui.set_status_code(0);
             self.rebuild_libraries();
@@ -2998,9 +3131,11 @@ impl App {
         }
 
         let mut st = self.st.borrow_mut();
+        if st.models_released {
+            return;
+        }
         let mut retry_cover = false;
         for r in results {
-            st.pending.remove(&r.key);
             let decoded = r.rgba.map(|(w, h, rgba)| {
                 let buf =
                     slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&rgba, w, h);
@@ -3264,8 +3399,7 @@ impl App {
                         cover_key = Some(p.key);
                         if let Some(img) = cached_image(&mut st, p.key) {
                             cover_img = Some(img);
-                        } else if !st.pending.contains(&p.key) {
-                            st.pending.insert(p.key);
+                        } else {
                             jobs.push(Job {
                                 key: p.key,
                                 var: p.path.clone(),
@@ -3310,9 +3444,7 @@ impl App {
             self.ui.set_library_scroll_pos(0.0);
         }
 
-        for job in jobs {
-            self.pool.submit(job);
-        }
+        self.schedule_thumbs(Scope::Libraries, jobs);
     }
 
     fn rebuild_tree(&self) {
@@ -3678,10 +3810,18 @@ impl App {
         st.key_index.clear();
 
         let all = std::mem::take(&mut st.all);
-        let mut list: Vec<&VarPackage> = all.iter().filter(|p| filter(p)).collect();
-        list.sort_by(|a, b| card_order(a, b));
+        let mut list: Vec<usize> = all
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| filter(p))
+            .map(|(i, _)| i)
+            .collect();
+        list.sort_by(|&a, &b| card_order(&all[a], &all[b]));
 
-        st.visible = list.iter().map(|p| p.path.clone()).collect();
+        st.visible = list
+            .iter()
+            .map(|&i| VisibleItem::Package(i as u32))
+            .collect();
         let page_size = st.settings.page_size.max(1) as usize;
         let page_count = list.len().div_ceil(page_size).max(1);
         if st.card_page >= page_count {
@@ -3692,7 +3832,8 @@ impl App {
         let mut cards = Vec::with_capacity(end.saturating_sub(start));
         let mut jobs = Vec::new();
 
-        for (idx, p) in list[start..end].iter().enumerate() {
+        for (idx, &pi) in list[start..end].iter().enumerate() {
+            let p = &all[pi];
             let cached = cached_image(&mut st, p.key);
             let has = cached.is_some();
             let (r, g, b) = p.kind.rgb();
@@ -3720,17 +3861,18 @@ impl App {
                 tip_lines,
                 tip_measure: tip_measure.into(),
             });
-            st.key_index.insert(p.key, idx);
-
-            if !has && !st.failed.contains(&p.key) && !st.pending.contains(&p.key)
-                && let Some(prev) = &p.preview {
-                    st.pending.insert(p.key);
-                    jobs.push(Job {
-                        key: p.key,
-                        var: p.path.clone(),
-                        preview: prev.clone(),
-                    });
-                }
+            let key = p.key;
+            st.key_index.insert(key, idx);
+            if !has
+                && !st.failed.contains(&key)
+                && let Some(preview) = &p.preview
+            {
+                jobs.push(Job {
+                    key,
+                    var: p.path.clone(),
+                    preview: preview.clone(),
+                });
+            }
         }
 
         st.cards.set_vec(cards);
@@ -3739,9 +3881,7 @@ impl App {
         let page_index = st.card_page + 1;
         drop(st);
 
-        for job in jobs {
-            self.pool.submit(job);
-        }
+        self.schedule_thumbs(Scope::Cards, jobs);
 
         self.ui.set_selected_count(selected as i32);
         self.ui.set_page_size(page_size as i32);
@@ -3761,19 +3901,30 @@ impl App {
         st.key_index.clear();
 
         let all = st.preset_cat.as_deref() == Some(ALL_PRESETS);
-        let mut items: Vec<(usize, presets::PresetItem)> = if all {
-            presets::CATEGORIES
-                .iter()
-                .enumerate()
-                .flat_map(|(cat_idx, cat)| {
-                    st.presets
-                        .get(cat.key)
-                        .into_iter()
-                        .flatten()
-                        .cloned()
-                        .map(move |p| (cat_idx, p))
-                })
-                .collect()
+        let presets = std::mem::take(&mut st.presets);
+        let items: Vec<(u16, u32)> = if all {
+            let mut list = Vec::new();
+            for (cat_idx, cat) in presets::CATEGORIES.iter().enumerate() {
+                if let Some(items) = presets.get(cat.key) {
+                    list.extend(
+                        (0..items.len()).map(|i| (cat_idx as u16, i as u32)),
+                    );
+                }
+            }
+            list.sort_by(|a, b| {
+                let an = presets
+                    .get(presets::CATEGORIES[a.0 as usize].key)
+                    .and_then(|v| v.get(a.1 as usize))
+                    .map(|p| p.name.as_str())
+                    .unwrap_or("");
+                let bn = presets
+                    .get(presets::CATEGORIES[b.0 as usize].key)
+                    .and_then(|v| v.get(b.1 as usize))
+                    .map(|p| p.name.as_str())
+                    .unwrap_or("");
+                crate::sort::natural_cmp(an, bn)
+            });
+            list
         } else {
             st.preset_cat
                 .as_deref()
@@ -3783,21 +3934,20 @@ impl App {
                         .position(|cat| cat.key == key)
                         .map(|cat_idx| (cat_idx, key))
                 })
-                .map(|(cat_idx, key)| {
-                    st.presets
-                        .get(key)
-                        .cloned()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|p| (cat_idx, p))
-                        .collect()
+                .and_then(|(cat_idx, key)| {
+                    let len = presets.get(key).map_or(0, |v| v.len());
+                    (len > 0).then(|| {
+                        (0..len)
+                            .map(|i| (cat_idx as u16, i as u32))
+                            .collect::<Vec<_>>()
+                    })
                 })
                 .unwrap_or_default()
         };
-        if all {
-            items.sort_by(|a, b| crate::sort::natural_cmp(&a.1.name, &b.1.name));
-        }
-        st.visible = items.iter().map(|(_, p)| p.vap.clone()).collect();
+        st.visible = items
+            .iter()
+            .map(|&(cat, item)| VisibleItem::Preset(cat, item))
+            .collect();
         let page_size = st.settings.page_size.max(1) as usize;
         let page_count = items.len().div_ceil(page_size).max(1);
         if st.card_page >= page_count {
@@ -3808,10 +3958,17 @@ impl App {
         let mut cards = Vec::with_capacity(end.saturating_sub(start));
         let mut jobs = Vec::new();
 
-        for (idx, (cat_idx, p)) in items[start..end].iter().enumerate() {
+        for (idx, &(cat_idx, item_idx)) in items[start..end].iter().enumerate() {
+            let cat_key = presets::CATEGORIES[cat_idx as usize].key;
+            let Some(p) = presets
+                .get(cat_key)
+                .and_then(|v| v.get(item_idx as usize))
+            else {
+                continue;
+            };
             let cached = cached_image(&mut st, p.key);
             let has = cached.is_some();
-            let (r, g, b) = preset_kind_rgb(*cat_idx);
+            let (r, g, b) = preset_kind_rgb(cat_idx as usize);
             let (tip_lines, tip_measure) =
                 build_tip_lines("", &p.name, &[], &[], true, false);
             let name_parts = text_parts(&[(p.name.clone(), false)]);
@@ -3829,22 +3986,20 @@ impl App {
                 size_text: "".into(),
                 deps: p.deps.len() as i32,
                 preset: true,
-                preset_kind: *cat_idx as i32,
+                preset_kind: cat_idx as i32,
                 name_parts,
                 creator_parts: Default::default(),
                 tip_lines,
                 tip_measure: tip_measure.into(),
             });
-            st.key_index.insert(p.key, idx);
-
+            let key = p.key;
+            st.key_index.insert(key, idx);
             if !has
-                && !st.failed.contains(&p.key)
-                && !st.pending.contains(&p.key)
+                && !st.failed.contains(&key)
                 && let Some(image) = &p.image
             {
-                st.pending.insert(p.key);
                 jobs.push(Job {
-                    key: p.key,
+                    key,
                     var: p.vap.clone(),
                     preview: Preview::File(image.clone()),
                 });
@@ -3854,11 +4009,10 @@ impl App {
         let selected = st.selection.len() + st.preset_selection.len();
         let page_index = st.card_page + 1;
         st.cards.set_vec(cards);
+        st.presets = presets;
         drop(st);
 
-        for job in jobs {
-            self.pool.submit(job);
-        }
+        self.schedule_thumbs(Scope::Cards, jobs);
 
         self.ui.set_selected_count(selected as i32);
         self.ui.set_page_size(page_size as i32);
@@ -3948,41 +4102,36 @@ impl App {
         if !st.search_active {
             return;
         }
-        let mut hits: Vec<(bool, u16, String, PathBuf, bool)> = Vec::new();
+        let mut hits: Vec<(bool, u16, VisibleItem)> = Vec::new();
 
         // 包：当前正在看库目录时，本目录下的命中优先。
         let package_context = st.preset_cat.is_none();
-        let current_dir = st.selected_dir.clone();
-        for p in &st.all {
+        let current_dir = &st.selected_dir;
+        for (i, p) in st.all.iter().enumerate() {
             if let Some(score) = package_search_score(p, &terms) {
                 let context = package_context
                     && !current_dir.as_os_str().is_empty()
-                    && under(&p.path, &current_dir);
-                hits.push((
-                    context,
-                    score,
-                    p.package.clone(),
-                    p.path.clone(),
-                    false,
-                ));
+                    && under(&p.path, current_dir);
+                hits.push((context, score, VisibleItem::Package(i as u32)));
             }
         }
 
         // 预设：当前正在看某个分类时，本分类的命中优先。
         let current_cat = st.preset_cat.clone();
         let joined = terms.join(" ");
-        for (cat, items) in &st.presets {
-            let context = current_cat.as_deref() == Some(cat.as_str());
-            for item in items {
+        for (cat_idx, cat) in presets::CATEGORIES.iter().enumerate() {
+            let context = current_cat.as_deref() == Some(cat.key);
+            let Some(items) = st.presets.get(cat.key) else {
+                continue;
+            };
+            for (item_idx, item) in items.iter().enumerate() {
                 if let Some(score) =
                     crate::search::score_ranked(&item.name, &item.pinyin, &joined, false)
                 {
                     hits.push((
                         context,
                         score,
-                        item.name.clone(),
-                        item.vap.clone(),
-                        true,
+                        VisibleItem::Preset(cat_idx as u16, item_idx as u32),
                     ));
                 }
             }
@@ -3991,16 +4140,18 @@ impl App {
         hits.sort_by(|a, b| {
             b.0.cmp(&a.0)
                 .then_with(|| b.1.cmp(&a.1))
-                .then_with(|| crate::sort::natural_cmp(&a.2, &b.2))
-                .then_with(|| a.3.cmp(&b.3))
+                .then_with(|| {
+                    let an = visible_item_name(st, a.2).unwrap_or("");
+                    let bn = visible_item_name(st, b.2).unwrap_or("");
+                    crate::sort::natural_cmp(an, bn)
+                })
+                .then_with(|| {
+                    let ap = visible_item_path(st, a.2).unwrap_or(Path::new(""));
+                    let bp = visible_item_path(st, b.2).unwrap_or(Path::new(""));
+                    ap.cmp(bp)
+                })
         });
-        st.search_hits = hits
-            .into_iter()
-            .map(|h| SearchHit {
-                path: h.3,
-                preset: h.4,
-            })
-            .collect();
+        st.search_hits = hits.into_iter().map(|h| h.2).collect();
     }
 
     fn rebuild_search_cards(self: &Rc<Self>) {
@@ -4009,6 +4160,15 @@ impl App {
         let preset_mode = st.preset_cat.is_some();
         let hl_query = search_terms(&st.search_text).join(" ");
         let dot_hit = st.search_text.contains('.');
+        let valid: Vec<VisibleItem> = st
+            .search_hits
+            .iter()
+            .copied()
+            .filter(|&item| visible_item_path(&st, item).is_some())
+            .collect();
+        if valid.len() != st.search_hits.len() {
+            st.search_hits = valid;
+        }
         let page_size = st.settings.page_size.max(1) as usize;
         let total = st.search_hits.len();
         let page_count = total.div_ceil(page_size).max(1);
@@ -4017,146 +4177,156 @@ impl App {
         }
         let start = st.card_page * page_size;
         let end = (start + page_size).min(total);
-        let page_hits: Vec<SearchHit> = st.search_hits[start..end].to_vec();
+        let page_hits: Vec<VisibleItem> = st.search_hits[start..end].to_vec();
         let mut cards = Vec::with_capacity(page_hits.len());
         let mut jobs = Vec::new();
 
-        for (idx, hit) in page_hits.iter().enumerate() {
-            if hit.preset {
-                let Some((cat_idx, item)) =
-                    presets::CATEGORIES
-                        .iter()
-                        .enumerate()
-                        .find_map(|(idx, cat)| {
-                            st.presets.get(cat.key).and_then(|items| {
-                                items
-                                    .iter()
-                                    .find(|p| p.vap == hit.path)
-                                    .cloned()
-                                    .map(|item| (idx, item))
-                            })
+        for &hit in &page_hits {
+            match hit {
+                VisibleItem::Preset(cat_idx, item_idx) => {
+                    let Some(cat) = presets::CATEGORIES.get(cat_idx as usize) else {
+                        continue;
+                    };
+                    let Some(item_key) = st
+                        .presets
+                        .get(cat.key)
+                        .and_then(|v| v.get(item_idx as usize))
+                        .map(|p| p.key)
+                    else {
+                        continue;
+                    };
+                    let cached = cached_image(&mut st, item_key);
+                    let has = cached.is_some();
+                    let Some(item) = st
+                        .presets
+                        .get(cat.key)
+                        .and_then(|v| v.get(item_idx as usize))
+                    else {
+                        continue;
+                    };
+                    let (r, g, b) = preset_kind_rgb(cat_idx as usize);
+                    let name_hl = mark_dot_hits(
+                        &crate::search::highlight_parts(&item.name, &item.pinyin, &hl_query),
+                        &st.search_text,
+                    );
+                    let name_parts = text_parts(&name_hl);
+                    let (tip_lines, tip_measure) =
+                        build_tip_lines("", &item.name, &[], &name_hl, true, dot_hit);
+                    let row = cards.len();
+                    cards.push(VarCard {
+                        key: item.key.to_string().into(),
+                        creator: "".into(),
+                        name: item.name.clone().into(),
+                        version: "".into(),
+                        kind: 0,
+                        badge_color: slint::Color::from_rgb_u8(r, g, b),
+                        selected: st.preset_selection.contains(&item.vap),
+                        dependency: false,
+                        has_preview: has,
+                        image: cached.unwrap_or_default(),
+                        size_text: "".into(),
+                        deps: item.deps.len() as i32,
+                        preset: true,
+                        preset_kind: cat_idx as i32,
+                        name_parts,
+                        creator_parts: Default::default(),
+                        tip_lines,
+                        tip_measure: tip_measure.into(),
+                    });
+                    let key = item.key;
+                    let job = if !has && !st.failed.contains(&key) {
+                        item.image.as_ref().map(|image| Job {
+                            key,
+                            var: item.vap.clone(),
+                            preview: Preview::File(image.clone()),
                         })
-                else {
-                    continue;
-                };
-                let cached = cached_image(&mut st, item.key);
-                let has = cached.is_some();
-                let (r, g, b) = preset_kind_rgb(cat_idx);
-                let name_hl = mark_dot_hits(
-                    &crate::search::highlight_parts(&item.name, &item.pinyin, &hl_query),
-                    &st.search_text,
-                );
-                let name_parts = text_parts(&name_hl);
-                let (tip_lines, tip_measure) =
-                    build_tip_lines("", &item.name, &[], &name_hl, true, dot_hit);
-                cards.push(VarCard {
-                    key: item.key.to_string().into(),
-                    creator: "".into(),
-                    name: item.name.clone().into(),
-                    version: "".into(),
-                    kind: 0,
-                    badge_color: slint::Color::from_rgb_u8(r, g, b),
-                    selected: st.preset_selection.contains(&item.vap),
-                    dependency: false,
-                    has_preview: has,
-                    image: cached.unwrap_or_default(),
-                    size_text: "".into(),
-                    deps: item.deps.len() as i32,
-                    preset: true,
-                    preset_kind: cat_idx as i32,
-                    name_parts,
-                    creator_parts: Default::default(),
-                    tip_lines,
-                    tip_measure: tip_measure.into(),
-                });
-                st.key_index.insert(item.key, idx);
-                if !has
-                    && !st.failed.contains(&item.key)
-                    && !st.pending.contains(&item.key)
-                    && let Some(image) = &item.image
-                {
-                    st.pending.insert(item.key);
-                    jobs.push(Job {
-                        key: item.key,
-                        var: item.vap.clone(),
-                        preview: Preview::File(image.clone()),
-                    });
+                    } else {
+                        None
+                    };
+                    st.key_index.insert(key, row);
+                    if let Some(job) = job {
+                        jobs.push(job);
+                    }
                 }
-            } else {
-                let Some(p) = st.all.iter().find(|p| p.path == hit.path).cloned() else {
-                    continue;
-                };
-                let cached = cached_image(&mut st, p.key);
-                let has = cached.is_some();
-                let (r, g, b) = p.kind.rgb();
-                let name_hl = mark_dot_hits(
-                    &crate::search::highlight_parts(&p.package, &p.pinyin, &hl_query),
-                    &st.search_text,
-                );
-                let name_parts = text_parts(&name_hl);
-                let creator_hl = mark_dot_hits(
-                    &crate::search::highlight_parts(
+                VisibleItem::Package(pi) => {
+                    let Some(p) = st.all.get(pi as usize) else {
+                        continue;
+                    };
+                    let key = p.key;
+                    let cached = cached_image(&mut st, key);
+                    let has = cached.is_some();
+                    let Some(p) = st.all.get(pi as usize) else {
+                        continue;
+                    };
+                    let (r, g, b) = p.kind.rgb();
+                    let name_hl = mark_dot_hits(
+                        &crate::search::highlight_parts(&p.package, &p.pinyin, &hl_query),
+                        &st.search_text,
+                    );
+                    let name_parts = text_parts(&name_hl);
+                    let creator_hl = mark_dot_hits(
+                        &crate::search::highlight_parts(
+                            &p.creator,
+                            &p.creator_pinyin,
+                            &hl_query,
+                        ),
+                        &st.search_text,
+                    );
+                    let (tip_lines, tip_measure) = build_tip_lines(
                         &p.creator,
-                        &p.creator_pinyin,
-                        &hl_query,
-                    ),
-                    &st.search_text,
-                );
-                let (tip_lines, tip_measure) = build_tip_lines(
-                    &p.creator,
-                    &p.package,
-                    &creator_hl,
-                    &name_hl,
-                    false,
-                    dot_hit,
-                );
-                let mut creator = creator_hl;
-                creator.push((".".to_string(), dot_hit));
-                cards.push(VarCard {
-                    key: p.key.to_string().into(),
-                    creator: p.creator.clone().into(),
-                    name: p.package.clone().into(),
-                    version: version_text(&p.version).into(),
-                    kind: p.kind.index(),
-                    badge_color: slint::Color::from_rgb_u8(r, g, b),
-                    selected: st.selection.contains(&p.path),
-                    dependency: st.dep_paths.contains(&crate::deps::path_key(&p.path)),
-                    has_preview: has,
-                    image: cached.unwrap_or_default(),
-                    size_text: var_pkg::human_size(p.size).into(),
-                    deps: p.dependencies.len() as i32,
-                    preset: false,
-                    preset_kind: -1,
-                    name_parts,
-                    creator_parts: text_parts(&creator),
-                    tip_lines,
-                    tip_measure: tip_measure.into(),
-                });
-                st.key_index.insert(p.key, idx);
-                if !has
-                    && !st.failed.contains(&p.key)
-                    && !st.pending.contains(&p.key)
-                    && let Some(preview) = &p.preview
-                {
-                    st.pending.insert(p.key);
-                    jobs.push(Job {
-                        key: p.key,
-                        var: p.path.clone(),
-                        preview: preview.clone(),
+                        &p.package,
+                        &creator_hl,
+                        &name_hl,
+                        false,
+                        dot_hit,
+                    );
+                    let mut creator = creator_hl;
+                    creator.push((".".to_string(), dot_hit));
+                    let row = cards.len();
+                    cards.push(VarCard {
+                        key: p.key.to_string().into(),
+                        creator: p.creator.clone().into(),
+                        name: p.package.clone().into(),
+                        version: version_text(&p.version).into(),
+                        kind: p.kind.index(),
+                        badge_color: slint::Color::from_rgb_u8(r, g, b),
+                        selected: st.selection.contains(&p.path),
+                        dependency: st.dep_paths.contains(&crate::deps::path_key(&p.path)),
+                        has_preview: has,
+                        image: cached.unwrap_or_default(),
+                        size_text: var_pkg::human_size(p.size).into(),
+                        deps: p.dependencies.len() as i32,
+                        preset: false,
+                        preset_kind: -1,
+                        name_parts,
+                        creator_parts: text_parts(&creator),
+                        tip_lines,
+                        tip_measure: tip_measure.into(),
                     });
+                    let job = if !has && !st.failed.contains(&key) {
+                        p.preview.as_ref().map(|preview| Job {
+                            key,
+                            var: p.path.clone(),
+                            preview: preview.clone(),
+                        })
+                    } else {
+                        None
+                    };
+                    st.key_index.insert(key, row);
+                    if let Some(job) = job {
+                        jobs.push(job);
+                    }
                 }
             }
         }
 
         let selected = st.selection.len() + st.preset_selection.len();
         let page_index = st.card_page + 1;
-        st.visible = st.search_hits.iter().map(|h| h.path.clone()).collect();
+        st.visible = st.search_hits.clone();
         st.cards.set_vec(cards);
         drop(st);
 
-        for job in jobs {
-            self.pool.submit(job);
-        }
+        self.schedule_thumbs(Scope::Cards, jobs);
         self.ui.set_selected_count(selected as i32);
         self.ui.set_page_size(page_size as i32);
         self.ui.set_page_index(page_index as i32);
@@ -4487,8 +4657,7 @@ impl App {
         });
     }
 
-    /// 一次把四个预设分类都扫一遍，只是列目录，开销很小；
-    /// 这样侧栏的数量不用点开分类就能显示。
+    /// 只在查看全部预设或搜索时扫描四个分类；普通浏览按分类懒加载。
     fn scan_all_presets(self: &Rc<Self>) {
         for cat in presets::CATEGORIES {
             self.ensure_presets(cat.key, false);
@@ -4501,9 +4670,9 @@ impl App {
         }
     }
 
-    /// 换游戏/改游戏路径后调用：预设结果全部作废，并按新路径重新扫全部分类。
+    /// 换游戏/改游戏路径后调用：预设结果全部作废，只重扫当前正在看的范围。
     fn presets_game_changed(self: &Rc<Self>) {
-        {
+        let (search_active, preset_key, on_preview) = {
             let mut st = self.st.borrow_mut();
             st.preset_game.clear();
             st.presets.clear();
@@ -4515,8 +4684,19 @@ impl App {
             if st.search_active {
                 self.refresh_search(&mut st);
             }
+            (st.search_active, st.preset_cat.clone(), st.page == 1)
+        };
+        if search_active {
+            self.scan_all_presets();
+        } else if on_preview
+            && let Some(key) = preset_key
+        {
+            if key == ALL_PRESETS {
+                self.scan_all_presets();
+            } else {
+                self.ensure_presets(&key, false);
+            }
         }
-        self.scan_all_presets();
     }
 
     fn toggle_dir(self: &Rc<Self>, dir: PathBuf) {
@@ -4537,7 +4717,10 @@ impl App {
     fn toggle_card(self: &Rc<Self>, idx: usize) {
         let mut st = self.st.borrow_mut();
         let offset = st.card_page * st.settings.page_size as usize;
-        let Some(path) = st.visible.get(offset + idx).cloned() else {
+        let Some(item) = st.visible.get(offset + idx).copied() else {
+            return;
+        };
+        let Some(path) = visible_item_path(&st, item).map(Path::to_path_buf) else {
             return;
         };
         let preset = st
@@ -5376,6 +5559,7 @@ impl App {
             st.var_picker_cards.set_vec(Vec::new());
             st.var_picker_tree.set_vec(Vec::new());
         }
+        self.pool.cancel_scope(Scope::VarPicker);
         self.ui.set_var_picker_open(false);
     }
 
@@ -5423,6 +5607,7 @@ impl App {
             st.var_picker_cards.set_vec(Vec::new());
             st.var_picker_tree.set_vec(Vec::new());
         }
+        self.pool.cancel_scope(Scope::VarPicker);
         self.ui.set_var_picker_open(false);
         self.ui.set_rule_manual_count(count as i32);
         self.ui.set_rule_error(0);
@@ -5497,10 +5682,14 @@ impl App {
             }
             let offset = st.var_picker.page * st.var_picker.page_size.max(1);
             for i in 0..st.var_picker_cards.row_count() {
-                let Some(path) = st.var_picker.paths.get(offset + i) else {
-                    break;
+                let selected = {
+                    let Some(&pi) = st.var_picker.paths.get(offset + i) else {
+                        break;
+                    };
+                    st.all
+                        .get(pi as usize)
+                        .is_some_and(|p| st.var_picker.selection.contains(&p.path))
                 };
-                let selected = st.var_picker.selection.contains(path);
                 if let Some(mut card) = st.var_picker_cards.row_data(i)
                     && card.selected != selected
                 {
@@ -5516,7 +5705,13 @@ impl App {
         {
             let mut st = self.st.borrow_mut();
             let offset = st.var_picker.page * st.var_picker.page_size.max(1);
-            let Some(path) = st.var_picker.paths.get(offset + index).cloned() else {
+            let Some(path) = st
+                .var_picker
+                .paths
+                .get(offset + index)
+                .and_then(|&pi| st.all.get(pi as usize))
+                .map(|p| p.path.clone())
+            else {
                 return;
             };
             let selected = if st.var_picker.selection.remove(&path) {
@@ -5668,23 +5863,27 @@ impl App {
             let search_active = !terms.is_empty();
             let dir = st.var_picker.selected_dir.clone();
             let all = std::mem::take(&mut st.all);
-            let mut refs: Vec<(&VarPackage, u16)> = if search_active {
+            let mut refs: Vec<(usize, u16)> = if search_active {
                 all.iter()
-                    .filter_map(|p| package_search_score(p, &terms).map(|score| (p, score)))
+                    .enumerate()
+                    .filter_map(|(i, p)| package_search_score(p, &terms).map(|score| (i, score)))
                     .collect()
             } else {
                 all.iter()
-                    .filter(|p| dir.as_os_str().is_empty() || under(&p.path, &dir))
-                    .map(|p| (p, 0))
+                    .enumerate()
+                    .filter(|(_, p)| dir.as_os_str().is_empty() || under(&p.path, &dir))
+                    .map(|(i, _)| (i, 0))
                     .collect()
             };
             if !search_active {
-                refs.sort_by(|a, b| card_order(a.0, b.0));
+                refs.sort_by(|a, b| card_order(&all[a.0], &all[b.0]));
             } else {
                 refs.sort_by(|a, b| {
                     b.1.cmp(&a.1)
-                        .then_with(|| crate::sort::natural_cmp(&a.0.package, &b.0.package))
-                        .then_with(|| a.0.path.cmp(&b.0.path))
+                        .then_with(|| {
+                            crate::sort::natural_cmp(&all[a.0].package, &all[b.0].package)
+                        })
+                        .then_with(|| all[a.0].path.cmp(&all[b.0].path))
                 });
             }
 
@@ -5697,7 +5896,8 @@ impl App {
             let start = st.var_picker.page * page_size;
             let end = (start + page_size).min(total);
             let mut cards = Vec::with_capacity(end.saturating_sub(start));
-            for (idx, (p, _)) in refs[start..end].iter().enumerate() {
+            for (idx, &(pi, _)) in refs[start..end].iter().enumerate() {
+                let p = &all[pi];
                 let cached = cached_image(&mut st, p.key);
                 let has = cached.is_some();
                 let (r, g, b) = p.kind.rgb();
@@ -5740,21 +5940,20 @@ impl App {
                     tip_lines,
                     tip_measure: tip_measure.into(),
                 });
-                st.var_picker_key_index.insert(p.key, idx);
+                let key = p.key;
+                st.var_picker_key_index.insert(key, idx);
                 if !has
-                    && !st.failed.contains(&p.key)
-                    && !st.pending.contains(&p.key)
+                    && !st.failed.contains(&key)
                     && let Some(preview) = &p.preview
                 {
-                    st.pending.insert(p.key);
                     jobs.push(Job {
-                        key: p.key,
+                        key,
                         var: p.path.clone(),
                         preview: preview.clone(),
                     });
                 }
             }
-            st.var_picker.paths = refs.iter().map(|(p, _)| p.path.clone()).collect();
+            st.var_picker.paths = refs.iter().map(|(i, _)| *i as u32).collect();
             st.var_picker_cards.set_vec(cards);
             st.all = all;
             page_info = (page_count, st.var_picker.page + 1, page_size);
@@ -5768,9 +5967,7 @@ impl App {
                 page_index,
                 page_count,
             )))));
-        for job in jobs {
-            self.pool.submit(job);
-        }
+        self.schedule_thumbs(Scope::VarPicker, jobs);
     }
 
     /// 侧栏行拖拽（分区标题 / 规则；phase：0 按下 / 1 拖动 / 2 松开）。
@@ -8570,18 +8767,19 @@ fn forget_dep_paths(st: &mut State) {
 fn refresh_selected_cards(st: &mut State) {
     let offset = st.card_page * st.settings.page_size as usize;
     for i in 0..st.cards.row_count() {
-        let Some(path) = st.visible.get(offset + i).cloned() else {
+        let Some(&item) = st.visible.get(offset + i) else {
             break;
         };
-        let Some(mut card) = st.cards.row_data(i) else {
-            continue;
+        let selected = match item {
+            VisibleItem::Preset(..) => visible_item_path(st, item)
+                .is_some_and(|p| st.preset_selection.contains(p)),
+            VisibleItem::Package(..) => {
+                visible_item_path(st, item).is_some_and(|p| st.selection.contains(p))
+            }
         };
-        let selected = if card.preset {
-            st.preset_selection.contains(&path)
-        } else {
-            st.selection.contains(&path)
-        };
-        if card.selected != selected {
+        if let Some(mut card) = st.cards.row_data(i)
+            && card.selected != selected
+        {
             card.selected = selected;
             st.cards.set_row_data(i, card);
         }

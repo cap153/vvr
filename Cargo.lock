@@ -5285,6 +5285,7 @@ dependencies = [
  "i-slint-backend-testing",
  "image",
  "pinyin",
+ "png 0.18.1",
  "raw-window-handle",
  "rfd",
  "serde",

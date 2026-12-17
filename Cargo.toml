@@ -23,6 +23,7 @@ image = { version = "0.25", default-features = false, features = [
     "webp",
     "bmp",
 ] }
+png = "0.18"
 rfd = "0.15"
 raw-window-handle = "0.6"
 pinyin = { version = "0.10", features = ["plain", "heteronym"] }

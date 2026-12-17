@@ -1,0 +1,16 @@
+# Windows 内存基准工具：采样进程工作集/私有内存，并按预算判定。
+[package]
+name = "vvr-membench"
+version = "0.0.0"
+edition = "2021"
+license = "GPL-3.0-only"
+publish = false
+
+[workspace]
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }

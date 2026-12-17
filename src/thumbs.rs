@@ -3,11 +3,13 @@
 //! 主线程只负责发任务和收结果，zip 解压与图片解码都在 worker 里做，
 //! 避免打开目录时界面卡顿。
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use crate::var_pkg::{self, Preview};
 
@@ -28,8 +30,40 @@ pub struct Loaded {
     pub error: Option<String>,
 }
 
+/// 缩略图任务所属视图；切换视图或翻页时只保留当前可见范围的任务。
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Scope {
+    Cards = 0,
+    Libraries = 1,
+    Cover = 2,
+    VarPicker = 3,
+}
+
+impl Scope {
+    fn idx(self) -> usize {
+        self as usize
+    }
+}
+
+struct Task {
+    job: Job,
+    cancel: AtomicBool,
+}
+
+struct SchedState {
+    queue: VecDeque<Arc<Task>>,
+    tasks: HashMap<u64, Arc<Task>>,
+    desired: [HashSet<u64>; 4],
+}
+
+impl SchedState {
+    fn wanted(&self, key: u64) -> bool {
+        self.desired.iter().any(|set| set.contains(&key))
+    }
+}
+
 pub struct Pool {
-    tx: Sender<Job>,
+    sched: Arc<(Mutex<SchedState>, Condvar)>,
     pub rx: Receiver<Loaded>,
 }
 
@@ -77,7 +111,14 @@ fn load_disk(key: u64) -> Option<(u32, u32, Vec<u8>)> {
         let _guard = disk_lock();
         std::fs::read(&path).ok()?
     };
-    let img = image::load_from_memory(&data).ok()?;
+    let mut reader =
+        image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format().ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(THUMB_W * 4);
+    limits.max_image_height = Some(THUMB_H * 4);
+    limits.max_alloc = Some(32 * MB);
+    reader.limits(limits);
+    let img = reader.decode().ok()?;
     let rgba = img.to_rgba8();
     let (w, h) = rgba.dimensions();
     Some((w, h, rgba.into_raw()))
@@ -218,12 +259,87 @@ pub fn clear_disk_cache() -> Result<(), String> {
         .map_err(|e| format!("清空缩略图缓存失败: {e}"))
 }
 
+fn finish_task(sched: &Arc<(Mutex<SchedState>, Condvar)>, task: &Arc<Task>) {
+    let (lock, _) = &**sched;
+    let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if s.tasks
+        .get(&task.job.key)
+        .is_some_and(|cur| Arc::ptr_eq(cur, task))
+    {
+        s.tasks.remove(&task.job.key);
+    }
+}
+
+fn next_task(sched: &Arc<(Mutex<SchedState>, Condvar)>) -> Arc<Task> {
+    let (lock, cv) = &**sched;
+    let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        while let Some(task) = s.queue.pop_front() {
+            if task.cancel.load(Ordering::Relaxed) {
+                continue;
+            }
+            if s.tasks
+                .get(&task.job.key)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &task))
+            {
+                return task;
+            }
+        }
+        s = cv.wait(s).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+fn prune_canceled(s: &mut SchedState) {
+    let mut queue = std::mem::take(&mut s.queue);
+    queue.retain(|task| {
+        if task.cancel.load(Ordering::Relaxed) {
+            if s.tasks
+                .get(&task.job.key)
+                .is_some_and(|cur| Arc::ptr_eq(cur, task))
+            {
+                s.tasks.remove(&task.job.key);
+            }
+            false
+        } else {
+            true
+        }
+    });
+    s.queue = queue;
+}
+
+enum SendOutcome {
+    Sent,
+    Canceled,
+    Disconnected,
+}
+
+fn send_loaded(tx: &SyncSender<Loaded>, mut item: Loaded, cancel: &AtomicBool) -> SendOutcome {
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return SendOutcome::Canceled;
+        }
+        match tx.try_send(item) {
+            Ok(()) => return SendOutcome::Sent,
+            Err(TrySendError::Full(v)) => {
+                item = v;
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(TrySendError::Disconnected(_)) => return SendOutcome::Disconnected,
+        }
+    }
+}
+
 impl Pool {
     pub fn new() -> Self {
-        let (tx, job_rx) = channel::<Job>();
-        // 小缓冲形成背压：界面来不及消费时，worker 不要继续把解码后的 RGBA 堆在通道里。
-        let (out_tx, rx) = std::sync::mpsc::sync_channel::<Loaded>(8);
-        let job_rx = Arc::new(Mutex::new(job_rx));
+        let (out_tx, rx) = sync_channel::<Loaded>(8);
+        let sched = Arc::new((
+            Mutex::new(SchedState {
+                queue: VecDeque::new(),
+                tasks: HashMap::new(),
+                desired: std::array::from_fn(|_| HashSet::new()),
+            }),
+            Condvar::new(),
+        ));
 
         let threads = thread::available_parallelism()
             .map(|n| n.get())
@@ -231,30 +347,39 @@ impl Pool {
             .clamp(2, 8);
 
         for _ in 0..threads {
-            let job_rx = job_rx.clone();
+            let sched = sched.clone();
             let out_tx = out_tx.clone();
             thread::spawn(move || {
                 loop {
-                    let job = {
-                        let guard = match job_rx.lock() {
-                            Ok(g) => g,
-                            Err(_) => return,
-                        };
-                        match guard.recv() {
-                            Ok(j) => j,
-                            Err(_) => return,
-                        }
-                    };
+                    let task = next_task(&sched);
+                    let canceled = || task.cancel.load(Ordering::Relaxed);
+                    let job = &task.job;
                     let res = match load_disk(job.key) {
                         Some(hit) => Ok(hit),
                         None => {
-                            let r = var_pkg::load(&job.var, &job.preview, THUMB_W, THUMB_H);
-                            if let Ok((w, h, rgba)) = &r {
-                                store_disk(job.key, *w, *h, rgba);
+                            if canceled() {
+                                Err("已取消".into())
+                            } else {
+                                let r = var_pkg::load_with_cancel(
+                                    &job.var,
+                                    &job.preview,
+                                    THUMB_W,
+                                    THUMB_H,
+                                    canceled,
+                                );
+                                if let Ok((w, h, rgba)) = &r
+                                    && !canceled()
+                                {
+                                    store_disk(job.key, *w, *h, rgba);
+                                }
+                                r
                             }
-                            r
                         }
                     };
+                    if canceled() {
+                        finish_task(&sched, &task);
+                        continue;
+                    }
                     let loaded = match res {
                         Ok(rgba) => Loaded {
                             key: job.key,
@@ -267,18 +392,85 @@ impl Pool {
                             error: Some(e),
                         },
                     };
-                    if out_tx.send(loaded).is_err() {
+                    let sent = send_loaded(&out_tx, loaded, &task.cancel);
+                    finish_task(&sched, &task);
+                    if matches!(sent, SendOutcome::Disconnected) {
                         return;
                     }
                 }
             });
         }
 
-        Self { tx, rx }
+        Self { sched, rx }
     }
 
-    pub fn submit(&self, job: Job) {
-        let _ = self.tx.send(job);
+    /// 只保留当前视图这一批任务；之前排队的旧任务直接丢弃，正在解码的旧任务会被取消。
+    pub fn schedule(&self, scope: Scope, jobs: Vec<Job>) {
+        let idx = scope.idx();
+        let new_keys: HashSet<u64> = jobs.iter().map(|j| j.key).collect();
+        let (lock, cv) = &*self.sched;
+        let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+        s.desired[idx] = new_keys;
+
+        for task in s.tasks.values() {
+            if !s.wanted(task.job.key) {
+                task.cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        prune_canceled(&mut s);
+
+        for job in jobs {
+            let key = job.key;
+            let existing = s.tasks.get(&key).cloned();
+            if let Some(existing) = existing {
+                if !existing.cancel.load(Ordering::Relaxed) {
+                    // 同一张图已经在排队/解码，其他视图或同一视图不用重复提交。
+                    continue;
+                }
+                if s.tasks
+                    .get(&key)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &existing))
+                {
+                    s.tasks.remove(&key);
+                }
+                s.queue.retain(|task| !Arc::ptr_eq(task, &existing));
+            }
+            let task = Arc::new(Task {
+                job,
+                cancel: AtomicBool::new(false),
+            });
+            s.tasks.insert(key, task.clone());
+            s.queue.push_back(task);
+        }
+        cv.notify_all();
+    }
+
+    pub fn cancel_scope(&self, scope: Scope) {
+        let idx = scope.idx();
+        let (lock, cv) = &*self.sched;
+        let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+        s.desired[idx].clear();
+        for task in s.tasks.values() {
+            if !s.wanted(task.job.key) {
+                task.cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        prune_canceled(&mut s);
+        cv.notify_all();
+    }
+
+    pub fn cancel_all(&self) {
+        let (lock, cv) = &*self.sched;
+        let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+        for set in &mut s.desired {
+            set.clear();
+        }
+        for task in s.tasks.values() {
+            task.cancel.store(true, Ordering::Relaxed);
+        }
+        s.queue.clear();
+        s.tasks.clear();
+        cv.notify_all();
     }
 }
 

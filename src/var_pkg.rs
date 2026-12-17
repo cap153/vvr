@@ -498,11 +498,27 @@ fn cache_key_parts(path: &Path) -> (u64, Option<std::fs::Metadata>) {
     (h.finish(), meta)
 }
 
-/// 解出预览图并缩放到 max 范围内，返回 RGBA8。
-pub fn load(var: &Path, p: &Preview, max_w: u32, max_h: u32) -> Result<(u32, u32, Vec<u8>), String> {
+/// 单张预览图字节数上限（外挂图 / zip 条目）。
+const MAX_PREVIEW: u64 = 64 * 1024 * 1024;
+/// 解码前的尺寸 / 像素硬上限，避免畸形图片把内存撑爆。
+const MAX_IMAGE_DIM: u32 = 16_384;
+const MAX_IMAGE_PIXELS: u64 = 24 * 1024 * 1024;
+const MAX_DECODE_ALLOC: u64 = 160 * 1024 * 1024;
+const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
+/// 解出预览图并缩放到 max 范围内，返回 RGBA8；可在解码途中轮询取消标记。
+pub fn load_with_cancel<F: Fn() -> bool>(
+    var: &Path,
+    p: &Preview,
+    max_w: u32,
+    max_h: u32,
+    canceled: F,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    if canceled() {
+        return Err("已取消".into());
+    }
     let bytes = match p {
         Preview::File(path) => {
-            const MAX_PREVIEW: u64 = 64 * 1024 * 1024;
             let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
             if size > MAX_PREVIEW {
                 return Err(format!("预览图过大（{size} 字节）"));
@@ -515,7 +531,6 @@ pub fn load(var: &Path, p: &Preview, max_w: u32, max_h: u32) -> Result<(u32, u32
             let zf = zip
                 .by_name(entry)
                 .map_err(|e| format!("读取条目 {entry} 失败: {e}"))?;
-            const MAX_PREVIEW: u64 = 64 * 1024 * 1024;
             if zf.size() > MAX_PREVIEW {
                 return Err(format!("预览图过大（{} 字节）", zf.size()));
             }
@@ -526,11 +541,195 @@ pub fn load(var: &Path, p: &Preview, max_w: u32, max_h: u32) -> Result<(u32, u32
             buf
         }
     };
-    decode(&bytes, max_w, max_h)
+    decode(&bytes, max_w, max_h, &canceled)
 }
 
-fn decode(bytes: &[u8], max_w: u32, max_h: u32) -> Result<(u32, u32, Vec<u8>), String> {
-    let img = image::load_from_memory(bytes).map_err(|e| format!("解码图片失败: {e}"))?;
+fn check_dimensions(w: u32, h: u32) -> Result<(), String> {
+    if w == 0 || h == 0 {
+        return Err("图片尺寸无效".into());
+    }
+    if w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM {
+        return Err(format!("图片尺寸过大（{w}×{h}）"));
+    }
+    if u64::from(w) * u64::from(h) > MAX_IMAGE_PIXELS {
+        return Err(format!("图片像素过多（{w}×{h}）"));
+    }
+    Ok(())
+}
+
+fn fit_dimensions(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    if w <= max_w && h <= max_h {
+        return (w, h);
+    }
+    let sw = u64::from(max_w) * u64::from(h);
+    let sh = u64::from(max_h) * u64::from(w);
+    if sw <= sh {
+        let th = ((u64::from(h) * u64::from(max_w) + u64::from(w) / 2) / u64::from(w))
+            .max(1) as u32;
+        (max_w, th)
+    } else {
+        let tw = ((u64::from(w) * u64::from(max_h) + u64::from(h) / 2) / u64::from(h))
+            .max(1) as u32;
+        (tw, max_h)
+    }
+}
+
+fn decode<F: Fn() -> bool>(
+    bytes: &[u8],
+    max_w: u32,
+    max_h: u32,
+    canceled: &F,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    if bytes.starts_with(PNG_SIGNATURE)
+        && let Some(result) = decode_png_streaming(bytes, max_w, max_h, canceled)?
+    {
+        return Ok(result);
+    }
+    decode_limited(bytes, max_w, max_h, canceled)
+}
+
+/// 非隔行 PNG 逐行解码并直接缩到目标尺寸，只保留一行输入和输出缓冲。
+/// 返回 `None` 表示格式/隔行情况交给通用解码器处理。
+fn decode_png_streaming<F: Fn() -> bool>(
+    bytes: &[u8],
+    max_w: u32,
+    max_h: u32,
+    canceled: &F,
+) -> Result<Option<(u32, u32, Vec<u8>)>, String> {
+    use png::{BitDepth, ColorType, Decoder, Limits, Transformations};
+    let mut decoder = Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_limits(Limits {
+        bytes: 16 * 1024 * 1024,
+    });
+    decoder.set_transformations(
+        Transformations::EXPAND | Transformations::STRIP_16 | Transformations::ALPHA,
+    );
+    let (w, h, interlaced) = {
+        let info = decoder
+            .read_header_info()
+            .map_err(|e| format!("解码图片失败: {e}"))?;
+        (info.width, info.height, info.interlaced)
+    };
+    check_dimensions(w, h)?;
+    if interlaced {
+        return Ok(None);
+    }
+    let mut reader = decoder
+        .read_info()
+        .map_err(|e| format!("解码图片失败: {e}"))?;
+    let (color, depth) = reader.output_color_type();
+    if depth != BitDepth::Eight
+        || !matches!(color, ColorType::Rgba | ColorType::GrayscaleAlpha)
+    {
+        return Ok(None);
+    }
+    let (tw, th) = fit_dimensions(w, h, max_w, max_h);
+    let mut out = vec![0u8; (tw as usize) * (th as usize) * 4];
+    let spans: Vec<(u32, u32)> = (0..tw)
+        .map(|x| {
+            let left = (u64::from(x) * u64::from(w) / u64::from(tw)) as u32;
+            let right = (((u64::from(x) + 1) * u64::from(w) + u64::from(tw) - 1)
+                / u64::from(tw))
+            .min(u64::from(w)) as u32;
+            (left.min(w - 1), right.max(left + 1).min(w))
+        })
+        .collect();
+    let mut acc = vec![0u32; tw as usize * 4];
+    let mut cur_dy = 0u32;
+    let mut rows_in_group = 0u32;
+    let mut y = 0u32;
+    let flush = |dy: u32, count: u32, acc: &[u32], out: &mut [u8]| {
+        if count == 0 {
+            return;
+        }
+        let base = (dy as usize) * (tw as usize) * 4;
+        for (i, sum) in acc.iter().enumerate() {
+            out[base + i] = (sum / count) as u8;
+        }
+    };
+    while let Some(row) = reader
+        .next_row()
+        .map_err(|e| format!("解码图片失败: {e}"))?
+    {
+        if canceled() {
+            return Err("已取消".into());
+        }
+        let data = row.data();
+        let dy = ((u64::from(y) * u64::from(th)) / u64::from(h)) as u32;
+        if dy != cur_dy {
+            flush(cur_dy, rows_in_group, &acc, &mut out);
+            cur_dy = dy;
+            rows_in_group = 0;
+            acc.fill(0);
+        }
+        let samples = if color == ColorType::Rgba { 4 } else { 2 };
+        for (tx, &(left, right)) in spans.iter().enumerate() {
+            let mut sum = [0u32; 4];
+            for sx in left..right {
+                let o = sx as usize * samples;
+                if color == ColorType::Rgba {
+                    sum[0] += u32::from(data[o]);
+                    sum[1] += u32::from(data[o + 1]);
+                    sum[2] += u32::from(data[o + 2]);
+                    sum[3] += u32::from(data[o + 3]);
+                } else {
+                    let g = u32::from(data[o]);
+                    sum[0] += g;
+                    sum[1] += g;
+                    sum[2] += g;
+                    sum[3] += u32::from(data[o + 1]);
+                }
+            }
+            let n = (right - left).max(1);
+            let base = tx * 4;
+            for c in 0..4 {
+                acc[base + c] += sum[c] / n;
+            }
+        }
+        rows_in_group += 1;
+        y += 1;
+    }
+    if y != h {
+        return Err(format!("PNG 数据不完整（{y}/{h} 行）"));
+    }
+    flush(cur_dy, rows_in_group, &acc, &mut out);
+    Ok(Some((tw, th, out)))
+}
+
+fn limited_reader(
+    bytes: &[u8],
+) -> Result<image::ImageReader<std::io::Cursor<&[u8]>>, String> {
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("解码图片失败: {e}"))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_IMAGE_DIM);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+    let mut reader = reader;
+    reader.limits(limits);
+    Ok(reader)
+}
+
+fn decode_limited<F: Fn() -> bool>(
+    bytes: &[u8],
+    max_w: u32,
+    max_h: u32,
+    canceled: &F,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    let (w, h) = limited_reader(bytes)?
+        .into_dimensions()
+        .map_err(|e| format!("解码图片失败: {e}"))?;
+    check_dimensions(w, h)?;
+    if canceled() {
+        return Err("已取消".into());
+    }
+    let img = limited_reader(bytes)?
+        .decode()
+        .map_err(|e| format!("解码图片失败: {e}"))?;
+    if canceled() {
+        return Err("已取消".into());
+    }
     let thumb = img.thumbnail(max_w, max_h);
     let rgba = thumb.to_rgba8();
     let (w, h) = rgba.dimensions();

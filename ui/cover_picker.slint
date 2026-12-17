@@ -138,11 +138,11 @@ export component CoverPicker inherits Rectangle {
         }
     }
 
-    // 挡住下面的页面；点选择器外面关闭。
+    // 挡住下面的页面。
     TouchArea {
         width: 100%;
         height: 100%;
-        clicked => { root.closed(); }
+        clicked => { }
     }
 
     Rectangle {
@@ -156,7 +156,7 @@ export component CoverPicker inherits Rectangle {
         background: Theme.bg;
         clip: true;
 
-        // 面板自身吃掉点击，避免点空白处冒泡到遮罩把选择器关掉。
+        // 面板自身吃掉点击，避免穿透到遮罩。
         TouchArea {
             width: 100%;
             height: 100%;

@@ -296,6 +296,16 @@ impl VarPackage {
     }
 }
 
+pub(crate) fn filename_identity(path: &Path) -> Option<(String, String)> {
+    let stem = path.file_stem()?.to_string_lossy();
+    let (creator, package, version) = parse_stem(&stem);
+    if creator.is_empty() || package.is_empty() || version.is_empty() {
+        None
+    } else {
+        Some((creator, package))
+    }
+}
+
 /// `Creator.Package.Version`：第一段是作者，最后一段是版本，中间都算包名。
 fn parse_stem(stem: &str) -> (String, String, String) {
     match stem.split('.').collect::<Vec<_>>().as_slice() {

@@ -34,33 +34,40 @@ export component DialogButton inherits Rectangle {
     in property <string> text: "";
     in property <bool> primary: false;
     in property <bool> danger: false;
+    in property <bool> enabled: true;
     callback clicked();
 
     width: 82px;
     height: 32px;
     border-radius: 7px;
     border-width: 1px;
-    border-color: primary
-        ? (ta.has-hover ? Theme.accent.darker(0.15) : Theme.accent.transparentize(0.45))
-        : (danger
-            ? (ta.has-hover ? Theme.close-hover : Theme.danger.transparentize(0.55))
-            : Theme.card-border);
-    background: primary
-        ? (ta.has-hover ? Theme.accent.darker(0.2) : Theme.accent.transparentize(0.92))
-        : (danger
-            ? (ta.has-hover ? Theme.close-hover : Theme.danger.transparentize(0.92))
-            : (ta.has-hover ? Theme.hover-bg : transparent));
+    border-color: !root.enabled
+        ? Theme.card-border
+        : (primary
+            ? (ta.has-hover ? Theme.accent.darker(0.15) : Theme.accent.transparentize(0.45))
+            : (danger
+                ? (ta.has-hover ? Theme.close-hover : Theme.danger.transparentize(0.55))
+                : Theme.card-border));
+    background: !root.enabled
+        ? transparent
+        : (primary
+            ? (ta.has-hover ? Theme.accent.darker(0.2) : Theme.accent.transparentize(0.92))
+            : (danger
+                ? (ta.has-hover ? Theme.close-hover : Theme.danger.transparentize(0.92))
+                : (ta.has-hover ? Theme.hover-bg : transparent)));
     animate background, border-color { duration: 100ms; easing: ease-out; }
 
     Text {
         width: 100%;
         height: 100%;
         text: root.text;
-        color: primary
-            ? (ta.has-hover ? #ffffff : Theme.accent)
-            : (danger
-                ? (ta.has-hover ? #ffffff : Theme.danger)
-                : (ta.has-hover ? #ffffff : Theme.text-dim));
+        color: !root.enabled
+            ? Theme.text-disabled
+            : (primary
+                ? (ta.has-hover ? #ffffff : Theme.accent)
+                : (danger
+                    ? (ta.has-hover ? #ffffff : Theme.danger)
+                    : (ta.has-hover ? #ffffff : Theme.text-dim)));
         font-size: 12.5px;
         font-weight: 400;
         horizontal-alignment: center;
@@ -70,6 +77,7 @@ export component DialogButton inherits Rectangle {
     ta := TouchArea {
         width: 100%;
         height: 100%;
+        enabled: root.enabled;
         clicked => { root.clicked(); }
     }
 }
@@ -224,27 +232,9 @@ export component LibDialog inherits Rectangle {
                         }
                     }
 
-                    Rectangle {
-                        height: 32px;
-                        width: 72px;
-                        border-radius: 6px;
-                        background: browse-ta.has-hover ? Theme.card-border : #2a2a34;
-
-                        Text {
-                            width: 100%;
-                            height: 100%;
-                            text: I18n.browse;
-                            color: Theme.text;
-                            font-size: 12.5px;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-
-                        browse-ta := TouchArea {
-                            width: 100%;
-                            height: 100%;
-                            clicked => { root.browse(); }
-                        }
+                    DialogButton {
+                        text: I18n.browse;
+                        clicked => { root.browse(); }
                     }
                 }
             }

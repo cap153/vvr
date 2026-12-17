@@ -93,6 +93,15 @@ pub struct Settings {
     /// 每个游戏各自记住的预设勾选：游戏路径 -> .vap 路径列表。
     #[serde(default)]
     pub preset_selections: HashMap<String, Vec<String>>,
+    /// 依赖补全模式各自记住的 .var 勾选：游戏路径 -> .var 路径列表。
+    #[serde(default)]
+    pub complete_selections: HashMap<String, Vec<String>>,
+    /// 依赖补全模式各自记住的预设勾选：游戏路径 -> .vap 路径列表。
+    #[serde(default)]
+    pub complete_preset_selections: HashMap<String, Vec<String>>,
+    /// 依赖补全上次使用的下载目录。
+    #[serde(default)]
+    pub complete_download_path: String,
     /// 上次同步算出的依赖包（路径键），重启后继续画粉框。
     #[serde(default)]
     pub sync_deps: HashMap<String, Vec<String>>,
@@ -201,6 +210,9 @@ impl Default for Settings {
             proxy_index: default_proxy_index(),
             selections: HashMap::new(),
             preset_selections: HashMap::new(),
+            complete_selections: HashMap::new(),
+            complete_preset_selections: HashMap::new(),
+            complete_download_path: String::new(),
             sync_deps: HashMap::new(),
             sync_root: String::new(),
             close_after_launch: true,

@@ -106,7 +106,16 @@ fn system_proxy() -> Option<ureq::Proxy> {
 }
 
 /// 为一次请求创建代理和 TLS 都已配置好的客户端。
-fn build_agent(proxy: &ProxyMode, read_timeout: Duration) -> Result<Agent, String> {
+pub(crate) fn build_agent(proxy: &ProxyMode, read_timeout: Duration) -> Result<Agent, String> {
+    build_agent_with_redirects(proxy, read_timeout, 10)
+}
+
+/// 同上，但可指定最大重定向次数；0 表示由调用方自己处理 3xx。
+pub(crate) fn build_agent_with_redirects(
+    proxy: &ProxyMode,
+    read_timeout: Duration,
+    max_redirects: u32,
+) -> Result<Agent, String> {
     let proxy_cfg = match proxy {
         ProxyMode::None => None,
         ProxyMode::System => system_proxy(),
@@ -121,6 +130,7 @@ fn build_agent(proxy: &ProxyMode, read_timeout: Duration) -> Result<Agent, Strin
     let config = Config::builder()
         .proxy(proxy_cfg)
         .http_status_as_error(false)
+        .max_redirects(max_redirects)
         .https_only(true)
         .user_agent(format!("VVR/{}", crate::about::VERSION))
         .tls_config(tls)

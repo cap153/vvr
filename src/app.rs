@@ -12,6 +12,7 @@ use slint::{Model, ModelRc, VecModel};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::cache::{self, UsnCheckpoint};
+use crate::complete::{self, DownloadEvent, DownloadItem, MissingDep, ScanEvent};
 use crate::usn;
 use crate::i18n;
 use crate::library::{self, Library};
@@ -73,6 +74,27 @@ enum ScanScope {
     Root(PathBuf),
 }
 
+#[derive(Default)]
+struct CompleteState {
+    open: bool,
+    /// 0 空闲 / 1 扫描中 / 2 可下载 / 3 下载中 / 4 下载完成 / 5 扫描失败
+    stage: u8,
+    items: Vec<MissingDep>,
+    path: String,
+    path_expanded: HashSet<PathBuf>,
+    scan_rx: Option<Receiver<ScanEvent>>,
+    download_rx: Option<Receiver<DownloadEvent>>,
+    cancel: Option<Arc<AtomicBool>>,
+    scan_done: u32,
+    bytes_done: u64,
+    bytes_total: u64,
+    files_done: u32,
+    files_total: u32,
+    error: String,
+    any_downloaded: bool,
+}
+
+
 /// 规则编辑弹窗的草稿；关闭弹窗后丢弃。
 #[derive(Clone)]
 struct RuleDraft {
@@ -87,6 +109,8 @@ struct RuleDraft {
 }
 
 struct State {
+    /// 预览页模式：0 按需启动 / 1 依赖补全。
+    preview_mode: u8,
     libs: Vec<Library>,
     all: Vec<VarPackage>,
     expanded: HashSet<PathBuf>,
@@ -100,6 +124,8 @@ struct State {
     /// 卡片顺序对应的条目引用（库包用下标，预设用分类/条目下标）。
     visible: Vec<VisibleItem>,
     selection: HashSet<PathBuf>,
+    /// 依赖补全模式自己的勾选，和按需启动互不影响。
+    complete_selection: HashSet<PathBuf>,
     /// 点击同步后算出来的依赖包（按大小写不敏感的路径去重），只用于画粉框。
     dep_paths: HashSet<String>,
     /// 每个「视图 + 页码」的卡片滚动位置，切换目录/预设分类后各自恢复。
@@ -204,6 +230,9 @@ struct State {
     presets: HashMap<String, Vec<PresetItem>>,
     /// 已勾选的预设 `.vap` 路径。
     preset_selection: HashSet<PathBuf>,
+    /// 依赖补全模式自己的预设勾选。
+    complete_preset_selection: HashSet<PathBuf>,
+    complete: CompleteState,
     /// 正在扫的分类：分类 key -> (扫描代, 分类 key, 结果)。
     preset_rx: HashMap<String, Receiver<(u64, String, Vec<PresetItem>)>>,
     /// 换游戏时 +1：迟到的旧结果直接丢掉。
@@ -211,7 +240,8 @@ struct State {
     /// 这批预设属于哪个游戏根目录。
     preset_game: String,
     /// 预设尚未加载时点击勾选，等扫描完成后要应用的批量勾选目标。
-    pending_preset_toggle: Option<(String, bool)>,
+    /// (模式, 分类键, 是否全选)
+    pending_preset_toggle: Option<(u8, String, bool)>,
     /// 侧栏分区标题拖动（只在拖动期间有值）。
     tree_drag: Option<TreeDrag>,
     /// 规则行拖动（只在拖动期间有值）。
@@ -594,6 +624,9 @@ pub fn run() {
     crate::thumbs::set_budget_bytes(cfg.thumb_cache_mb as u64 * 1024 * 1024);
     let initial_selection = load_selection(&cfg);
     let initial_preset_selection = load_preset_selection(&cfg);
+    let initial_complete_selection = load_complete_selection(&cfg);
+    let initial_complete_preset_selection = load_complete_preset_selection(&cfg);
+    let initial_complete_path = cfg.complete_download_path.clone();
     let initial_dep_paths = load_dep_paths(&cfg);
     let initial_page = cfg.last_page.min(2) as i32;
     let initial_dir = PathBuf::from(&cfg.last_dir);
@@ -680,6 +713,7 @@ pub fn run() {
     let app = Rc::new(App {
         ui,
         st: RefCell::new(State {
+            preview_mode: 0,
             libs,
             all: Vec::new(),
             expanded: initial_expanded,
@@ -689,6 +723,7 @@ pub fn run() {
             pending_lib_reveal: None,
             visible: Vec::new(),
             selection: initial_selection,
+            complete_selection: initial_complete_selection,
             dep_paths: initial_dep_paths,
             scroll_memo: HashMap::new(),
             card_page_memo: HashMap::new(),
@@ -773,6 +808,11 @@ pub fn run() {
             group_edit: None,
             presets: HashMap::new(),
             preset_selection: initial_preset_selection,
+            complete_preset_selection: initial_complete_preset_selection,
+            complete: CompleteState {
+                path: initial_complete_path,
+                ..CompleteState::default()
+            },
             preset_rx: HashMap::new(),
             preset_gen: 0,
             preset_game: String::new(),
@@ -1452,6 +1492,35 @@ impl App {
 
         let a = self.clone();
         self.ui.on_sync_links(move || a.sync_links());
+
+        let a = self.clone();
+        self.ui
+            .on_preview_mode_changed(move |mode| a.set_preview_mode(mode));
+
+        let a = self.clone();
+        self.ui.on_complete_deps(move || a.open_complete_dialog());
+
+        let a = self.clone();
+        self.ui.on_complete_close(move || a.close_complete_dialog());
+
+        let a = self.clone();
+        self.ui.on_complete_download(move || a.complete_download());
+
+        let a = self.clone();
+        self.ui.on_complete_rescan(move || a.complete_rescan());
+
+        self.ui.on_complete_browse({
+            let a = self.clone();
+            move || a.complete_browse()
+        });
+
+        let a = self.clone();
+        self.ui
+            .on_complete_path_toggle(move |path| a.complete_toggle_path_node(path.to_string()));
+
+        let a = self.clone();
+        self.ui
+            .on_complete_path_picked(move |path| a.complete_pick_path(path.to_string()));
 
         let a = self.clone();
         self.ui.on_close_after_launch_changed(move |on| {
@@ -2170,6 +2239,507 @@ impl App {
         });
     }
 
+    fn set_preview_mode(self: &Rc<Self>, mode: i32) {
+        let mode = if mode == 1 { 1 } else { 0 };
+        {
+            let mut st = self.st.borrow_mut();
+            if st.preview_mode == mode {
+                return;
+            }
+            st.preview_mode = mode;
+            refresh_tree_checks(&mut st);
+            self.sync_selection_counts(&st);
+        }
+        self.ui.set_preview_mode(mode as i32);
+        self.rebuild_tree();
+        refresh_selected_cards(&mut self.st.borrow_mut());
+    }
+
+    fn choose_complete_path(st: &State) -> String {
+        let current = st.complete.path.trim();
+        if !current.is_empty() && Path::new(current).is_dir() {
+            return current.to_string();
+        }
+        st.libs
+            .iter()
+            .find(|l| l.path.is_dir())
+            .map(|l| l.path.display().to_string())
+            .unwrap_or_default()
+    }
+
+    fn open_complete_dialog(self: &Rc<Self>) {
+        {
+            let mut st = self.st.borrow_mut();
+            let path = Self::choose_complete_path(&st);
+            st.complete.open = true;
+            st.complete.path = path.clone();
+            st.complete.path_expanded.clear();
+            let libs = st.libs.clone();
+            seed_expanded_for_path(&mut st.complete.path_expanded, &libs, Path::new(&path));
+            if st.settings.complete_download_path != path {
+                st.settings.complete_download_path = path;
+                crate::settings::save(&st.settings);
+            }
+        }
+        self.start_complete_scan();
+        self.sync_complete_dialog();
+    }
+
+    fn start_complete_scan(self: &Rc<Self>) {
+        let (seed, proxy, cancel, tx) = {
+            let mut st = self.st.borrow_mut();
+            if let Some(prev) = st.complete.cancel.take() {
+                prev.store(true, Ordering::Release);
+            }
+            let selected = st.complete_selection.clone();
+            let preset_set = st.complete_preset_selection.clone();
+            let preset_deps: Vec<String> = st
+                .presets
+                .values()
+                .flatten()
+                .filter(|item| preset_set.contains(&item.vap))
+                .flat_map(|item| item.deps.iter().cloned())
+                .collect();
+            let libraries: Vec<PathBuf> = st
+                .libs
+                .iter()
+                .filter(|l| l.path.is_dir())
+                .map(|l| l.path.clone())
+                .collect();
+            let seed = complete::build_seed(&selected, &preset_deps, &st.all, &libraries);
+            let proxy = st.settings.proxy_mode();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let (tx, rx) = channel();
+            st.complete.stage = 1;
+            st.complete.items.clear();
+            st.complete.error.clear();
+            st.complete.scan_done = 0;
+            st.complete.bytes_done = 0;
+            st.complete.bytes_total = 0;
+            st.complete.files_done = 0;
+            st.complete.files_total = 0;
+            st.complete.any_downloaded = false;
+            st.complete.download_rx = None;
+            st.complete.scan_rx = Some(rx);
+            st.complete.cancel = Some(cancel.clone());
+            (seed, proxy, cancel, tx)
+        };
+        std::thread::spawn(move || {
+            complete::scan(seed, proxy, cancel, tx);
+        });
+    }
+
+    fn close_complete_dialog(self: &Rc<Self>) {
+        {
+            let mut st = self.st.borrow_mut();
+            if let Some(cancel) = st.complete.cancel.take() {
+                cancel.store(true, Ordering::Release);
+            }
+            st.complete.scan_rx = None;
+            st.complete.download_rx = None;
+            st.complete.open = false;
+            st.complete.stage = 0;
+            st.complete.items.clear();
+            st.complete.error.clear();
+            st.complete.path_expanded.clear();
+            st.complete.scan_done = 0;
+            st.complete.bytes_done = 0;
+            st.complete.bytes_total = 0;
+            st.complete.files_done = 0;
+            st.complete.files_total = 0;
+            st.complete.any_downloaded = false;
+        }
+        self.sync_complete_dialog();
+    }
+
+    fn complete_rescan(self: &Rc<Self>) {
+        let busy = {
+            let st = self.st.borrow();
+            st.complete.stage == 1 || st.complete.stage == 3
+        };
+        if busy {
+            return;
+        }
+        self.start_complete_scan();
+        self.sync_complete_dialog();
+    }
+
+    fn complete_toggle_path_node(self: &Rc<Self>, path: String) {
+        let mut st = self.st.borrow_mut();
+        if st.complete.stage == 1 || st.complete.stage == 3 {
+            return;
+        }
+        let path = PathBuf::from(path);
+        if !st.complete.path_expanded.remove(&path) {
+            st.complete.path_expanded.insert(path);
+        }
+        drop(st);
+        self.sync_complete_path_tree();
+    }
+
+    fn complete_pick_path(self: &Rc<Self>, path: String) {
+        {
+            let mut st = self.st.borrow_mut();
+            if st.complete.stage == 1 || st.complete.stage == 3 {
+                return;
+            }
+            st.complete.path = path.clone();
+            let libs = st.libs.clone();
+            seed_expanded_for_path(&mut st.complete.path_expanded, &libs, Path::new(&path));
+            st.settings.complete_download_path = path;
+            crate::settings::save(&st.settings);
+        }
+        self.sync_complete_path_tree();
+    }
+
+    fn complete_browse(self: &Rc<Self>) {
+        let (start, busy) = {
+            let st = self.st.borrow();
+            let busy = st.complete.stage == 1 || st.complete.stage == 3;
+            let current = PathBuf::from(st.complete.path.as_str());
+            let start = if current.is_dir() {
+                current
+            } else {
+                st.libs
+                    .iter()
+                    .find(|l| l.path.is_dir())
+                    .map(|l| l.path.clone())
+                    .unwrap_or_default()
+            };
+            (start, busy)
+        };
+        if busy {
+            return;
+        }
+        let title = self.ui.global::<I18n>().get_complete_pick_path();
+        if let Some(dir) = rfd::FileDialog::new()
+            .set_title(title.as_str())
+            .set_directory(&start)
+            .pick_folder()
+        {
+            self.complete_pick_path(dir.display().to_string());
+        }
+    }
+
+    fn complete_download(self: &Rc<Self>) {
+        let (items, dir, proxy, cancel, tx, reset_rows) = {
+            let mut st = self.st.borrow_mut();
+            if st.complete.stage == 1 || st.complete.stage == 3 {
+                return;
+            }
+            let path = st.complete.path.trim().to_string();
+            if path.is_empty() {
+                return;
+            }
+            let items: Vec<DownloadItem> = st
+                .complete
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| {
+                    item.status == complete::STATUS_DOWNLOADABLE
+                        || item.status == complete::STATUS_FAILED
+                })
+                .map(|(index, item)| DownloadItem {
+                    index,
+                    download_url: item.download_url.clone(),
+                    filename: item.filename.clone(),
+                    size: item.size,
+                })
+                .collect();
+            if items.is_empty() {
+                return;
+            }
+            let mut reset_rows = Vec::new();
+            for (index, item) in st.complete.items.iter_mut().enumerate() {
+                if item.status == complete::STATUS_FAILED {
+                    item.status = complete::STATUS_DOWNLOADABLE;
+                    item.error.clear();
+                    reset_rows.push(index);
+                }
+            }
+            if let Some(prev) = st.complete.cancel.take() {
+                prev.store(true, Ordering::Release);
+            }
+            let cancel = Arc::new(AtomicBool::new(false));
+            let (tx, rx) = channel();
+            st.complete.scan_rx = None;
+            st.complete.download_rx = Some(rx);
+            st.complete.cancel = Some(cancel.clone());
+            st.complete.stage = 3;
+            st.complete.error.clear();
+            st.complete.scan_done = 0;
+            st.complete.bytes_done = 0;
+            st.complete.bytes_total = items.iter().map(|i| i.size).sum();
+            st.complete.files_done = 0;
+            st.complete.files_total = items.len() as u32;
+            let proxy = st.settings.proxy_mode();
+            (items, PathBuf::from(path), proxy, cancel, tx, reset_rows)
+        };
+        std::thread::spawn(move || {
+            complete::download_all(items, dir, proxy, cancel, tx);
+        });
+        for index in reset_rows {
+            self.update_complete_row(index);
+        }
+        self.sync_complete_progress();
+    }
+
+    fn update_complete_row(&self, index: usize) {
+        let row = {
+            let st = self.st.borrow();
+            let Some(item) = st.complete.items.get(index) else {
+                return;
+            };
+            complete_row(item)
+        };
+        let model = self.ui.get_complete_items();
+        if index < model.row_count() {
+            model.set_row_data(index, row);
+        }
+    }
+
+    fn sync_complete_dialog(&self) {
+        {
+            let st = self.st.borrow();
+            let c = &st.complete;
+            let downloadable = c
+                .items
+                .iter()
+                .filter(|item| item.status != complete::STATUS_UNAVAILABLE)
+                .count() as i32;
+            let downloaded_count = c
+                .items
+                .iter()
+                .filter(|item| item.status == complete::STATUS_DOWNLOADED)
+                .count() as i32;
+            let failed_count = c
+                .items
+                .iter()
+                .filter(|item| item.status == complete::STATUS_FAILED)
+                .count() as i32;
+            let items: Vec<MissingDepRow> = c.items.iter().map(complete_row).collect();
+            let size: u64 = c
+                .items
+                .iter()
+                .filter(|item| item.status != complete::STATUS_UNAVAILABLE)
+                .map(|item| item.size)
+                .sum();
+            let path_tree = if c.open {
+                library_path_rows(&st, &c.path, &c.path_expanded)
+            } else {
+                Vec::new()
+            };
+            self.ui.set_complete_open(c.open);
+            self.ui
+                .set_complete_items(ModelRc::from(Rc::new(VecModel::from(items))));
+            self.ui
+                .set_complete_path_tree(ModelRc::from(Rc::new(VecModel::from(path_tree))));
+            self.ui.set_complete_path(c.path.clone().into());
+            self.ui.set_complete_error_text(c.error.clone().into());
+            self.ui.set_complete_missing_count(c.items.len() as i32);
+            self.ui.set_complete_downloadable_count(downloadable);
+            self.ui.set_complete_downloaded_count(downloaded_count);
+            self.ui.set_complete_failed_count(failed_count);
+            self.ui.set_complete_size_text(
+                if downloadable > 0 {
+                    var_pkg::human_size(size)
+                } else {
+                    String::new()
+                }
+                .into(),
+            );
+            self.ui.set_complete_scan_done(c.scan_done as i32);
+            self.ui.set_complete_stage(c.stage as i32);
+            self.ui.set_complete_files_done(c.files_done as i32);
+            self.ui.set_complete_files_total(c.files_total as i32);
+            self.ui
+                .set_complete_bytes_done(var_pkg::human_size(c.bytes_done).into());
+            self.ui
+                .set_complete_bytes_total(var_pkg::human_size(c.bytes_total).into());
+        }
+    }
+
+    fn sync_complete_path_tree(&self) {
+        let (path, tree) = {
+            let st = self.st.borrow();
+            let tree = if st.complete.open {
+                library_path_rows(&st, &st.complete.path, &st.complete.path_expanded)
+            } else {
+                Vec::new()
+            };
+            (st.complete.path.clone(), tree)
+        };
+        self.ui.set_complete_path(path.into());
+        self.ui
+            .set_complete_path_tree(ModelRc::from(Rc::new(VecModel::from(tree))));
+    }
+
+    fn sync_complete_progress(&self) {
+        let (stage, scan_done, files_done, files_total, bytes_done, bytes_total) = {
+            let st = self.st.borrow();
+            let c = &st.complete;
+            (
+                c.stage as i32,
+                c.scan_done as i32,
+                c.files_done as i32,
+                c.files_total as i32,
+                var_pkg::human_size(c.bytes_done),
+                var_pkg::human_size(c.bytes_total),
+            )
+        };
+        self.ui.set_complete_stage(stage);
+        self.ui.set_complete_scan_done(scan_done);
+        self.ui.set_complete_files_done(files_done);
+        self.ui.set_complete_files_total(files_total);
+        self.ui.set_complete_bytes_done(bytes_done.into());
+        self.ui.set_complete_bytes_total(bytes_total.into());
+    }
+
+    fn poll_complete(self: &Rc<Self>) {
+        let mut need_sync = false;
+        let mut need_progress = false;
+        let mut refresh_scan = false;
+        let mut changed_rows = Vec::new();
+        {
+            let mut st = self.st.borrow_mut();
+            if !st.complete.open {
+                return;
+            }
+            let mut scan_events = Vec::new();
+            let mut scan_closed = false;
+            if let Some(rx) = st.complete.scan_rx.as_ref() {
+                loop {
+                    match rx.try_recv() {
+                        Ok(ev) => scan_events.push(ev),
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            scan_closed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if scan_closed {
+                st.complete.scan_rx = None;
+                st.complete.cancel = None;
+                if st.complete.stage == 1 {
+                    st.complete.stage = 5;
+                    need_sync = true;
+                }
+            }
+            for ev in scan_events {
+                match ev {
+                    ScanEvent::Progress { done } => {
+                        st.complete.scan_done = done;
+                        need_progress = true;
+                    }
+                    ScanEvent::Done(items) => {
+                        st.complete.items = items;
+                        st.complete.stage = 2;
+                        st.complete.scan_rx = None;
+                        st.complete.cancel = None;
+                        need_sync = true;
+                    }
+                    ScanEvent::Failed(err) => {
+                        st.complete.stage = 5;
+                        st.complete.error = err;
+                        st.complete.scan_rx = None;
+                        st.complete.cancel = None;
+                        need_sync = true;
+                    }
+                }
+            }
+            let mut dl_events = Vec::new();
+            let mut dl_closed = false;
+            if let Some(rx) = st.complete.download_rx.as_ref() {
+                loop {
+                    match rx.try_recv() {
+                        Ok(ev) => dl_events.push(ev),
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            dl_closed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if dl_closed {
+                st.complete.download_rx = None;
+                st.complete.cancel = None;
+                if st.complete.stage == 3 {
+                    st.complete.stage = 4;
+                    need_sync = true;
+                }
+            }
+            for ev in dl_events {
+                match ev {
+                    DownloadEvent::Started { index } => {
+                        if let Some(item) = st.complete.items.get_mut(index) {
+                            item.status = complete::STATUS_DOWNLOADING;
+                            item.error.clear();
+                            changed_rows.push(index);
+                        }
+                    }
+                    DownloadEvent::Progress {
+                        done,
+                        total,
+                        files_done,
+                        files_total,
+                    } => {
+                        st.complete.bytes_done = done;
+                        st.complete.bytes_total = total;
+                        st.complete.files_done = files_done;
+                        st.complete.files_total = files_total;
+                        need_progress = true;
+                    }
+                    DownloadEvent::Finished { index, error } => {
+                        if let Some(item) = st.complete.items.get_mut(index) {
+                            match error {
+                                Some(err) => {
+                                    item.status = complete::STATUS_FAILED;
+                                    item.error = err;
+                                }
+                                None => {
+                                    item.status = complete::STATUS_DOWNLOADED;
+                                    item.error.clear();
+                                    st.complete.any_downloaded = true;
+                                }
+                            }
+                            changed_rows.push(index);
+                        }
+                    }
+                    DownloadEvent::Done { ok } => {
+                        st.complete.stage = 4;
+                        st.complete.download_rx = None;
+                        st.complete.cancel = None;
+                        if ok > 0 || st.complete.any_downloaded {
+                            refresh_scan = true;
+                        }
+                        st.complete.any_downloaded = false;
+                        need_sync = true;
+                    }
+                }
+            }
+        }
+        if need_sync {
+            self.sync_complete_dialog();
+        } else {
+            let mut seen_rows = HashSet::new();
+            for index in changed_rows {
+                if seen_rows.insert(index) {
+                    self.update_complete_row(index);
+                }
+            }
+            if need_progress {
+                self.sync_complete_progress();
+            }
+        }
+        if refresh_scan {
+            self.start_scan_all(false);
+        }
+    }
+
     fn sync_links(self: &Rc<Self>) {
         if SYNCING.swap(true, Ordering::SeqCst) {
             return;
@@ -2309,8 +2879,9 @@ impl App {
             // 把滚动位置夹回顶部，用户点一次同步就丢掉浏览位置。
             let st = self.st.borrow_mut();
             let offset = st.card_page * st.settings.page_size as usize;
+            let show_dep = st.preview_mode == 0;
             for i in 0..st.cards.row_count() {
-                let dep = {
+                let dep = show_dep && {
                     let Some(&item) = st.visible.get(offset + i) else {
                         break;
                     };
@@ -2326,38 +2897,44 @@ impl App {
         }
     }
 
-    /// 勾选变了：粉框立即失效，等下次同步再重新算。
+    /// 勾选变了：同步模式粉框立即失效，等下次同步再重新算。
     fn selection_changed(self: &Rc<Self>, st: &mut State) {
-        st.selection_gen = st.selection_gen.wrapping_add(1);
-        refresh_tree_checks(st);
-        if !st.dep_paths.is_empty() {
-            st.dep_paths.clear();
-            for i in 0..st.cards.row_count() {
-                if let Some(mut card) = st.cards.row_data(i)
-                    && card.dependency
-                {
-                    card.dependency = false;
-                    st.cards.set_row_data(i, card);
+        if st.preview_mode == 0 {
+            st.selection_gen = st.selection_gen.wrapping_add(1);
+            if !st.dep_paths.is_empty() {
+                st.dep_paths.clear();
+                for i in 0..st.cards.row_count() {
+                    if let Some(mut card) = st.cards.row_data(i)
+                        && card.dependency
+                    {
+                        card.dependency = false;
+                        st.cards.set_row_data(i, card);
+                    }
                 }
             }
         }
+        refresh_tree_checks(st);
         self.sync_selection_counts(st);
     }
 
-    /// 底栏计数：勾选的 VAR / 额外粉色依赖 / 勾选的预设。
+    /// 底栏计数：当前模式勾选的 VAR / 额外粉色依赖 / 勾选的预设。
     fn sync_selection_counts(&self, st: &State) {
-        let selected_keys: HashSet<String> = st
-            .selection
+        let vars = mode_vars(st);
+        let presets = mode_presets(st);
+        let selected_keys: HashSet<String> = vars
             .iter()
             .map(|p| crate::deps::path_key(p))
             .collect();
-        let var_count = st.selection.len() as i32;
-        let preset_count = st.preset_selection.len() as i32;
-        let dep_extra = st
-            .dep_paths
-            .iter()
-            .filter(|key| !selected_keys.contains(*key))
-            .count() as i32;
+        let var_count = vars.len() as i32;
+        let preset_count = presets.len() as i32;
+        let dep_extra = if st.preview_mode == 0 {
+            st.dep_paths
+                .iter()
+                .filter(|key| !selected_keys.contains(*key))
+                .count() as i32
+        } else {
+            0
+        };
         self.ui.set_var_selected_count(var_count);
         self.ui.set_dep_extra_count(dep_extra);
         self.ui.set_preset_selected_count(preset_count);
@@ -3113,19 +3690,35 @@ impl App {
         st.all.sort_by(|a, b| a.path.cmp(&b.path));
 
         let known: HashSet<String> = st.all.iter().map(|p| path_key(&p.path)).collect();
-        let before = st.selection.len();
-        st.selection.retain(|p| known.contains(&path_key(p)));
-        let dropped_selection = st.selection.len() != before;
+        let (dropped_selection, dropped_complete) =
+            prune_selection_sets(&mut st, &known);
+        let dropped_any = dropped_selection || dropped_complete;
         // 包被删掉后，上次同步记下的粉框也要跟着失效。
         let deps_before = st.dep_paths.len();
         st.dep_paths.retain(|k| known.contains(k));
         let dropped_deps = st.dep_paths.len() != deps_before;
 
-        if dropped_selection {
-            self.selection_changed(&mut st);
-            forget_dep_paths(&mut st);
-            remember_selection(&mut st);
-        } else if dropped_deps {
+        if dropped_any {
+            if (dropped_selection && st.preview_mode == 0)
+                || (dropped_complete && st.preview_mode == 1)
+            {
+                self.selection_changed(&mut st);
+            } else {
+                refresh_tree_checks(&mut st);
+            }
+            if dropped_selection {
+                if st.preview_mode != 0 {
+                    st.selection_gen = st.selection_gen.wrapping_add(1);
+                }
+                forget_sync_dep_paths(&mut st);
+                write_vars_for_mode(&mut st, 0);
+            }
+            if dropped_complete {
+                write_vars_for_mode(&mut st, 1);
+            }
+            crate::settings::save(&st.settings);
+        }
+        if dropped_deps && !dropped_selection {
             remember_dep_paths(&mut st);
         }
         if st.search_active {
@@ -3283,6 +3876,7 @@ impl App {
         self.poll_pending_lib_scroll();
         self.poll_pending_settings_scroll();
         self.poll_watch();
+        self.poll_complete();
 
         let mut thumb_usage = None;
         let mut thumb_cleared = None;
@@ -3409,13 +4003,35 @@ impl App {
                         let dir = presets::category_dir(&root, cat);
                         let known: HashSet<PathBuf> =
                             items.iter().map(|p| p.vap.clone()).collect();
-                        let before = st.preset_selection.len();
-                        st.preset_selection
-                            .retain(|p| !under(p, &dir) || known.contains(p));
-                        if st.preset_selection.len() != before {
-                            remember_preset_selection(&mut st);
-                            selected_count =
-                                Some(st.selection.len() + st.preset_selection.len());
+                        let mut pruned = false;
+                        let mut sync_pruned = false;
+                        for mode in [0u8, 1] {
+                            let changed = {
+                                let set = if mode == 0 {
+                                    &mut st.preset_selection
+                                } else {
+                                    &mut st.complete_preset_selection
+                                };
+                                let before = set.len();
+                                set.retain(|p| !under(p, &dir) || known.contains(p));
+                                set.len() != before
+                            };
+                            if changed {
+                                if mode == 0 {
+                                    sync_pruned = true;
+                                }
+                                write_presets_for_mode(&mut st, mode);
+                                pruned = true;
+                            }
+                        }
+                        if sync_pruned {
+                            st.selection_gen = st.selection_gen.wrapping_add(1);
+                            forget_sync_dep_paths(&mut st);
+                        }
+                        if pruned {
+                            refresh_tree_checks(&mut st);
+                            crate::settings::save(&st.settings);
+                            selected_count = Some(selected_total(&st));
                         }
                     }
                     updated_keys.push(key.clone());
@@ -3423,7 +4039,7 @@ impl App {
                     updated = true;
                 }
                 if updated
-                    && let Some((key, target)) = st.pending_preset_toggle.clone()
+                    && let Some((mode, key, target)) = st.pending_preset_toggle.clone()
                 {
                     let ready = if key == ALL_PRESETS {
                         presets::CATEGORIES
@@ -3443,19 +4059,28 @@ impl App {
                                 .unwrap_or_default()
                         };
                         if !paths.is_empty() {
-                            for path in paths {
-                                if target {
-                                    st.preset_selection.insert(path);
+                            {
+                                let set = if mode == 0 {
+                                    &mut st.preset_selection
                                 } else {
-                                    st.preset_selection.remove(&path);
+                                    &mut st.complete_preset_selection
+                                };
+                                for path in paths {
+                                    if target {
+                                        set.insert(path);
+                                    } else {
+                                        set.remove(&path);
+                                    }
                                 }
                             }
-                            self.selection_changed(&mut st);
-                            forget_dep_paths(&mut st);
-                            remember_preset_selection(&mut st);
+                            if mode == st.preview_mode {
+                                self.selection_changed(&mut st);
+                                forget_dep_paths(&mut st);
+                            }
+                            write_presets_for_mode(&mut st, mode);
+                            crate::settings::save(&st.settings);
                             refresh_selected_cards(&mut st);
-                            selected_count =
-                                Some(st.selection.len() + st.preset_selection.len());
+                            selected_count = Some(selected_total(&st));
                         }
                     }
                 }
@@ -3598,9 +4223,8 @@ impl App {
 
             // 全量扫描会丢掉已删除的包，勾选也要跟着失效，否则同步会一直带着幽灵路径。
             let known: HashSet<String> = st.all.iter().map(|p| path_key(&p.path)).collect();
-            let before = st.selection.len();
-            st.selection.retain(|p| known.contains(&path_key(p)));
-            let dropped = st.selection.len() != before;
+            let (dropped_sync, dropped_complete) =
+                prune_selection_sets(&mut st, &known);
             // 包被删掉后，上次同步记下的粉框也要跟着失效。
             let deps_before = st.dep_paths.len();
             st.dep_paths.retain(|k| known.contains(k));
@@ -3611,15 +4235,39 @@ impl App {
                 let ok = st.libs.iter().any(|l| under(&st.selected_dir, &l.path));
                 if !ok {
                     st.selected_dir.clear();
-                    st.selection.clear();
                     cleared_dir = true;
                 }
             }
-            if dropped || cleared_dir {
-                self.selection_changed(&mut st);
-                forget_dep_paths(&mut st);
-                remember_selection(&mut st);
-            } else if dropped_deps {
+            let mut dropped = dropped_sync;
+            let mut dropped_any_complete = dropped_complete;
+            if cleared_dir {
+                st.selection.clear();
+                st.complete_selection.clear();
+                dropped = true;
+                dropped_any_complete = true;
+            }
+            let dropped_any = dropped || dropped_any_complete;
+            if dropped_any {
+                if (dropped && st.preview_mode == 0)
+                    || (dropped_any_complete && st.preview_mode == 1)
+                {
+                    self.selection_changed(&mut st);
+                } else {
+                    refresh_tree_checks(&mut st);
+                }
+                if dropped {
+                    if st.preview_mode != 0 {
+                        st.selection_gen = st.selection_gen.wrapping_add(1);
+                    }
+                    forget_sync_dep_paths(&mut st);
+                    write_vars_for_mode(&mut st, 0);
+                }
+                if dropped_any_complete {
+                    write_vars_for_mode(&mut st, 1);
+                }
+                crate::settings::save(&st.settings);
+            }
+            if dropped_deps && !dropped {
                 remember_dep_paths(&mut st);
             }
             if st.search_active {
@@ -3680,9 +4328,8 @@ impl App {
             st.scan_scope = None;
 
             let known: HashSet<String> = st.all.iter().map(|p| path_key(&p.path)).collect();
-            let before = st.selection.len();
-            st.selection.retain(|p| known.contains(&path_key(p)));
-            let dropped = st.selection.len() != before;
+            let (dropped_sync, dropped_complete) =
+                prune_selection_sets(&mut st, &known);
             let deps_before = st.dep_paths.len();
             st.dep_paths.retain(|k| known.contains(k));
             let dropped_deps = st.dep_paths.len() != deps_before;
@@ -3692,15 +4339,39 @@ impl App {
                 let ok = st.libs.iter().any(|l| under(&st.selected_dir, &l.path));
                 if !ok {
                     st.selected_dir.clear();
-                    st.selection.clear();
                     cleared_dir = true;
                 }
             }
-            if dropped || cleared_dir {
-                self.selection_changed(&mut st);
-                forget_dep_paths(&mut st);
-                remember_selection(&mut st);
-            } else if dropped_deps {
+            let mut dropped = dropped_sync;
+            let mut dropped_any_complete = dropped_complete;
+            if cleared_dir {
+                st.selection.clear();
+                st.complete_selection.clear();
+                dropped = true;
+                dropped_any_complete = true;
+            }
+            let dropped_any = dropped || dropped_any_complete;
+            if dropped_any {
+                if (dropped && st.preview_mode == 0)
+                    || (dropped_any_complete && st.preview_mode == 1)
+                {
+                    self.selection_changed(&mut st);
+                } else {
+                    refresh_tree_checks(&mut st);
+                }
+                if dropped {
+                    if st.preview_mode != 0 {
+                        st.selection_gen = st.selection_gen.wrapping_add(1);
+                    }
+                    forget_sync_dep_paths(&mut st);
+                    write_vars_for_mode(&mut st, 0);
+                }
+                if dropped_any_complete {
+                    write_vars_for_mode(&mut st, 1);
+                }
+                crate::settings::save(&st.settings);
+            }
+            if dropped_deps && !dropped {
                 remember_dep_paths(&mut st);
             }
             if st.search_active {
@@ -3977,7 +4648,7 @@ impl App {
             selected,
             selected_lib,
             select_within_lib: true,
-            selection: &st.selection,
+            selection: mode_vars(&st),
         };
         for key in &st.settings.preview_sections {
             let (label, expanded) = match key.as_str() {
@@ -4010,7 +4681,7 @@ impl App {
                 let selected_count = st
                     .all
                     .iter()
-                    .filter(|p| st.selection.contains(&p.path))
+                    .filter(|p| mode_vars(&st).contains(&p.path))
                     .count() as i32;
                 let check_state = if selected_count == 0 {
                     0
@@ -4059,7 +4730,7 @@ impl App {
                 let count = all_items.len() as i32;
                 let selected_count = all_items
                     .iter()
-                    .filter(|p| st.preset_selection.contains(&p.vap))
+                    .filter(|p| mode_presets(&st).contains(&p.vap))
                     .count() as i32;
                 let check_state = if selected_count == 0 {
                     0
@@ -4092,7 +4763,7 @@ impl App {
                     let count = items.len() as i32;
                     let selected_count = items
                         .iter()
-                        .filter(|p| st.preset_selection.contains(&p.vap))
+                        .filter(|p| mode_presets(&st).contains(&p.vap))
                         .count() as i32;
                     let check_state = if selected_count == 0 {
                         0
@@ -4145,7 +4816,7 @@ impl App {
                 let count = all_paths.len() as i32;
                 let selected_count = all_paths
                     .iter()
-                    .filter(|p| st.selection.contains(*p))
+                    .filter(|p| mode_vars(&st).contains(*p))
                     .count() as i32;
                 let check_state = if selected_count == 0 {
                     0
@@ -4184,7 +4855,7 @@ impl App {
                     let count = matched.len() as i32;
                     let selected_count = matched
                         .iter()
-                        .filter(|p| st.selection.contains(*p))
+                        .filter(|p| mode_vars(&st).contains(*p))
                         .count() as i32;
                     let check_state = if selected_count == 0 {
                         0
@@ -4301,6 +4972,7 @@ impl App {
 
     fn rebuild_package_cards(self: &Rc<Self>, filter: impl Fn(&VarPackage) -> bool) {
         let mut st = self.st.borrow_mut();
+        let mode = st.preview_mode;
         st.key_index.clear();
 
         let all = std::mem::take(&mut st.all);
@@ -4342,8 +5014,9 @@ impl App {
                 version: version_text(&p.version).into(),
                 kind: p.kind.index(),
                 badge_color: slint::Color::from_rgb_u8(r, g, b),
-                selected: st.selection.contains(&p.path),
-                dependency: st.dep_paths.contains(&crate::deps::path_key(&p.path)),
+                selected: vars_for_mode(&st, mode).contains(&p.path),
+                dependency: mode == 0
+                    && st.dep_paths.contains(&crate::deps::path_key(&p.path)),
                 has_preview: has,
                 image: cached.unwrap_or_default(),
                 size_text: var_pkg::human_size(p.size).into(),
@@ -4372,7 +5045,8 @@ impl App {
         st.cards.set_vec(cards);
         st.cards_dirty = false;
         st.all = all;
-        let selected = st.selection.len() + st.preset_selection.len();
+        let selected =
+            vars_for_mode(&st, mode).len() + presets_for_mode(&st, mode).len();
         let page_index = st.card_page + 1;
         drop(st);
 
@@ -4393,6 +5067,7 @@ impl App {
     /// 预设卡片：复用库卡片的尺寸与排版，显示分类标签、名字和依赖数。
     fn rebuild_preset_cards(self: &Rc<Self>) {
         let mut st = self.st.borrow_mut();
+        let mode = st.preview_mode;
         st.key_index.clear();
 
         let all = st.preset_cat.as_deref() == Some(ALL_PRESETS);
@@ -4474,7 +5149,7 @@ impl App {
                 version: "".into(),
                 kind: 0,
                 badge_color: slint::Color::from_rgb_u8(r, g, b),
-                selected: st.preset_selection.contains(&p.vap),
+                selected: presets_for_mode(&st, mode).contains(&p.vap),
                 dependency: false,
                 has_preview: has,
                 image: cached.unwrap_or_default(),
@@ -4501,7 +5176,8 @@ impl App {
             }
         }
 
-        let selected = st.selection.len() + st.preset_selection.len();
+        let selected =
+            vars_for_mode(&st, mode).len() + presets_for_mode(&st, mode).len();
         let page_index = st.card_page + 1;
         st.cards.set_vec(cards);
         st.cards_dirty = false;
@@ -4652,6 +5328,7 @@ impl App {
 
     fn rebuild_search_cards(self: &Rc<Self>) {
         let mut st = self.st.borrow_mut();
+        let mode = st.preview_mode;
         st.key_index.clear();
         let preset_mode = st.preset_cat.is_some();
         let hl_query = search_terms(&st.search_text).join(" ");
@@ -4716,7 +5393,7 @@ impl App {
                         version: "".into(),
                         kind: 0,
                         badge_color: slint::Color::from_rgb_u8(r, g, b),
-                        selected: st.preset_selection.contains(&item.vap),
+                        selected: presets_for_mode(&st, mode).contains(&item.vap),
                         dependency: false,
                         has_preview: has,
                         image: cached.unwrap_or_default(),
@@ -4786,8 +5463,9 @@ impl App {
                         version: version_text(&p.version).into(),
                         kind: p.kind.index(),
                         badge_color: slint::Color::from_rgb_u8(r, g, b),
-                        selected: st.selection.contains(&p.path),
-                        dependency: st.dep_paths.contains(&crate::deps::path_key(&p.path)),
+                        selected: vars_for_mode(&st, mode).contains(&p.path),
+                        dependency: mode == 0
+                            && st.dep_paths.contains(&crate::deps::path_key(&p.path)),
                         has_preview: has,
                         image: cached.unwrap_or_default(),
                         size_text: var_pkg::human_size(p.size).into(),
@@ -4816,7 +5494,8 @@ impl App {
             }
         }
 
-        let selected = st.selection.len() + st.preset_selection.len();
+        let selected =
+            vars_for_mode(&st, mode).len() + presets_for_mode(&st, mode).len();
         let page_index = st.card_page + 1;
         st.visible = st.search_hits.clone();
         st.cards.set_vec(cards);
@@ -5220,18 +5899,31 @@ impl App {
             .row_data(idx)
             .map(|card| card.preset)
             .unwrap_or_else(|| st.preset_cat.is_some());
+        let mode = st.preview_mode;
         let selected = if preset {
-            if st.preset_selection.remove(&path) {
+            let set = if mode == 0 {
+                &mut st.preset_selection
+            } else {
+                &mut st.complete_preset_selection
+            };
+            if set.remove(&path) {
                 false
             } else {
-                st.preset_selection.insert(path);
+                set.insert(path);
                 true
             }
-        } else if st.selection.remove(&path) {
-            false
         } else {
-            st.selection.insert(path);
-            true
+            let set = if mode == 0 {
+                &mut st.selection
+            } else {
+                &mut st.complete_selection
+            };
+            if set.remove(&path) {
+                false
+            } else {
+                set.insert(path);
+                true
+            }
         };
         self.selection_changed(&mut st);
         forget_dep_paths(&mut st);
@@ -5239,8 +5931,8 @@ impl App {
             card.selected = selected;
             st.cards.set_row_data(idx, card);
         }
-        self.ui
-            .set_selected_count((st.selection.len() + st.preset_selection.len()) as i32);
+        let total = selected_total(&st) as i32;
+        self.ui.set_selected_count(total);
         if preset {
             remember_preset_selection(&mut st);
         } else {
@@ -5259,12 +5951,15 @@ impl App {
             }
             let count = {
                 let mut st = self.st.borrow_mut();
-                toggle_all_paths(&mut st.selection, &paths);
+                {
+                    let set = mode_vars_mut(&mut st);
+                    toggle_all_paths(set, &paths);
+                }
                 self.selection_changed(&mut st);
                 forget_dep_paths(&mut st);
                 remember_selection(&mut st);
                 refresh_selected_cards(&mut st);
-                st.selection.len() + st.preset_selection.len()
+                selected_total(&st)
             };
             self.ui.set_selected_count(count as i32);
             return;
@@ -5286,12 +5981,15 @@ impl App {
             }
             let count = {
                 let mut st = self.st.borrow_mut();
-                toggle_all_paths(&mut st.selection, &paths);
+                {
+                    let set = mode_vars_mut(&mut st);
+                    toggle_all_paths(set, &paths);
+                }
                 self.selection_changed(&mut st);
                 forget_dep_paths(&mut st);
                 remember_selection(&mut st);
                 refresh_selected_cards(&mut st);
-                st.selection.len() + st.preset_selection.len()
+                selected_total(&st)
             };
             self.ui.set_selected_count(count as i32);
             return;
@@ -5306,12 +6004,15 @@ impl App {
             }
             let count = {
                 let mut st = self.st.borrow_mut();
-                toggle_all_paths(&mut st.selection, &paths);
+                {
+                    let set = mode_vars_mut(&mut st);
+                    toggle_all_paths(set, &paths);
+                }
                 self.selection_changed(&mut st);
                 forget_dep_paths(&mut st);
                 remember_selection(&mut st);
                 refresh_selected_cards(&mut st);
-                st.selection.len() + st.preset_selection.len()
+                selected_total(&st)
             };
             self.ui.set_selected_count(count as i32);
             return;
@@ -5320,6 +6021,7 @@ impl App {
             let key = key.to_string();
             let count = {
                 let mut st = self.st.borrow_mut();
+                let mode = st.preview_mode;
                 let ready = if key == ALL_PRESETS {
                     presets::CATEGORIES
                         .iter()
@@ -5331,23 +6033,25 @@ impl App {
                     if st.settings.selected_game().is_none() {
                         return;
                     }
-                    let all_selected = if key == ALL_PRESETS {
-                        let mut any = false;
-                        let mut all = true;
-                        for p in st.presets.values().flatten() {
-                            any = true;
-                            if !st.preset_selection.contains(&p.vap) {
-                                all = false;
-                                break;
+                    let all_selected = {
+                        let sel = mode_presets(&st);
+                        if key == ALL_PRESETS {
+                            let mut any = false;
+                            let mut all = true;
+                            for p in st.presets.values().flatten() {
+                                any = true;
+                                if !sel.contains(&p.vap) {
+                                    all = false;
+                                    break;
+                                }
                             }
+                            any && all
+                        } else {
+                            let items = st.presets.get(&key).map(Vec::as_slice).unwrap_or(&[]);
+                            !items.is_empty() && items.iter().all(|p| sel.contains(&p.vap))
                         }
-                        any && all
-                    } else {
-                        let items = st.presets.get(&key).map(Vec::as_slice).unwrap_or(&[]);
-                        !items.is_empty()
-                            && items.iter().all(|p| st.preset_selection.contains(&p.vap))
                     };
-                    st.pending_preset_toggle = Some((key.clone(), !all_selected));
+                    st.pending_preset_toggle = Some((mode, key.clone(), !all_selected));
                     drop(st);
                     if key == ALL_PRESETS {
                         self.scan_all_presets();
@@ -5365,19 +6069,25 @@ impl App {
                 if items.is_empty() {
                     return;
                 }
-                let all_selected = items.iter().all(|p| st.preset_selection.contains(&p.vap));
-                for p in &items {
-                    if all_selected {
-                        st.preset_selection.remove(&p.vap);
-                    } else {
-                        st.preset_selection.insert(p.vap.clone());
+                let all_selected = {
+                    let sel = mode_presets(&st);
+                    items.iter().all(|p| sel.contains(&p.vap))
+                };
+                {
+                    let set = mode_presets_mut(&mut st);
+                    for p in &items {
+                        if all_selected {
+                            set.remove(&p.vap);
+                        } else {
+                            set.insert(p.vap.clone());
+                        }
                     }
                 }
                 self.selection_changed(&mut st);
                 forget_dep_paths(&mut st);
                 remember_preset_selection(&mut st);
                 refresh_selected_cards(&mut st);
-                st.selection.len() + st.preset_selection.len()
+                selected_total(&st)
             };
             self.ui.set_selected_count(count as i32);
             return;
@@ -5394,21 +6104,27 @@ impl App {
             if paths.is_empty() {
                 return;
             }
-            let all_selected = paths.iter().all(|p| st.selection.contains(p));
-            if all_selected {
-                for p in paths {
-                    st.selection.remove(&p);
-                }
-            } else {
-                for p in paths {
-                    st.selection.insert(p);
+            let all_selected = {
+                let set = mode_vars_mut(&mut st);
+                paths.iter().all(|p| set.contains(p))
+            };
+            {
+                let set = mode_vars_mut(&mut st);
+                if all_selected {
+                    for p in paths {
+                        set.remove(&p);
+                    }
+                } else {
+                    for p in paths {
+                        set.insert(p);
+                    }
                 }
             }
             self.selection_changed(&mut st);
             forget_dep_paths(&mut st);
             remember_selection(&mut st);
             refresh_selected_cards(&mut st);
-            st.selection.len() + st.preset_selection.len()
+            selected_total(&st)
         };
         self.ui.set_selected_count(count as i32);
     }
@@ -7058,8 +7774,14 @@ impl App {
 
     fn clear_selection(self: &Rc<Self>) {
         let mut st = self.st.borrow_mut();
-        st.selection.clear();
-        st.preset_selection.clear();
+        let mode = st.preview_mode;
+        if mode == 0 {
+            st.selection.clear();
+            st.preset_selection.clear();
+        } else {
+            st.complete_selection.clear();
+            st.complete_preset_selection.clear();
+        }
         st.pending_preset_toggle = None;
         self.selection_changed(&mut st);
         forget_dep_paths(&mut st);
@@ -7467,12 +8189,14 @@ impl App {
                 return;
             }
             // 先把当前游戏的勾选存回去，再切到目标游戏自己的勾选。
-            remember_selection(&mut st);
-            remember_preset_selection(&mut st);
+            remember_all_selections(&mut st);
             st.settings.game_index = i.max(0) as usize;
             st.settings.normalize();
             st.selection = load_selection(&st.settings);
             st.preset_selection = load_preset_selection(&st.settings);
+            st.complete_selection = load_complete_selection(&st.settings);
+            st.complete_preset_selection = load_complete_preset_selection(&st.settings);
+            st.selection_gen = st.selection_gen.wrapping_add(1);
             self.selection_changed(&mut st);
             st.dep_paths = load_dep_paths(&st.settings);
             crate::settings::save(&st.settings);
@@ -7531,6 +8255,10 @@ impl App {
                         // 切到新游戏后要显示它自己的勾选，不能沿用上一个游戏的。
                         st.selection = load_selection(&st.settings);
                         st.preset_selection = load_preset_selection(&st.settings);
+                        st.complete_selection = load_complete_selection(&st.settings);
+                        st.complete_preset_selection =
+                            load_complete_preset_selection(&st.settings);
+                        st.selection_gen = st.selection_gen.wrapping_add(1);
                         self.selection_changed(&mut st);
                         st.dep_paths = load_dep_paths(&st.settings);
                     }
@@ -7553,6 +8281,18 @@ impl App {
                                     .preset_selections
                                     .insert(path_text.clone(), list);
                             }
+                            if let Some(list) = st.settings.complete_selections.remove(&old) {
+                                st.settings
+                                    .complete_selections
+                                    .insert(path_text.clone(), list);
+                            }
+                            if let Some(list) =
+                                st.settings.complete_preset_selections.remove(&old)
+                            {
+                                st.settings
+                                    .complete_preset_selections
+                                    .insert(path_text.clone(), list);
+                            }
                             if let Some(list) = st.settings.sync_deps.remove(&old) {
                                 st.settings.sync_deps.insert(path_text.clone(), list);
                             }
@@ -7560,6 +8300,10 @@ impl App {
                         // 路径变了以后旧勾选可能已不存在，按新路径重新过滤。
                         st.selection = load_selection(&st.settings);
                         st.preset_selection = load_preset_selection(&st.settings);
+                        st.complete_selection = load_complete_selection(&st.settings);
+                        st.complete_preset_selection =
+                            load_complete_preset_selection(&st.settings);
+                        st.selection_gen = st.selection_gen.wrapping_add(1);
                         self.selection_changed(&mut st);
                         st.dep_paths = load_dep_paths(&st.settings);
                     }
@@ -7747,11 +8491,12 @@ impl App {
             {
                 let mut st = self.st.borrow_mut();
                 if i < st.settings.games.len() {
-                    remember_selection(&mut st);
-                    remember_preset_selection(&mut st);
+                    remember_all_selections(&mut st);
                     let removed = st.settings.games.remove(i);
                     st.settings.selections.remove(&removed.path);
                     st.settings.preset_selections.remove(&removed.path);
+                    st.settings.complete_selections.remove(&removed.path);
+                    st.settings.complete_preset_selections.remove(&removed.path);
                     st.settings.sync_deps.remove(&removed.path);
                     if st.settings.game_index > i {
                         st.settings.game_index -= 1;
@@ -7762,6 +8507,10 @@ impl App {
                     st.settings.normalize();
                     st.selection = load_selection(&st.settings);
                     st.preset_selection = load_preset_selection(&st.settings);
+                    st.complete_selection = load_complete_selection(&st.settings);
+                    st.complete_preset_selection =
+                        load_complete_preset_selection(&st.settings);
+                    st.selection_gen = st.selection_gen.wrapping_add(1);
                     self.selection_changed(&mut st);
                     st.dep_paths = load_dep_paths(&st.settings);
                     crate::settings::save(&st.settings);
@@ -7797,8 +8546,11 @@ impl App {
                 if under(&st.selected_dir, &lib.path) {
                     st.selected_dir.clear();
                     st.selection.clear();
+                    st.complete_selection.clear();
+                    st.selection_gen = st.selection_gen.wrapping_add(1);
+                    forget_sync_dep_paths(&mut st);
                 }
-                remember_selection(&mut st);
+                remember_all_selections(&mut st);
                 remember_nav(&mut st);
                 st.cards_dirty = true;
                 library::save(&st.libs);
@@ -8511,7 +9263,7 @@ fn rule_tree_row(st: &State, rule: &settings::PackageRule, depth: i32) -> TreeRo
     let count = matched.len() as i32;
     let selected_count = matched
         .iter()
-        .filter(|p| st.selection.contains(*p))
+        .filter(|p| mode_vars(st).contains(*p))
         .count() as i32;
     let check_state = if selected_count == 0 {
         0
@@ -9196,6 +9948,14 @@ fn rule_path_rows(st: &State, draft: &RuleDraft) -> Vec<TreeRow> {
         .and_then(|index| draft.conditions.get(index))
         .map(|cond| cond.value.clone())
         .unwrap_or_default();
+    library_path_rows(st, &selected, &draft.path_expanded)
+}
+
+fn library_path_rows(
+    st: &State,
+    selected: &str,
+    expanded: &HashSet<PathBuf>,
+) -> Vec<TreeRow> {
     let mut rows = Vec::new();
     for lib in &st.libs {
         if lib.path.as_os_str().is_empty() {
@@ -9207,11 +9967,31 @@ fn rule_path_rows(st: &State, draft: &RuleDraft) -> Vec<TreeRow> {
             &lib.path,
             &lib.name,
             0,
-            &draft.path_expanded,
-            &selected,
+            expanded,
+            selected,
         );
     }
     rows
+}
+
+fn seed_expanded_for_path(
+    expanded: &mut HashSet<PathBuf>,
+    libs: &[Library],
+    path: &Path,
+) {
+    if path.as_os_str().is_empty() {
+        return;
+    }
+    let mut cur = Some(path);
+    while let Some(p) = cur {
+        if libs
+            .iter()
+            .any(|lib| !lib.path.as_os_str().is_empty() && under(p, &lib.path))
+        {
+            expanded.insert(p.to_path_buf());
+        }
+        cur = p.parent();
+    }
 }
 
 fn push_rule_path_rows(
@@ -9321,9 +10101,9 @@ fn apply_sync_outcome(ui: &MainWindow, outcome: link_sync::Outcome) {
 
 
 /// 当前游戏已经记下的勾选（只保留磁盘上还存在的文件）。
-fn load_selection(cfg: &Settings) -> HashSet<PathBuf> {
+fn load_selection_map(cfg: &Settings, map: &HashMap<String, Vec<String>>) -> HashSet<PathBuf> {
     cfg.selected_game()
-        .and_then(|g| cfg.selections.get(&g.path))
+        .and_then(|g| map.get(&g.path))
         .map(|list| {
             list.iter()
                 .filter(|p| Path::new(p).is_file())
@@ -9333,17 +10113,21 @@ fn load_selection(cfg: &Settings) -> HashSet<PathBuf> {
         .unwrap_or_default()
 }
 
+fn load_selection(cfg: &Settings) -> HashSet<PathBuf> {
+    load_selection_map(cfg, &cfg.selections)
+}
+
 /// 当前游戏已经记下的预设勾选（只保留磁盘上还存在的 `.vap`）。
 fn load_preset_selection(cfg: &Settings) -> HashSet<PathBuf> {
-    cfg.selected_game()
-        .and_then(|g| cfg.preset_selections.get(&g.path))
-        .map(|list| {
-            list.iter()
-                .filter(|p| Path::new(p).is_file())
-                .map(PathBuf::from)
-                .collect()
-        })
-        .unwrap_or_default()
+    load_selection_map(cfg, &cfg.preset_selections)
+}
+
+fn load_complete_selection(cfg: &Settings) -> HashSet<PathBuf> {
+    load_selection_map(cfg, &cfg.complete_selections)
+}
+
+fn load_complete_preset_selection(cfg: &Settings) -> HashSet<PathBuf> {
+    load_selection_map(cfg, &cfg.complete_preset_selections)
 }
 
 /// 当前游戏上次同步算出的依赖包路径键（用于重建粉框）。
@@ -9366,34 +10150,84 @@ fn remember_dep_paths(st: &mut State) {
     crate::settings::save(&st.settings);
 }
 
-/// 勾选变了：粉框已失效，上次同步记下的依赖也一起忘掉。
-fn forget_dep_paths(st: &mut State) {
-    let Some(key) = st.settings.selected_game().map(|g| g.path.clone()) else {
-        return;
-    };
-    if st.settings.sync_deps.remove(&key).is_some() {
-        crate::settings::save(&st.settings);
+fn complete_row(item: &MissingDep) -> MissingDepRow {
+    MissingDepRow {
+        name: item.display_name().into(),
+        required: item.required.clone().into(),
+        status: item.status as i32,
+        size_text: if item.size > 0 {
+            var_pkg::human_size(item.size).into()
+        } else {
+            "".into()
+        },
+        error: item.error.clone().into(),
     }
 }
 
-/// 把当前页卡片的勾选状态从 selection 同步回来，不重建模型、不影响滚动位置。
+fn prune_selection_sets(st: &mut State, known: &HashSet<String>) -> (bool, bool) {
+    let sync_before = st.selection.len();
+    st.selection.retain(|p| known.contains(&path_key(p)));
+    let complete_before = st.complete_selection.len();
+    st.complete_selection.retain(|p| known.contains(&path_key(p)));
+    (
+        st.selection.len() != sync_before,
+        st.complete_selection.len() != complete_before,
+    )
+}
+
+/// 勾选变了：粉框已失效，上次同步记下的依赖也一起忘掉。
+fn forget_dep_paths(st: &mut State) {
+    if st.preview_mode != 0 {
+        return;
+    }
+    forget_sync_dep_paths(st);
+}
+
+fn forget_sync_dep_paths(st: &mut State) {
+    if let Some(key) = st.settings.selected_game().map(|g| g.path.clone())
+        && st.settings.sync_deps.remove(&key).is_some()
+    {
+        crate::settings::save(&st.settings);
+    }
+    if !st.dep_paths.is_empty() {
+        st.dep_paths.clear();
+        for i in 0..st.cards.row_count() {
+            if let Some(mut card) = st.cards.row_data(i)
+                && card.dependency
+            {
+                card.dependency = false;
+                st.cards.set_row_data(i, card);
+            }
+        }
+    }
+}
+
+/// 把当前页卡片的勾选状态从当前模式的选择同步回来，不重建模型、不影响滚动位置。
 fn refresh_selected_cards(st: &mut State) {
     let offset = st.card_page * st.settings.page_size as usize;
+    let mode = st.preview_mode;
     for i in 0..st.cards.row_count() {
         let Some(&item) = st.visible.get(offset + i) else {
             break;
         };
+        let path = visible_item_path(st, item).map(|p| p.to_path_buf());
         let selected = match item {
-            VisibleItem::Preset(..) => visible_item_path(st, item)
-                .is_some_and(|p| st.preset_selection.contains(p)),
-            VisibleItem::Package(..) => {
-                visible_item_path(st, item).is_some_and(|p| st.selection.contains(p))
-            }
+            VisibleItem::Preset(..) => path
+                .as_ref()
+                .is_some_and(|p| presets_for_mode(st, mode).contains(p)),
+            VisibleItem::Package(..) => path
+                .as_ref()
+                .is_some_and(|p| vars_for_mode(st, mode).contains(p)),
         };
+        let dependency = mode == 0
+            && path
+                .as_ref()
+                .is_some_and(|p| st.dep_paths.contains(&crate::deps::path_key(p)));
         if let Some(mut card) = st.cards.row_data(i)
-            && card.selected != selected
+            && (card.selected != selected || card.dependency != dependency)
         {
             card.selected = selected;
+            card.dependency = dependency;
             st.cards.set_row_data(i, card);
         }
     }
@@ -9401,6 +10235,8 @@ fn refresh_selected_cards(st: &mut State) {
 
 /// 刷新目录树的三态勾选（全选 / 部分 / 未选）。
 fn refresh_tree_checks(st: &mut State) {
+    let vars = mode_vars(st);
+    let presets = mode_presets(st);
     let updates: Vec<(usize, i32, i32)> = (0..st.tree.row_count())
         .filter_map(|i| {
             let row = st.tree.row_data(i)?;
@@ -9412,7 +10248,7 @@ fn refresh_tree_checks(st: &mut State) {
                 let total = matched.len();
                 let selected = matched
                     .iter()
-                    .filter(|p| st.selection.contains(*p))
+                    .filter(|p| vars.contains(*p))
                     .count();
                 let state = if selected == 0 {
                     0
@@ -9430,7 +10266,7 @@ fn refresh_tree_checks(st: &mut State) {
                 let total = matched.len();
                 let selected = matched
                     .iter()
-                    .filter(|p| st.selection.contains(*p))
+                    .filter(|p| vars.contains(*p))
                     .count();
                 let state = if selected == 0 {
                     0
@@ -9452,7 +10288,7 @@ fn refresh_tree_checks(st: &mut State) {
                 let total = matched.len();
                 let selected = matched
                     .iter()
-                    .filter(|p| st.selection.contains(*p))
+                    .filter(|p| vars.contains(*p))
                     .count();
                 let state = if selected == 0 {
                     0
@@ -9474,7 +10310,7 @@ fn refresh_tree_checks(st: &mut State) {
                 let total = items.len();
                 let selected = items
                     .iter()
-                    .filter(|p| st.preset_selection.contains(&p.vap))
+                    .filter(|p| presets.contains(&p.vap))
                     .count();
                 let state = if selected == 0 {
                     0
@@ -9491,7 +10327,7 @@ fn refresh_tree_checks(st: &mut State) {
                 let selected = st
                     .all
                     .iter()
-                    .filter(|p| st.selection.contains(&p.path))
+                    .filter(|p| vars.contains(&p.path))
                     .count();
                 let state = if selected == 0 {
                     0
@@ -9508,7 +10344,7 @@ fn refresh_tree_checks(st: &mut State) {
             let selected = st
                 .all
                 .iter()
-                .filter(|p| under(&p.path, &dir) && st.selection.contains(&p.path))
+                .filter(|p| under(&p.path, &dir) && vars.contains(&p.path))
                 .count();
             let state = if selected == 0 {
                 0
@@ -9556,35 +10392,115 @@ fn toggle_all_paths(set: &mut HashSet<PathBuf>, paths: &[PathBuf]) {
     }
 }
 
-/// 把当前勾选写进 settings（按游戏路径分开存），下次启动/切游戏时恢复。
-fn remember_selection(st: &mut State) {
+fn mode_vars(st: &State) -> &HashSet<PathBuf> {
+    if st.preview_mode == 0 {
+        &st.selection
+    } else {
+        &st.complete_selection
+    }
+}
+
+fn mode_vars_mut(st: &mut State) -> &mut HashSet<PathBuf> {
+    if st.preview_mode == 0 {
+        &mut st.selection
+    } else {
+        &mut st.complete_selection
+    }
+}
+
+fn mode_presets(st: &State) -> &HashSet<PathBuf> {
+    if st.preview_mode == 0 {
+        &st.preset_selection
+    } else {
+        &st.complete_preset_selection
+    }
+}
+
+fn mode_presets_mut(st: &mut State) -> &mut HashSet<PathBuf> {
+    if st.preview_mode == 0 {
+        &mut st.preset_selection
+    } else {
+        &mut st.complete_preset_selection
+    }
+}
+
+fn vars_for_mode(st: &State, mode: u8) -> &HashSet<PathBuf> {
+    if mode == 0 {
+        &st.selection
+    } else {
+        &st.complete_selection
+    }
+}
+
+fn selected_total(st: &State) -> usize {
+    mode_vars(st).len() + mode_presets(st).len()
+}
+
+fn presets_for_mode(st: &State, mode: u8) -> &HashSet<PathBuf> {
+    if mode == 0 {
+        &st.preset_selection
+    } else {
+        &st.complete_preset_selection
+    }
+}
+
+fn write_vars_for_mode(st: &mut State, mode: u8) {
     let Some(game) = st.settings.selected_game() else {
         return;
     };
     let key = game.path.clone();
-    let mut list: Vec<String> = st
-        .selection
+    let vars = if mode == 0 { &st.selection } else { &st.complete_selection };
+    let mut list: Vec<String> = vars
         .iter()
         .map(|p| p.to_string_lossy().to_string())
         .collect();
     list.sort();
-    st.settings.selections.insert(key, list);
+    if mode == 0 {
+        st.settings.selections.insert(key, list);
+    } else {
+        st.settings.complete_selections.insert(key, list);
+    }
+}
+
+fn write_presets_for_mode(st: &mut State, mode: u8) {
+    let Some(game) = st.settings.selected_game() else {
+        return;
+    };
+    let key = game.path.clone();
+    let presets = if mode == 0 {
+        &st.preset_selection
+    } else {
+        &st.complete_preset_selection
+    };
+    let mut list: Vec<String> = presets
+        .iter()
+    .map(|p| p.to_string_lossy().to_string())
+    .collect();
+    list.sort();
+    if mode == 0 {
+        st.settings.preset_selections.insert(key, list);
+    } else {
+        st.settings.complete_preset_selections.insert(key, list);
+    }
+}
+
+/// 把当前模式的勾选写进 settings（按游戏路径分开存），下次启动/切游戏时恢复。
+fn remember_selection(st: &mut State) {
+    write_vars_for_mode(st, st.preview_mode);
     crate::settings::save(&st.settings);
 }
 
 /// 预设勾选同样按游戏分别记住。
 fn remember_preset_selection(st: &mut State) {
-    let Some(game) = st.settings.selected_game() else {
-        return;
-    };
-    let key = game.path.clone();
-    let mut list: Vec<String> = st
-        .preset_selection
-        .iter()
-        .map(|p| p.to_string_lossy().to_string())
-        .collect();
-    list.sort();
-    st.settings.preset_selections.insert(key, list);
+    write_presets_for_mode(st, st.preview_mode);
+    crate::settings::save(&st.settings);
+}
+
+fn remember_all_selections(st: &mut State) {
+    write_vars_for_mode(st, 0);
+    write_presets_for_mode(st, 0);
+    write_vars_for_mode(st, 1);
+    write_presets_for_mode(st, 1);
     crate::settings::save(&st.settings);
 }
 

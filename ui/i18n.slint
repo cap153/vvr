@@ -10,6 +10,9 @@ export global I18n {
     out property <string> nav_library: zh ? "库" : "Library";
     out property <string> nav_preview: zh ? "预览" : "Preview";
     out property <string> nav_settings: zh ? "设置" : "Settings";
+    out property <string> preview_mode_sync: zh ? "按需启动" : "On-demand";
+    out property <string> preview_mode_complete: zh ? "依赖补全" : "Dependencies";
+    out property <string> complete: zh ? "补全" : "Complete";
 
     out property <string> library_folders: zh ? "库目录" : "Library folders";
     out property <string> all_libraries: zh ? "全部" : "All";
@@ -62,6 +65,22 @@ export global I18n {
     out property <string> sync_failed: zh
         ? "同步失败：无法创建符号链接，请检查权限或 AddonPackages 路径"
         : "Sync failed: cannot create symlinks — check permissions or the AddonPackages path";
+    out property <string> complete_title: zh ? "补全依赖" : "Complete dependencies";
+    out property <string> complete_scanning: zh ? "正在扫描缺失依赖…" : "Scanning missing dependencies…";
+    out property <string> complete_no_missing: zh ? "所选包没有缺失依赖" : "No missing dependencies";
+    out property <string> complete_path_label: zh ? "下载到" : "Download to";
+    out property <string> complete_pick_path: zh ? "选择下载目录" : "Choose download folder";
+    out property <string> complete_download: zh ? "下载" : "Download";
+    out property <string> complete_downloading: zh ? "下载中…" : "Downloading…";
+    out property <string> complete_rescan: zh ? "重新扫描" : "Rescan";
+    out property <string> complete_required: zh ? "需要版本" : "Version";
+    out property <string> complete_status_downloadable: zh ? "可下载" : "Downloadable";
+    out property <string> complete_status_unavailable: zh ? "未找到" : "Not found";
+    out property <string> complete_status_downloading: zh ? "下载中" : "Downloading";
+    out property <string> complete_status_downloaded: zh ? "已下载" : "Downloaded";
+    out property <string> complete_status_failed: zh ? "下载失败" : "Failed";
+    out property <string> complete_scan_failed: zh ? "扫描失败" : "Scan failed";
+
     out property <string> sync_no_root: zh
         ? "所选游戏路径下没有 AddonPackages，请检查游戏路径"
         : "No AddonPackages under the selected game path — check the game path";
@@ -303,6 +322,41 @@ export global I18n {
             : (n == 0
                 ? (zh ? "没有需要清理的链接" : "Nothing to clean up")
                 : (zh ? "已清理 " + n + " 个链接" : "Cleared " + n + " links"));
+    }
+
+    public pure function complete_summary(total: int, downloadable: int) -> string {
+        return zh
+            ? "共缺少 " + total + " 个依赖包，其中 " + downloadable + " 个可下载"
+            : total + " missing dependencies, " + downloadable + " downloadable";
+    }
+
+    public pure function complete_size(text: string) -> string {
+        return zh ? "可下载大小 " + text : "Downloadable size " + text;
+    }
+
+    public pure function complete_scan_progress(done: int) -> string {
+        return zh
+            ? "正在扫描缺失依赖… 已检查 " + done + " 个"
+            : "Scanning missing dependencies… checked " + done;
+    }
+
+    public pure function complete_download_progress(
+        files_done: int,
+        files_total: int,
+        done_text: string,
+        total_text: string
+    ) -> string {
+        return (zh ? "正在下载 " : "Downloading ")
+            + files_done + "/" + files_total + " · " + done_text + " / " + total_text;
+    }
+
+    public pure function complete_finished(ok: int, failed: int) -> string {
+        if (failed > 0) {
+            return zh
+                ? "已下载 " + ok + " 个依赖，失败 " + failed + " 个"
+                : "Downloaded " + ok + ", failed " + failed;
+        }
+        return zh ? "已下载 " + ok + " 个依赖" : "Downloaded " + ok + " dependencies";
     }
 
     public pure function delete_question(name: string) -> string {

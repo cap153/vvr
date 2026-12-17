@@ -49,16 +49,17 @@ impl Index {
         for (_, _, idx) in keyed {
             let p = &packages[idx];
             index.by_path.entry(path_key(&p.path)).or_insert(idx);
-            let base = identity_base(p);
-            if base.is_empty() {
-                continue;
+            for base in identity_bases(p) {
+                let exact_key = format!("{base}.{}", p.version.to_lowercase());
+                index.exact.entry(exact_key).or_insert(idx);
+                let list = index.by_base.entry(base).or_default();
+                if !list.iter().any(|c| c.idx == idx) {
+                    list.push(Candidate {
+                        idx,
+                        version: p.version.clone(),
+                    });
+                }
             }
-            let exact_key = format!("{base}.{}", p.version.to_lowercase());
-            index.exact.entry(exact_key).or_insert(idx);
-            index.by_base.entry(base).or_default().push(Candidate {
-                idx,
-                version: p.version.clone(),
-            });
         }
         // 每个“作者.包名”内部：版本高的在前，同版本按库顺序/路径（上面的 order）。
         for list in index.by_base.values_mut() {
@@ -71,7 +72,7 @@ impl Index {
         if let Some(base) = key.strip_suffix(".latest") {
             return self.by_base.get(base).and_then(|list| list.first()).map(|c| c.idx);
         }
-        if let Some((base, min)) = key.split_once(".min.") {
+        if let Some((base, min)) = key.rsplit_once(".min.") {
             let list = self.by_base.get(base)?;
             return list
                 .iter()
@@ -183,15 +184,30 @@ fn collect(index: Index, packages: &[VarPackage], marks: HashSet<String>) -> Res
     Resolved { paths }
 }
 
-fn identity_base(p: &VarPackage) -> String {
-    if p.creator.is_empty() || p.package.is_empty() {
-        return String::new();
+fn normalized_identity(creator: &str, package: &str) -> Option<String> {
+    if creator.is_empty() || package.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "{}.{}",
+            creator.to_lowercase(),
+            package.to_lowercase()
+        ))
     }
-    format!(
-        "{}.{}",
-        p.creator.to_lowercase(),
-        p.package.to_lowercase()
-    )
+}
+
+pub(crate) fn identity_bases(p: &VarPackage) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(base) = normalized_identity(&p.creator, &p.package) {
+        out.push(base);
+    }
+    if let Some((creator, package)) = crate::var_pkg::filename_identity(&p.path)
+        && let Some(base) = normalized_identity(&creator, &package)
+        && !out.contains(&base)
+    {
+        out.push(base);
+    }
+    out
 }
 
 fn order_of(path: &Path, libraries: &[PathBuf]) -> usize {

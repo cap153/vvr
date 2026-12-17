@@ -3,8 +3,10 @@
 mod about;
 mod app;
 mod cache;
+mod complete;
 mod daemon;
 mod deps;
+mod hub;
 mod i18n;
 mod link_sync;
 mod paths;

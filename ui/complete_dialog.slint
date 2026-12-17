@@ -1,0 +1,422 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme, TreeRow, MissingDepRow } from "theme.slint";
+import { I18n } from "i18n.slint";
+import { TreeRowView } from "tree_row.slint";
+import { DialogButton } from "dialog.slint";
+
+component CloseButton inherits Rectangle {
+    callback clicked();
+
+    width: 24px;
+    height: 24px;
+    border-radius: 4px;
+    background: ta.has-hover ? Theme.close-hover : transparent;
+
+    Path {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 9px;
+        height: 9px;
+        viewbox-width: 10;
+        viewbox-height: 10;
+        stroke: ta.has-hover ? #ffffff : Theme.text-dim;
+        stroke-width: 1.1px;
+        stroke-line-cap: round;
+        commands: "M 1.2 1.2 L 8.8 8.8 M 8.8 1.2 L 1.2 8.8";
+    }
+
+    ta := TouchArea {
+        width: 100%;
+        height: 100%;
+        clicked => { root.clicked(); }
+    }
+}
+
+component DropdownChevron inherits Rectangle {
+    in property <bool> open: false;
+    in property <bool> active: false;
+
+    width: 18px;
+    height: 100%;
+    background: transparent;
+
+    Path {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 10px;
+        height: 10px;
+        viewbox-width: 10;
+        viewbox-height: 10;
+        stroke: root.open ? Theme.accent : (root.active ? Theme.text : Theme.text-dim);
+        stroke-width: 1.4px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        fill: transparent;
+        commands: root.open
+            ? "M 2.2 6.4 L 5 3.6 L 7.8 6.4"
+            : "M 2.2 3.6 L 5 6.4 L 7.8 3.6";
+    }
+}
+
+component StatusBadge inherits Rectangle {
+    in property <int> status: 0;
+
+    width: status-txt.preferred-width + 18px;
+    height: 22px;
+    border-radius: 4px;
+    background: root.status == 1 || root.status == 3 || root.status == 4
+        ? (#60A5FA).transparentize(0.88)
+        : (root.status == 5 ? Theme.danger.transparentize(0.88) : #ffffff0a);
+
+    status-txt := Text {
+        width: 100%;
+        height: 100%;
+        text: root.status == 1
+            ? I18n.complete_status_downloadable
+            : (root.status == 2
+                ? I18n.complete_status_unavailable
+                : (root.status == 3
+                    ? I18n.complete_status_downloading
+                    : (root.status == 4
+                        ? I18n.complete_status_downloaded
+                        : I18n.complete_status_failed)));
+        color: root.status == 1 || root.status == 3 || root.status == 4
+            ? #79b8e8
+            : (root.status == 5 ? Theme.danger : Theme.text-dim);
+        font-size: 10.5px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+export component CompleteDialog inherits Rectangle {
+    /// 0 空闲 / 1 扫描中 / 2 可下载 / 3 下载中 / 4 下载完成 / 5 扫描失败
+    in property <int> stage: 0;
+    in property <int> missing-count: 0;
+    in property <int> downloadable-count: 0;
+    in property <int> downloaded-count: 0;
+    in property <int> failed-count: 0;
+    in property <int> scan-done: 0;
+    in property <string> size-text: "";
+    in property <[MissingDepRow]> items: [];
+    in property <string> path: "";
+    in property <[TreeRow]> path-tree: [];
+    in property <string> error-text: "";
+    in property <int> files-done: 0;
+    in property <int> files-total: 0;
+    in property <string> bytes-done: "";
+    in property <string> bytes-total: "";
+
+    callback close();
+    callback download();
+    callback rescan();
+    callback browse();
+    callback path-toggle(string);
+    callback path-picked(string);
+
+    private property <bool> path-open: false;
+    private property <bool> busy: root.stage == 1 || root.stage == 3;
+    private property <bool> can-download:
+        !root.busy
+        && root.stage != 1
+        && root.items.length > 0
+        && root.downloadable-count > root.downloaded-count;
+
+    x: 0px;
+    y: 0px;
+    width: 100%;
+    height: 100%;
+    background: transparent;
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        background: #000000;
+        opacity: 0.45;
+
+        TouchArea {
+            width: 100%;
+            height: 100%;
+            clicked => { }
+        }
+    }
+
+    card := Rectangle {
+        width: min(parent.width - 80px, 720px);
+        height: min(parent.height - 80px, 640px);
+        x: (parent.width - self.width) / 2;
+        y: max(16px, (parent.height - self.height) / 2);
+        background: Theme.input-bg;
+        border-radius: 10px;
+        border-width: 1px;
+        border-color: Theme.card-border;
+        clip: true;
+
+        TouchArea {
+            width: 100%;
+            height: 100%;
+            clicked => { }
+        }
+
+        VerticalLayout {
+            padding: 20px;
+            spacing: 12px;
+
+            HorizontalLayout {
+                height: 26px;
+
+                Text {
+                    text: I18n.complete_title;
+                    color: Theme.text;
+                    font-size: 16px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+
+                CloseButton {
+                    clicked => { root.close(); }
+                }
+            }
+
+            if (root.stage == 1) : Text {
+                text: I18n.complete_scan_progress(root.scan-done);
+                color: Theme.text;
+                font-size: 13px;
+                overflow: elide;
+            }
+
+            if (root.stage != 1 && root.stage != 5) : Text {
+                text: I18n.complete_summary(root.missing-count, root.downloadable-count);
+                color: Theme.text;
+                font-size: 13px;
+                overflow: elide;
+            }
+
+            if (root.stage != 1 && root.stage != 5 && root.downloadable-count > 0) : Text {
+                text: I18n.complete_size(root.size-text);
+                color: Theme.text-dim;
+                font-size: 12px;
+                overflow: elide;
+            }
+
+            if (root.stage == 3) : Text {
+                text: I18n.complete_download_progress(
+                    root.files-done,
+                    root.files-total,
+                    root.bytes-done,
+                    root.bytes-total
+                );
+                color: Theme.accent;
+                font-size: 12px;
+                overflow: elide;
+            }
+
+            if (root.stage == 4) : Text {
+                text: I18n.complete_finished(root.downloaded-count, root.failed-count);
+                color: root.failed-count > 0 ? Theme.danger : #79c78d;
+                font-size: 12px;
+                overflow: elide;
+            }
+
+            if (root.stage == 5) : Text {
+                text: root.error-text == ""
+                    ? I18n.complete_scan_failed
+                    : I18n.complete_scan_failed + ": " + root.error-text;
+                color: Theme.danger;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+
+            Rectangle {
+                vertical-stretch: 1;
+                min-height: 0px;
+                background: Theme.bg;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: Theme.card-border;
+                clip: true;
+
+                if (root.stage == 1) : Text {
+                    width: 100%;
+                    height: 100%;
+                    text: I18n.complete_scanning;
+                    color: Theme.text-dim;
+                    font-size: 12.5px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                if (root.stage != 1 && root.stage != 5 && root.items.length == 0) : Text {
+                    width: 100%;
+                    height: 100%;
+                    text: I18n.complete_no_missing;
+                    color: Theme.text-dim;
+                    font-size: 12.5px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                if (root.stage != 1 && root.stage != 5 && root.items.length > 0) : ScrollView {
+                    width: 100%;
+                    height: 100%;
+                    content-width: self.visible-width;
+
+                    VerticalLayout {
+                        width: 100%;
+                        padding: 8px;
+                        spacing: 6px;
+
+                        for item in root.items : Rectangle {
+                            width: 100%;
+                            height: 40px;
+                            border-radius: 6px;
+                            background: Theme.card-bg;
+
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 8px;
+                                spacing: 8px;
+                                cross-axis-alignment: center;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 1px;
+                                    alignment: center;
+
+                                    Text {
+                                        text: item.name;
+                                        color: Theme.text;
+                                        font-size: 12px;
+                                        overflow: elide;
+                                    }
+
+                                    Text {
+                                        text: I18n.complete_required + " " + item.required
+                                            + (item.size-text != "" ? " · " + item.size-text : "")
+                                            + (item.error != "" ? " · " + item.error : "");
+                                        color: Theme.text-dim;
+                                        font-size: 10.5px;
+                                        overflow: elide;
+                                    }
+                                }
+
+                                StatusBadge {
+                                    status: item.status;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (root.path-open && !root.busy) : Rectangle {
+                height: 150px;
+                border-radius: 7px;
+                background: Theme.bg;
+                border-width: 1px;
+                border-color: Theme.accent;
+                clip: true;
+
+                ScrollView {
+                    width: 100%;
+                    height: 100%;
+                    content-width: self.visible-width;
+
+                    VerticalLayout {
+                        padding: 6px;
+                        spacing: 2px;
+
+                        for row[j] in root.path-tree : TreeRowView {
+                            item: root.path-tree[j];
+                            row-index: j;
+                            guide-gap: 2px;
+                            show-checkbox: false;
+                            show-zero-count: false;
+                            selected => {
+                                root.path-open = false;
+                                root.path-picked(root.path-tree[j].path);
+                            }
+                            toggled => { root.path-toggle(root.path-tree[j].path); }
+                        }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                height: 34px;
+                spacing: 8px;
+                cross-axis-alignment: center;
+
+                Text {
+                    width: 80px;
+                    text: I18n.complete_path_label;
+                    color: Theme.text-dim;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    height: 32px;
+                    border-radius: 6px;
+                    background: root.path-open ? Theme.hover-bg : Theme.input-bg;
+                    border-width: 1px;
+                    border-color: root.path-open ? Theme.accent : Theme.card-border;
+
+                    Text {
+                        x: 10px;
+                        width: parent.width - 36px;
+                        height: 100%;
+                        text: root.path == "" ? I18n.complete_pick_path : root.path;
+                        color: root.path == "" ? Theme.text-disabled : Theme.text;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    DropdownChevron {
+                        x: parent.width - 22px;
+                        open: root.path-open;
+                        active: path-ta.has-hover;
+                    }
+
+                    path-ta := TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        enabled: !root.busy;
+                        clicked => { root.path-open = !root.path-open; }
+                    }
+                }
+
+                DialogButton {
+                    text: I18n.browse;
+                    enabled: !root.busy;
+                    clicked => {
+                        root.path-open = false;
+                        root.browse();
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                height: 34px;
+                spacing: 12px;
+                alignment: end;
+
+                DialogButton {
+                    text: I18n.complete_rescan;
+                    enabled: !root.busy;
+                    clicked => { root.rescan(); }
+                }
+
+                DialogButton {
+                    text: root.stage == 3 ? I18n.complete_downloading : I18n.complete_download;
+                    primary: root.can-download;
+                    enabled: root.can-download;
+                    clicked => { if (root.can-download) { root.download(); } }
+                }
+            }
+        }
+    }
+}

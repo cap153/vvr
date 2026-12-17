@@ -1,5 +1,5 @@
 import { ScrollView } from "std-widgets.slint";
-import { Theme, VarCard, TreeRow, LibraryRow, CoverOption, TipLine, RuleConditionRow, TabButton, AboutItem, AboutNote, AboutComponent } from "theme.slint";
+import { Theme, VarCard, TreeRow, LibraryRow, CoverOption, TipLine, RuleConditionRow, TabButton, AboutItem, AboutNote, AboutComponent, MissingDepRow } from "theme.slint";
 import { VarCardView } from "var_card.slint";
 import { TreeRowView } from "tree_row.slint";
 import { LibDialog, DeleteDialog, GroupDialog, ProxyDialog } from "dialog.slint";
@@ -13,6 +13,7 @@ import { LibraryPage } from "library_page.slint";
 import { SearchBox } from "search_box.slint";
 import { VarPicker } from "var_picker.slint";
 import { AboutDialog } from "about_dialog.slint";
+import { CompleteDialog } from "complete_dialog.slint";
 
 export component MainWindow inherits Window {
     title: I18n.app_title;
@@ -70,6 +71,25 @@ export component MainWindow inherits Window {
     in property <int> rule-path-open: -1;
     in property <[TreeRow]> rule-path-tree: [];
     in property <int> rule-scroll-token: 0;
+    /// 预览页模式：0 按需启动 / 1 依赖补全。
+    in property <int> preview-mode: 0;
+    /// 补全依赖弹窗状态。
+    in property <bool> complete-open: false;
+    in property <int> complete-stage: 0;
+    in property <int> complete-missing-count: 0;
+    in property <int> complete-downloadable-count: 0;
+    in property <int> complete-downloaded-count: 0;
+    in property <int> complete-failed-count: 0;
+    in property <int> complete-scan-done: 0;
+    in property <string> complete-size-text: "";
+    in property <[MissingDepRow]> complete-items: [];
+    in property <string> complete-path: "";
+    in property <[TreeRow]> complete-path-tree: [];
+    in property <string> complete-error-text: "";
+    in property <int> complete-files-done: 0;
+    in property <int> complete-files-total: 0;
+    in property <string> complete-bytes-done: "";
+    in property <string> complete-bytes-total: "";
     /// 预览页名称搜索：输入内容和是否有有效结果条件。
     in-out property <string> search-text: "";
     in property <bool> search-active: false;
@@ -265,6 +285,14 @@ export component MainWindow inherits Window {
     callback sidebar-width-changed(width: float);
     callback about-metrics-changed(width: float, badge-inset: float, table-gap: float);
     callback sync-links();
+    callback preview-mode-changed(mode: int);
+    callback complete-deps();
+    callback complete-close();
+    callback complete-download();
+    callback complete-rescan();
+    callback complete-browse();
+    callback complete-path-toggle(path: string);
+    callback complete-path-picked(path: string);
 
     callback tree-select(path: string, index: int);
     callback tree-toggle(path: string);
@@ -439,6 +467,31 @@ export component MainWindow inherits Window {
                 }
 
                 Rectangle { horizontal-stretch: 1; background: transparent; }
+
+                if (root.page == 1) : Rectangle {
+                    height: 34px;
+                    border-radius: 10px;
+                    background: Theme.input-bg;
+                    border-width: 1px;
+                    border-color: #ffffff10;
+
+                    HorizontalLayout {
+                        padding: 3px;
+                        spacing: 3px;
+
+                        TabButton {
+                            text: I18n.preview_mode_sync;
+                            active: root.preview-mode == 0;
+                            clicked => { root.preview-mode-changed(0); }
+                        }
+
+                        TabButton {
+                            text: I18n.preview_mode_complete;
+                            active: root.preview-mode == 1;
+                            clicked => { root.preview-mode-changed(1); }
+                        }
+                    }
+                }
 
                 if (root.page == 1) : SearchBox {
                     text <=> root.search-text;
@@ -801,7 +854,7 @@ export component MainWindow inherits Window {
                                 }
 
                                 sync-txt := Text {
-                                    text: I18n.sync;
+                                    text: root.preview-mode == 0 ? I18n.sync : I18n.complete;
                                     color: sync-ta.has-hover ? #ffffff : #f2eeff;
                                     font-size: 12px;
                                     font-weight: 500;
@@ -813,7 +866,13 @@ export component MainWindow inherits Window {
                                 width: 100%;
                                 height: 100%;
                                 mouse-cursor: pointer;
-                                clicked => { root.sync-links(); }
+                                clicked => {
+                                    if (root.preview-mode == 0) {
+                                        root.sync-links();
+                                    } else {
+                                        root.complete-deps();
+                                    }
+                                }
                             }
                         }
 
@@ -870,7 +929,7 @@ export component MainWindow inherits Window {
                         }
 
                         // 3. 分隔符
-                        if ((root.sync-show || root.selected-count > 0) && root.width > 680px) : Rectangle {
+                        if (((root.preview-mode == 0 && root.sync-show) || root.selected-count > 0) && root.width > 680px) : Rectangle {
                             width: 1px;
                             height: 16px;
                             background: Theme.divider;
@@ -883,7 +942,7 @@ export component MainWindow inherits Window {
                             height: 100%;
                             background: transparent;
 
-                            if (root.sync-show && root.width > 680px) : Text {
+                            if (root.preview-mode == 0 && root.sync-show && root.width > 680px) : Text {
                                 width: 100%;
                                 height: 100%;
                                 text: root.sync-code == 1
@@ -901,7 +960,7 @@ export component MainWindow inherits Window {
                                 overflow: elide;
                             }
 
-                            if (!root.sync-show && root.selected-count > 0 && root.width > 680px) : Text {
+                            if ((root.preview-mode != 0 || !root.sync-show) && root.selected-count > 0 && root.width > 680px) : Text {
                                 width: 100%;
                                 height: 100%;
                                 text: I18n.selection_summary(
@@ -1134,6 +1193,30 @@ export component MainWindow inherits Window {
         open_link(url) => { root.about-open-link(url); }
         open_release => { root.open-release-clicked(); }
         copy => { root.about-copy-clicked(); }
+    }
+
+    if (root.complete-open) : CompleteDialog {
+        stage: root.complete-stage;
+        missing-count: root.complete-missing-count;
+        downloadable-count: root.complete-downloadable-count;
+        downloaded-count: root.complete-downloaded-count;
+        failed-count: root.complete-failed-count;
+        scan-done: root.complete-scan-done;
+        size-text: root.complete-size-text;
+        items: root.complete-items;
+        path: root.complete-path;
+        path-tree: root.complete-path-tree;
+        error-text: root.complete-error-text;
+        files-done: root.complete-files-done;
+        files-total: root.complete-files-total;
+        bytes-done: root.complete-bytes-done;
+        bytes-total: root.complete-bytes-total;
+        close => { root.complete-close(); }
+        download => { root.complete-download(); }
+        rescan => { root.complete-rescan(); }
+        browse => { root.complete-browse(); }
+        path-toggle(path) => { root.complete-path-toggle(path); }
+        path-picked(path) => { root.complete-path-picked(path); }
     }
 
     if (root.cover-open) : CoverPicker {

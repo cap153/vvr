@@ -111,6 +111,9 @@ pub struct Settings {
     /// 低内存模式：隐藏到托盘时释放缩略图内存并清理工作集（默认开）。
     #[serde(default = "default_true")]
     pub low_memory_mode: bool,
+    /// 无图模式：不加载预览图和库封面（默认关）。
+    #[serde(default)]
+    pub no_images: bool,
     /// 启动时自动检查 GitHub 正式版并下载更新（默认开）。
     #[serde(default = "default_true")]
     pub check_updates: bool,
@@ -204,6 +207,7 @@ impl Default for Settings {
             auto_dependencies: true,
             tray_icon: false,
             low_memory_mode: true,
+            no_images: false,
             check_updates: true,
             thumb_cache_mb: crate::thumbs::DEFAULT_CACHE_MB,
             page_size: default_page_size(),

@@ -191,6 +191,7 @@ export component MainWindow inherits Window {
     in-out property <bool> close-after-launch: true;
     in-out property <bool> auto-dependencies: true;
     in-out property <bool> tray-icon: false;
+    in-out property <bool> no-images: false;
     in-out property <bool> low-memory: true;
     in-out property <bool> auto-check-updates: true;
     in-out property <int> thumb-cache-mb: 256;
@@ -243,6 +244,7 @@ export component MainWindow inherits Window {
     callback close-after-launch-changed(on: bool);
     callback auto-dependencies-changed(on: bool);
     callback tray-icon-changed(on: bool);
+    callback no-images-changed(on: bool);
     callback low-memory-changed(on: bool);
     callback auto-check-updates-changed(on: bool);
     callback about-open-dialog();
@@ -928,6 +930,7 @@ export component MainWindow inherits Window {
             close-after-launch <=> root.close-after-launch;
             auto-dependencies <=> root.auto-dependencies;
             tray-icon <=> root.tray-icon;
+            no-images <=> root.no-images;
             low-memory <=> root.low-memory;
             auto-check-updates <=> root.auto-check-updates;
             thumb-cache-mb <=> root.thumb-cache-mb;
@@ -939,6 +942,7 @@ export component MainWindow inherits Window {
             close_after_launch_changed(on) => { root.close-after-launch-changed(on); }
             auto_dependencies_changed(on) => { root.auto-dependencies-changed(on); }
             tray_icon_changed(on) => { root.tray-icon-changed(on); }
+            no_images_changed(on) => { root.no-images-changed(on); }
             low_memory_changed(on) => { root.low-memory-changed(on); }
             auto_check_updates_changed(on) => { root.auto-check-updates-changed(on); }
             about_open => { root.about-open-dialog(); }

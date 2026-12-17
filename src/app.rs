@@ -229,6 +229,9 @@ fn touch_image_cache(st: &mut State, key: u64) {
 }
 
 fn cached_image(st: &mut State, key: u64) -> Option<slint::Image> {
+    if st.settings.no_images {
+        return None;
+    }
     let img = st.cache.get(&key).cloned()?;
     touch_image_cache(st, key);
     Some(img)
@@ -609,6 +612,7 @@ pub fn run() {
     ui.set_close_after_launch(cfg.close_after_launch);
     ui.set_auto_dependencies(cfg.auto_dependencies);
     ui.set_tray_icon(cfg.tray_icon);
+    ui.set_no_images(cfg.no_images);
     ui.set_low_memory(cfg.low_memory_mode);
     ui.set_auto_check_updates(cfg.check_updates);
     ui.set_thumb_cache_mb(cfg.thumb_cache_mb as i32);
@@ -1133,10 +1137,34 @@ impl App {
     }
 
     fn schedule_thumbs(&self, scope: Scope, jobs: Vec<Job>) {
-        if self.st.borrow().models_released {
+        let st = self.st.borrow();
+        if st.models_released || st.settings.no_images {
             return;
         }
+        drop(st);
         self.pool.schedule(scope, jobs);
+    }
+
+    fn apply_no_images(self: &Rc<Self>) {
+        let on = self.st.borrow().settings.no_images;
+        if on {
+            self.pool.cancel_all();
+            let mut st = self.st.borrow_mut();
+            release_model_images(&mut st);
+            clear_image_cache(&mut st);
+            return;
+        }
+        self.rebuild_libraries();
+        if self.st.borrow().page == 1 {
+            self.rebuild_cards();
+        }
+        if self.st.borrow().cover.open {
+            self.rebuild_cover_tree();
+            self.rebuild_cover_options();
+        }
+        if self.st.borrow().var_picker.open {
+            self.refresh_var_picker();
+        }
     }
 
     /// 从托盘恢复窗口时按当前页面重建被释放的模型图片。
@@ -1439,6 +1467,16 @@ impl App {
             }
             TRAY_ENABLED.store(on, Ordering::Release);
             crate::tray::set_visible(on);
+        });
+
+        let a = self.clone();
+        self.ui.on_no_images_changed(move |on| {
+            {
+                let mut st = a.st.borrow_mut();
+                st.settings.no_images = on;
+                settings::save(&st.settings);
+            }
+            a.apply_no_images();
         });
 
         let a = self.clone();
@@ -3306,7 +3344,7 @@ impl App {
         }
 
         let mut st = self.st.borrow_mut();
-        if st.models_released {
+        if st.models_released || st.settings.no_images {
             return;
         }
         let mut retry_cover = false;

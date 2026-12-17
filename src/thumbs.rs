@@ -354,25 +354,29 @@ impl Pool {
                     let task = next_task(&sched);
                     let canceled = || task.cancel.load(Ordering::Relaxed);
                     let job = &task.job;
-                    let res = match load_disk(job.key) {
-                        Some(hit) => Ok(hit),
-                        None => {
-                            if canceled() {
-                                Err("已取消".into())
-                            } else {
-                                let r = var_pkg::load_with_cancel(
-                                    &job.var,
-                                    &job.preview,
-                                    THUMB_W,
-                                    THUMB_H,
-                                    canceled,
-                                );
-                                if let Ok((w, h, rgba)) = &r
-                                    && !canceled()
-                                {
-                                    store_disk(job.key, *w, *h, rgba);
+                    let res = if canceled() {
+                        Err("已取消".into())
+                    } else {
+                        match load_disk(job.key) {
+                            Some(hit) => Ok(hit),
+                            None => {
+                                if canceled() {
+                                    Err("已取消".into())
+                                } else {
+                                    let r = var_pkg::load_with_cancel(
+                                        &job.var,
+                                        &job.preview,
+                                        THUMB_W,
+                                        THUMB_H,
+                                        canceled,
+                                    );
+                                    if let Ok((w, h, rgba)) = &r
+                                        && !canceled()
+                                    {
+                                        store_disk(job.key, *w, *h, rgba);
+                                    }
+                                    r
                                 }
-                                r
                             }
                         }
                     };

@@ -138,6 +138,9 @@ pub struct Settings {
     /// 预览页上次选中的目录。
     #[serde(default)]
     pub last_dir: String,
+    /// 预览页上次选中的预设或规则视图；空字符串表示库目录（由 last_dir 决定）。
+    #[serde(default)]
+    pub last_view: String,
     /// 预览页上次展开的目录列表。
     #[serde(default)]
     pub expanded_dirs: Vec<String>,
@@ -225,6 +228,7 @@ impl Default for Settings {
             page_size: default_page_size(),
             last_page: 0,
             last_dir: String::new(),
+            last_view: String::new(),
             expanded_dirs: Vec::new(),
             preview_sections: default_preview_sections(),
             preview_libs_expanded: true,

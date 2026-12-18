@@ -630,6 +630,8 @@ pub fn run() {
     let initial_dep_paths = load_dep_paths(&cfg);
     let initial_page = cfg.last_page.min(2) as i32;
     let initial_dir = PathBuf::from(&cfg.last_dir);
+    let (initial_preset_cat, initial_active_rule, initial_active_rule_group) =
+        preview_view_from_settings(&cfg);
     let initial_expanded: HashSet<PathBuf> = cfg
         .expanded_dirs
         .iter()
@@ -801,9 +803,9 @@ pub fn run() {
             delta_rx: None,
             sync_rx: None,
             dialog: DialogKind::None,
-            preset_cat: None,
-            active_rule: None,
-            active_rule_group: None,
+            preset_cat: initial_preset_cat,
+            active_rule: initial_active_rule,
+            active_rule_group: initial_active_rule_group,
             rule_draft: None,
             group_edit: None,
             presets: HashMap::new(),
@@ -4423,6 +4425,37 @@ impl App {
         {
             return;
         }
+        let mut expanded_view = false;
+        if st.preset_cat.is_some() && !st.settings.preview_presets_expanded {
+            st.settings.preview_presets_expanded = true;
+            expanded_view = true;
+        }
+        let rule_view = st.active_rule.is_some() || st.active_rule_group.is_some();
+        if rule_view && !st.settings.preview_rules_expanded {
+            st.settings.preview_rules_expanded = true;
+            expanded_view = true;
+        }
+        let active_rule_group = st
+            .active_rule
+            .and_then(|id| st.settings.rules.iter().find(|rule| rule.id == id))
+            .map(|rule| rule.group.trim().to_string())
+            .filter(|group| !group.is_empty());
+        if let Some(group) = active_rule_group
+            && let Some(pos) = st
+                .settings
+                .rule_groups_collapsed
+                .iter()
+                .position(|name| name == &group)
+        {
+            st.settings.rule_groups_collapsed.remove(pos);
+            expanded_view = true;
+        }
+        if expanded_view {
+            crate::settings::save(&st.settings);
+            drop(st);
+            self.rebuild_tree();
+            return;
+        }
         if st.tree_reveal_wait > 0 {
             st.tree_reveal_wait -= 1;
             return;
@@ -5675,6 +5708,7 @@ impl App {
                 self.refresh_search(&mut st);
                 restore = cards_view_key(&st).map(|k| (k, st.card_page));
             }
+            remember_nav(&mut st);
         }
         self.sync_search_box();
         if key == ALL_PRESETS {
@@ -5714,6 +5748,7 @@ impl App {
             st.active_rule_group = None;
             st.preset_cat = None;
             restore_cards_page(&mut st);
+            remember_nav(&mut st);
         }
         self.sync_search_box();
         self.rebuild_tree();
@@ -5747,6 +5782,7 @@ impl App {
             st.active_rule_group = Some(ALL_RULE_GROUP.to_string());
             st.preset_cat = None;
             restore_cards_page(&mut st);
+            remember_nav(&mut st);
         }
         self.sync_search_box();
         self.rebuild_tree();
@@ -5785,6 +5821,7 @@ impl App {
             st.active_rule_group = Some(group);
             st.preset_cat = None;
             restore_cards_page(&mut st);
+            remember_nav(&mut st);
         }
         self.sync_search_box();
         self.rebuild_tree();
@@ -6262,7 +6299,7 @@ impl App {
                 st.settings.rule_groups_collapsed.push(new);
             }
             prune_rule_groups(&mut st.settings);
-            settings::save(&st.settings);
+            remember_nav(&mut st);
         }
         st.group_edit = None;
         drop(st);
@@ -6624,6 +6661,7 @@ impl App {
         st.rule_draft = None;
         let refresh_rule = st.active_rule == draft.id && draft.id.is_some();
         let mut refresh_group = false;
+        let mut view_changed = false;
         if let Some(active) = st.active_rule_group.clone() {
             if active == ALL_RULE_GROUP {
                 refresh_group = true;
@@ -6635,9 +6673,13 @@ impl App {
             {
                 st.active_rule_group = None;
                 refresh_group = true;
+                view_changed = true;
             } else if active == old_group || active == new_group {
                 refresh_group = true;
             }
+        }
+        if view_changed {
+            remember_nav(&mut st);
         }
         let refresh = refresh_rule || refresh_group;
         if refresh {
@@ -7701,6 +7743,7 @@ impl App {
                 {
                     st.active_rule_group = None;
                     refresh = true;
+                    remember_nav(&mut st);
                 } else if source_group != target_group
                     && (active == source_group || active == target_group)
                 {
@@ -8449,6 +8492,7 @@ impl App {
                 if refresh_any {
                     st.card_page = 0;
                     st.search_return_page = None;
+                    remember_nav(&mut st);
                 }
                 refresh = refresh_any;
                 st.dialog = DialogKind::None;
@@ -10370,6 +10414,7 @@ fn refresh_tree_checks(st: &mut State) {
 fn remember_nav(st: &mut State) {
     st.settings.last_page = st.page.clamp(0, 2) as u32;
     st.settings.last_dir = st.selected_dir.to_string_lossy().to_string();
+    st.settings.last_view = preview_view_key(st);
     let mut dirs: Vec<String> = st
         .expanded
         .iter()
@@ -10378,6 +10423,51 @@ fn remember_nav(st: &mut State) {
     dirs.sort();
     st.settings.expanded_dirs = dirs;
     crate::settings::save(&st.settings);
+}
+
+/// 当前预览页选中的非库目录视图；空字符串表示普通库目录。
+fn preview_view_key(st: &State) -> String {
+    if let Some(group) = &st.active_rule_group {
+        if group == ALL_RULE_GROUP {
+            return ALL_RULES.to_string();
+        }
+        return format!("rule-group:{group}");
+    }
+    if let Some(id) = st.active_rule {
+        return format!("rule:{id}");
+    }
+    if let Some(cat) = &st.preset_cat {
+        return format!("preset:{cat}");
+    }
+    String::new()
+}
+
+/// 启动时恢复上次选中的预设或规则；目标已不存在则回退到库目录。
+fn preview_view_from_settings(cfg: &Settings) -> (Option<String>, Option<u64>, Option<String>) {
+    let view = cfg.last_view.trim();
+    if view.is_empty() {
+        return (None, None, None);
+    }
+    if let Some(key) = view.strip_prefix("preset:") {
+        if key == ALL_PRESETS || presets::Category::find(key).is_some() {
+            return (Some(key.to_string()), None, None);
+        }
+    } else if view == ALL_RULES {
+        if !cfg.rules.is_empty() {
+            return (None, None, Some(ALL_RULE_GROUP.to_string()));
+        }
+    } else if let Some(group) = view.strip_prefix("rule-group:") {
+        if !group.is_empty() && cfg.rules.iter().any(|r| r.group.trim() == group) {
+            return (None, None, Some(group.to_string()));
+        }
+    } else if let Some(id) = view
+        .strip_prefix("rule:")
+        .and_then(|s| s.parse::<u64>().ok())
+        && cfg.rules.iter().any(|r| r.id == id)
+    {
+        return (None, Some(id), None);
+    }
+    (None, None, None)
 }
 
 /// 已全选则全部取消，否则全部选中。

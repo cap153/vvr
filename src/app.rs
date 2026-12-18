@@ -92,6 +92,12 @@ struct CompleteState {
     files_total: u32,
     error: String,
     any_downloaded: bool,
+    temp_dir: String,
+    clean_rx: Option<Receiver<Result<usize, String>>>,
+    clean_check_rx: Option<Receiver<(Vec<String>, bool)>>,
+    clean_check_again: bool,
+    clean_roots: Vec<String>,
+    clean_visible: bool,
 }
 
 
@@ -1534,6 +1540,22 @@ impl App {
         self.ui
             .on_complete_path_picked(move |path| a.complete_pick_path(path.to_string()));
 
+        self.ui.on_complete_open_path(move |path| {
+            let path = PathBuf::from(path.as_str());
+            if let Err(err) = open_in_explorer(&path) {
+                eprintln!("[complete] 打开目录失败：{err}");
+            }
+        });
+
+        let a = self.clone();
+        self.ui.on_complete_clean_temp(move || a.complete_clean_temp());
+
+        let a = self.clone();
+        self.ui.on_complete_copy_links(move || a.complete_copy_links());
+
+        let a = self.clone();
+        self.ui.on_complete_copy_missing(move || a.complete_copy_missing());
+
         let a = self.clone();
         self.ui.on_close_after_launch_changed(move |on| {
             let mut st = a.st.borrow_mut();
@@ -2295,6 +2317,7 @@ impl App {
         }
         self.start_complete_scan();
         self.sync_complete_dialog();
+        self.refresh_complete_clean_visible();
     }
 
     fn start_complete_scan(self: &Rc<Self>) {
@@ -2331,6 +2354,7 @@ impl App {
             st.complete.files_done = 0;
             st.complete.files_total = 0;
             st.complete.any_downloaded = false;
+            st.complete.temp_dir.clear();
             st.complete.download_rx = None;
             st.complete.scan_rx = Some(rx);
             st.complete.cancel = Some(cancel.clone());
@@ -2360,6 +2384,10 @@ impl App {
             st.complete.files_done = 0;
             st.complete.files_total = 0;
             st.complete.any_downloaded = false;
+            st.complete.temp_dir.clear();
+            st.complete.clean_visible = false;
+            st.complete.clean_roots.clear();
+            st.complete.clean_check_rx = None;
         }
         self.sync_complete_dialog();
     }
@@ -2367,18 +2395,19 @@ impl App {
     fn complete_rescan(self: &Rc<Self>) {
         let busy = {
             let st = self.st.borrow();
-            st.complete.stage == 1 || st.complete.stage == 3
+            st.complete.stage == 1 || st.complete.stage == 3 || st.complete.clean_rx.is_some()
         };
         if busy {
             return;
         }
         self.start_complete_scan();
         self.sync_complete_dialog();
+        self.refresh_complete_clean_visible();
     }
 
     fn complete_toggle_path_node(self: &Rc<Self>, path: String) {
         let mut st = self.st.borrow_mut();
-        if st.complete.stage == 1 || st.complete.stage == 3 {
+        if st.complete.stage == 1 || st.complete.stage == 3 || st.complete.clean_rx.is_some() {
             return;
         }
         let path = PathBuf::from(path);
@@ -2392,7 +2421,7 @@ impl App {
     fn complete_pick_path(self: &Rc<Self>, path: String) {
         {
             let mut st = self.st.borrow_mut();
-            if st.complete.stage == 1 || st.complete.stage == 3 {
+            if st.complete.stage == 1 || st.complete.stage == 3 || st.complete.clean_rx.is_some() {
                 return;
             }
             st.complete.path = path.clone();
@@ -2402,12 +2431,14 @@ impl App {
             crate::settings::save(&st.settings);
         }
         self.sync_complete_path_tree();
+        self.refresh_complete_clean_visible();
     }
 
     fn complete_browse(self: &Rc<Self>) {
         let (start, busy) = {
             let st = self.st.borrow();
-            let busy = st.complete.stage == 1 || st.complete.stage == 3;
+            let busy =
+                st.complete.stage == 1 || st.complete.stage == 3 || st.complete.clean_rx.is_some();
             let current = PathBuf::from(st.complete.path.as_str());
             let start = if current.is_dir() {
                 current
@@ -2436,7 +2467,7 @@ impl App {
     fn complete_download(self: &Rc<Self>) {
         let (items, dir, proxy, cancel, tx, reset_rows) = {
             let mut st = self.st.borrow_mut();
-            if st.complete.stage == 1 || st.complete.stage == 3 {
+            if st.complete.stage == 1 || st.complete.stage == 3 || st.complete.clean_rx.is_some() {
                 return;
             }
             let path = st.complete.path.trim().to_string();
@@ -2485,6 +2516,7 @@ impl App {
             st.complete.bytes_total = items.iter().map(|i| i.size).sum();
             st.complete.files_done = 0;
             st.complete.files_total = items.len() as u32;
+            st.complete.temp_dir.clear();
             let proxy = st.settings.proxy_mode();
             (items, PathBuf::from(path), proxy, cancel, tx, reset_rows)
         };
@@ -2495,6 +2527,102 @@ impl App {
             self.update_complete_row(index);
         }
         self.sync_complete_progress();
+    }
+
+    fn refresh_complete_clean_visible(self: &Rc<Self>) {
+        let (target, tx) = {
+            let mut st = self.st.borrow_mut();
+            if st.complete.clean_rx.is_some() {
+                return;
+            }
+            if st.complete.clean_check_rx.is_some() {
+                st.complete.clean_check_again = true;
+                return;
+            }
+            let path = st.complete.path.trim().to_string();
+            let target = (!path.is_empty()).then(|| PathBuf::from(path));
+            let (tx, rx) = channel();
+            st.complete.clean_check_rx = Some(rx);
+            st.complete.clean_check_again = false;
+            (target, tx)
+        };
+        std::thread::spawn(move || {
+            let (roots, has_files) = crate::tmp_store::cleanup_targets(target.as_deref());
+            let roots: Vec<String> = roots
+                .into_iter()
+                .map(|path| path.to_string_lossy().to_string())
+                .collect();
+            let _ = tx.send((roots, has_files));
+        });
+    }
+
+    fn complete_copy_links(self: &Rc<Self>) {
+        let mut seen = HashSet::new();
+        let mut lines = Vec::new();
+        {
+            let st = self.st.borrow();
+            for item in &st.complete.items {
+                let url = item.download_url.trim();
+                if !url.is_empty() && seen.insert(url.to_string()) {
+                    lines.push(url.to_string());
+                }
+            }
+        }
+        if lines.is_empty() {
+            return;
+        }
+        if let Err(err) = set_clipboard_text(&lines.join("\n")) {
+            eprintln!("[complete] 复制下载链接失败：{err}");
+        }
+    }
+
+    fn complete_copy_missing(self: &Rc<Self>) {
+        let mut seen = HashSet::new();
+        let mut lines = Vec::new();
+        {
+            let st = self.st.borrow();
+            for item in &st.complete.items {
+                if item.status != complete::STATUS_UNAVAILABLE {
+                    continue;
+                }
+                let required = item.required.trim();
+                let name = if required.is_empty() {
+                    item.display_name()
+                } else {
+                    format!("{}.{}", item.display_name(), required)
+                };
+                if seen.insert(name.clone()) {
+                    lines.push(name);
+                }
+            }
+        }
+        if lines.is_empty() {
+            return;
+        }
+        if let Err(err) = set_clipboard_text(&lines.join("\n")) {
+            eprintln!("[complete] 复制未找到的包名失败：{err}");
+        }
+    }
+
+    fn complete_clean_temp(self: &Rc<Self>) {
+        let (target, tx) = {
+            let mut st = self.st.borrow_mut();
+            if st.complete.stage == 1 || st.complete.stage == 3 || st.complete.clean_rx.is_some() {
+                return;
+            }
+            let path = st.complete.path.trim().to_string();
+            let target = (!path.is_empty()).then(|| PathBuf::from(path));
+            let (tx, rx) = channel();
+            st.complete.clean_rx = Some(rx);
+            st.complete.clean_check_rx = None;
+            st.complete.clean_check_again = false;
+            (target, tx)
+        };
+        self.sync_complete_dialog();
+        std::thread::spawn(move || {
+            let result = crate::tmp_store::recycle_all_temp_roots(target.as_deref());
+            let _ = tx.send(result);
+        });
     }
 
     fn update_complete_row(&self, index: usize) {
@@ -2525,6 +2653,12 @@ impl App {
                 .iter()
                 .filter(|item| item.status == complete::STATUS_DOWNLOADED)
                 .count() as i32;
+            let downloaded_size: u64 = c
+                .items
+                .iter()
+                .filter(|item| item.status == complete::STATUS_DOWNLOADED)
+                .map(|item| item.size)
+                .sum();
             let failed_count = c
                 .items
                 .iter()
@@ -2548,6 +2682,26 @@ impl App {
             self.ui
                 .set_complete_path_tree(ModelRc::from(Rc::new(VecModel::from(path_tree))));
             self.ui.set_complete_path(c.path.clone().into());
+            self.ui.set_complete_temp_dir(c.temp_dir.clone().into());
+            self.ui.set_complete_cleaning(c.clean_rx.is_some());
+            self.ui.set_complete_clean_visible(c.clean_visible);
+            self.ui.set_complete_can_copy_links(
+                c.items
+                    .iter()
+                    .any(|item| !item.download_url.trim().is_empty()),
+            );
+            self.ui.set_complete_can_copy_missing(
+                c.items
+                    .iter()
+                    .any(|item| item.status == complete::STATUS_UNAVAILABLE),
+            );
+            let roots: Vec<slint::SharedString> = c
+                .clean_roots
+                .iter()
+                .map(|path| slint::SharedString::from(path.clone()))
+                .collect();
+            self.ui
+                .set_complete_clean_roots(ModelRc::from(Rc::new(VecModel::from(roots))));
             self.ui.set_complete_error_text(c.error.clone().into());
             self.ui.set_complete_missing_count(c.items.len() as i32);
             self.ui.set_complete_downloadable_count(downloadable);
@@ -2555,20 +2709,23 @@ impl App {
             self.ui.set_complete_failed_count(failed_count);
             self.ui.set_complete_size_text(
                 if downloadable > 0 {
-                    var_pkg::human_size(size)
+                    var_pkg::human_size_gb(size)
                 } else {
                     String::new()
                 }
                 .into(),
             );
+            self.ui
+                .set_complete_downloaded_size(var_pkg::human_size_gb(downloaded_size).into());
             self.ui.set_complete_scan_done(c.scan_done as i32);
             self.ui.set_complete_stage(c.stage as i32);
+            self.ui.set_complete_progress(complete_progress(c));
             self.ui.set_complete_files_done(c.files_done as i32);
             self.ui.set_complete_files_total(c.files_total as i32);
             self.ui
-                .set_complete_bytes_done(var_pkg::human_size(c.bytes_done).into());
+                .set_complete_bytes_done(var_pkg::human_size_gb(c.bytes_done).into());
             self.ui
-                .set_complete_bytes_total(var_pkg::human_size(c.bytes_total).into());
+                .set_complete_bytes_total(var_pkg::human_size_gb(c.bytes_total).into());
         }
     }
 
@@ -2588,7 +2745,7 @@ impl App {
     }
 
     fn sync_complete_progress(&self) {
-        let (stage, scan_done, files_done, files_total, bytes_done, bytes_total) = {
+        let (stage, scan_done, files_done, files_total, bytes_done, bytes_total, progress) = {
             let st = self.st.borrow();
             let c = &st.complete;
             (
@@ -2596,11 +2753,13 @@ impl App {
                 c.scan_done as i32,
                 c.files_done as i32,
                 c.files_total as i32,
-                var_pkg::human_size(c.bytes_done),
-                var_pkg::human_size(c.bytes_total),
+                var_pkg::human_size_gb(c.bytes_done),
+                var_pkg::human_size_gb(c.bytes_total),
+                complete_progress(c),
             )
         };
         self.ui.set_complete_stage(stage);
+        self.ui.set_complete_progress(progress);
         self.ui.set_complete_scan_done(scan_done);
         self.ui.set_complete_files_done(files_done);
         self.ui.set_complete_files_total(files_total);
@@ -2612,9 +2771,54 @@ impl App {
         let mut need_sync = false;
         let mut need_progress = false;
         let mut refresh_scan = false;
+        let mut refresh_clean_check = false;
         let mut changed_rows = Vec::new();
         {
             let mut st = self.st.borrow_mut();
+            let mut clean_check_finished = false;
+            if let Some(rx) = st.complete.clean_check_rx.as_ref() {
+                match rx.try_recv() {
+                    Ok((roots, has_files)) => {
+                        st.complete.clean_roots = roots;
+                        st.complete.clean_visible = has_files;
+                        clean_check_finished = true;
+                    }
+                    Err(TryRecvError::Empty) => {}
+                    Err(TryRecvError::Disconnected) => clean_check_finished = true,
+                }
+            }
+            if clean_check_finished {
+                st.complete.clean_check_rx = None;
+                need_sync = true;
+                if st.complete.clean_check_again {
+                    st.complete.clean_check_again = false;
+                    refresh_clean_check = true;
+                }
+            }
+            let mut clean_finished = false;
+            if let Some(rx) = st.complete.clean_rx.as_ref() {
+                match rx.try_recv() {
+                    Ok(Ok(_)) => {
+                        st.complete.clean_visible = false;
+                        st.complete.clean_roots.clear();
+                        st.complete.clean_check_rx = None;
+                        st.complete.clean_check_again = false;
+                        clean_finished = true;
+                    }
+                    Ok(Err(err)) => {
+                        eprintln!("[complete] 清理临时文件失败：{err}");
+                        clean_finished = true;
+                        refresh_clean_check = true;
+                    }
+                    Err(TryRecvError::Empty) => {}
+                    Err(TryRecvError::Disconnected) => clean_finished = true,
+                }
+            }
+            if clean_finished {
+                st.complete.clean_rx = None;
+                st.complete.temp_dir.clear();
+                need_sync = true;
+            }
             if !st.complete.open {
                 return;
             }
@@ -2683,12 +2887,18 @@ impl App {
                     st.complete.stage = 4;
                     need_sync = true;
                 }
+                refresh_clean_check = true;
             }
             for ev in dl_events {
                 match ev {
+                    DownloadEvent::TempDir { path } => {
+                        st.complete.temp_dir = path;
+                        need_sync = true;
+                    }
                     DownloadEvent::Started { index } => {
                         if let Some(item) = st.complete.items.get_mut(index) {
                             item.status = complete::STATUS_DOWNLOADING;
+                            item.progress = 0.0;
                             item.error.clear();
                             changed_rows.push(index);
                         }
@@ -2705,15 +2915,23 @@ impl App {
                         st.complete.files_total = files_total;
                         need_progress = true;
                     }
+                    DownloadEvent::ItemProgress { index, progress } => {
+                        if let Some(item) = st.complete.items.get_mut(index) {
+                            item.progress = progress.clamp(0.0, 1.0);
+                            changed_rows.push(index);
+                        }
+                    }
                     DownloadEvent::Finished { index, error } => {
                         if let Some(item) = st.complete.items.get_mut(index) {
                             match error {
                                 Some(err) => {
                                     item.status = complete::STATUS_FAILED;
+                                    item.progress = 0.0;
                                     item.error = err;
                                 }
                                 None => {
                                     item.status = complete::STATUS_DOWNLOADED;
+                                    item.progress = 1.0;
                                     item.error.clear();
                                     st.complete.any_downloaded = true;
                                 }
@@ -2730,6 +2948,7 @@ impl App {
                         }
                         st.complete.any_downloaded = false;
                         need_sync = true;
+                        refresh_clean_check = true;
                     }
                 }
             }
@@ -2746,6 +2965,9 @@ impl App {
             if need_progress {
                 self.sync_complete_progress();
             }
+        }
+        if refresh_clean_check {
+            self.refresh_complete_clean_visible();
         }
         if refresh_scan {
             self.start_scan_all(false);
@@ -7994,7 +8216,7 @@ impl App {
             l.path.clone()
         };
         if path.is_dir() {
-            let _ = std::process::Command::new("explorer").arg(&path).spawn();
+            let _ = open_in_explorer(&path);
         } else {
             self.ui.set_status_code(2);
         }
@@ -8662,6 +8884,25 @@ impl App {
         if self.st.borrow().page == 1 {
             self.rebuild_cards();
         }
+    }
+}
+
+fn open_in_explorer(path: &Path) -> Result<(), String> {
+    if !path.is_dir() {
+        return Err("目录不存在".into());
+    }
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|err| format!("打开资源管理器失败：{err}"))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Err("仅支持 Windows".into())
     }
 }
 
@@ -10244,13 +10485,22 @@ fn remember_dep_paths(st: &mut State) {
     crate::settings::save(&st.settings);
 }
 
+fn complete_progress(c: &CompleteState) -> f32 {
+    if c.bytes_total > 0 {
+        (c.bytes_done as f64 / c.bytes_total as f64).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    }
+}
+
 fn complete_row(item: &MissingDep) -> MissingDepRow {
     MissingDepRow {
         name: item.display_name().into(),
         required: item.required.clone().into(),
         status: item.status as i32,
+        progress: item.progress.clamp(0.0, 1.0),
         size_text: if item.size > 0 {
-            var_pkg::human_size(item.size).into()
+            var_pkg::human_size_gb(item.size).into()
         } else {
             "".into()
         },

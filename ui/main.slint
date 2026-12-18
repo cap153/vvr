@@ -82,13 +82,21 @@ export component MainWindow inherits Window {
     in property <int> complete-failed-count: 0;
     in property <int> complete-scan-done: 0;
     in property <string> complete-size-text: "";
+    in property <string> complete-downloaded-size: "";
     in property <[MissingDepRow]> complete-items: [];
     in property <string> complete-path: "";
+    in property <string> complete-temp-dir: "";
+    in property <bool> complete-cleaning: false;
+    in property <bool> complete-clean-visible: false;
+    in property <bool> complete-can-copy-links: false;
+    in property <bool> complete-can-copy-missing: false;
+    in property <[string]> complete-clean-roots: [];
     in property <[TreeRow]> complete-path-tree: [];
     in property <string> complete-error-text: "";
     in property <int> complete-files-done: 0;
     in property <int> complete-files-total: 0;
     in property <string> complete-bytes-done: "";
+    in property <float> complete-progress: 0;
     in property <string> complete-bytes-total: "";
     /// 预览页名称搜索：输入内容和是否有有效结果条件。
     in-out property <string> search-text: "";
@@ -293,6 +301,10 @@ export component MainWindow inherits Window {
     callback complete-browse();
     callback complete-path-toggle(path: string);
     callback complete-path-picked(path: string);
+    callback complete-open-path(path: string);
+    callback complete-clean-temp();
+    callback complete-copy-links();
+    callback complete-copy-missing();
 
     callback tree-select(path: string, index: int);
     callback tree-toggle(path: string);
@@ -1203,13 +1215,21 @@ export component MainWindow inherits Window {
         failed-count: root.complete-failed-count;
         scan-done: root.complete-scan-done;
         size-text: root.complete-size-text;
+        downloaded-size: root.complete-downloaded-size;
         items: root.complete-items;
         path: root.complete-path;
+        temp-dir: root.complete-temp-dir;
+        cleaning: root.complete-cleaning;
+        clean-visible: root.complete-clean-visible;
+        can-copy-links: root.complete-can-copy-links;
+        can-copy-missing: root.complete-can-copy-missing;
+        clean-roots: root.complete-clean-roots;
         path-tree: root.complete-path-tree;
         error-text: root.complete-error-text;
         files-done: root.complete-files-done;
         files-total: root.complete-files-total;
         bytes-done: root.complete-bytes-done;
+        progress: root.complete-progress;
         bytes-total: root.complete-bytes-total;
         close => { root.complete-close(); }
         download => { root.complete-download(); }
@@ -1217,6 +1237,10 @@ export component MainWindow inherits Window {
         browse => { root.complete-browse(); }
         path-toggle(path) => { root.complete-path-toggle(path); }
         path-picked(path) => { root.complete-path-picked(path); }
+        open-path(path) => { root.complete-open-path(path); }
+        clean-temp => { root.complete-clean-temp(); }
+        copy-links => { root.complete-copy-links(); }
+        copy-missing => { root.complete-copy-missing(); }
     }
 
     if (root.cover-open) : CoverPicker {

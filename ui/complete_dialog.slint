@@ -64,9 +64,11 @@ component StatusBadge inherits Rectangle {
     width: status-txt.preferred-width + 18px;
     height: 22px;
     border-radius: 4px;
-    background: root.status == 1 || root.status == 3 || root.status == 4
-        ? (#60A5FA).transparentize(0.88)
-        : (root.status == 5 ? Theme.danger.transparentize(0.88) : #ffffff0a);
+    background: root.status == 4
+        ? (#79c78d).transparentize(0.86)
+        : (root.status == 1 || root.status == 3
+            ? (#60A5FA).transparentize(0.88)
+            : (root.status == 5 ? Theme.danger.transparentize(0.88) : #ffffff0a));
 
     status-txt := Text {
         width: 100%;
@@ -80,12 +82,57 @@ component StatusBadge inherits Rectangle {
                     : (root.status == 4
                         ? I18n.complete_status_downloaded
                         : I18n.complete_status_failed)));
-        color: root.status == 1 || root.status == 3 || root.status == 4
-            ? #79b8e8
-            : (root.status == 5 ? Theme.danger : Theme.text-dim);
+        color: root.status == 4
+            ? #79c78d
+            : (root.status == 1 || root.status == 3
+                ? #79b8e8
+                : (root.status == 5 ? Theme.danger : Theme.text-dim));
         font-size: 10.5px;
         horizontal-alignment: center;
         vertical-alignment: center;
+    }
+}
+
+component ProgressLine inherits Rectangle {
+    in property <string> text: "";
+    in property <color> text-color: Theme.text-dim;
+    in property <bool> show-progress: false;
+    in property <float> progress: 0;
+
+    width: 100%;
+    height: root.show-progress
+        ? line-text.preferred-height + 6px + 3px
+        : line-text.preferred-height;
+    background: transparent;
+
+    line-text := Text {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: self.preferred-height;
+        text: root.text;
+        color: root.text-color;
+        font-size: 12px;
+        overflow: elide;
+    }
+
+    if (root.show-progress) : Rectangle {
+        x: 0px;
+        y: line-text.preferred-height + 6px;
+        width: 100%;
+        height: 3px;
+        border-radius: 2px;
+        background: #ffffff12;
+        clip: true;
+
+        Rectangle {
+            x: 0px;
+            y: 0px;
+            width: parent.width * root.progress;
+            height: 100%;
+            border-radius: 2px;
+            background: #79c78d;
+        }
     }
 }
 
@@ -98,13 +145,21 @@ export component CompleteDialog inherits Rectangle {
     in property <int> failed-count: 0;
     in property <int> scan-done: 0;
     in property <string> size-text: "";
+    in property <string> downloaded-size: "";
     in property <[MissingDepRow]> items: [];
     in property <string> path: "";
+    in property <string> temp-dir: "";
+    in property <bool> cleaning: false;
+    in property <bool> clean-visible: false;
+    in property <bool> can-copy-links: false;
+    in property <bool> can-copy-missing: false;
+    in property <[string]> clean-roots: [];
     in property <[TreeRow]> path-tree: [];
     in property <string> error-text: "";
     in property <int> files-done: 0;
     in property <int> files-total: 0;
     in property <string> bytes-done: "";
+    in property <float> progress: 0;
     in property <string> bytes-total: "";
 
     callback close();
@@ -113,9 +168,17 @@ export component CompleteDialog inherits Rectangle {
     callback browse();
     callback path-toggle(string);
     callback path-picked(string);
+    callback open-path(string);
+    callback clean-temp();
+    callback copy-links();
+    callback copy-missing();
 
     private property <bool> path-open: false;
-    private property <bool> busy: root.stage == 1 || root.stage == 3;
+    private property <bool> close-confirm: false;
+    private property <bool> clean-confirm: false;
+    private property <length> clean-list-height:
+        max(44px, min(220px, root.clean-roots.length * 32px + 12px));
+    private property <bool> busy: root.stage == 1 || root.stage == 3 || root.cleaning;
     private property <bool> can-download:
         !root.busy
         && root.stage != 1
@@ -138,6 +201,15 @@ export component CompleteDialog inherits Rectangle {
             width: 100%;
             height: 100%;
             clicked => { }
+        }
+    }
+
+    changed stage => {
+        if (root.stage != 3) {
+            root.close-confirm = false;
+        }
+        if (root.stage == 1 || root.stage == 3) {
+            root.clean-confirm = false;
         }
     }
 
@@ -175,7 +247,13 @@ export component CompleteDialog inherits Rectangle {
                 }
 
                 CloseButton {
-                    clicked => { root.close(); }
+                    clicked => {
+                        if (root.stage == 3) {
+                            root.close-confirm = true;
+                        } else {
+                            root.close();
+                        }
+                    }
                 }
             }
 
@@ -193,30 +271,28 @@ export component CompleteDialog inherits Rectangle {
                 overflow: elide;
             }
 
-            if (root.stage != 1 && root.stage != 5 && root.downloadable-count > 0) : Text {
-                text: I18n.complete_size(root.size-text);
-                color: Theme.text-dim;
-                font-size: 12px;
-                overflow: elide;
-            }
-
-            if (root.stage == 3) : Text {
-                text: I18n.complete_download_progress(
-                    root.files-done,
-                    root.files-total,
-                    root.bytes-done,
-                    root.bytes-total
-                );
-                color: Theme.accent;
-                font-size: 12px;
-                overflow: elide;
-            }
-
-            if (root.stage == 4) : Text {
-                text: I18n.complete_finished(root.downloaded-count, root.failed-count);
-                color: root.failed-count > 0 ? Theme.danger : #79c78d;
-                font-size: 12px;
-                overflow: elide;
+            if ((root.stage == 2 && root.downloadable-count > 0) || root.stage == 3 || root.stage == 4) : ProgressLine {
+                text: root.stage == 2
+                    ? I18n.complete_size(root.size-text)
+                    : (root.stage == 3
+                        ? I18n.complete_download_progress(
+                            root.files-done,
+                            root.files-total,
+                            root.bytes-done,
+                            root.bytes-total
+                        )
+                        : I18n.complete_finished(
+                            root.downloaded-count,
+                            root.failed-count,
+                            root.downloaded-size
+                        ));
+                text-color: root.stage == 2
+                    ? Theme.text-dim
+                    : (root.stage == 3
+                        ? Theme.accent
+                        : (root.failed-count > 0 ? Theme.danger : #79c78d));
+                show-progress: (root.stage == 3 || root.stage == 4) && root.files-total > 0;
+                progress: root.progress;
             }
 
             if (root.stage == 5) : Text {
@@ -271,7 +347,18 @@ export component CompleteDialog inherits Rectangle {
                             width: 100%;
                             height: 40px;
                             border-radius: 6px;
-                            background: Theme.card-bg;
+                            background: item.status == 4
+                                ? (#79c78d).transparentize(0.84)
+                                : Theme.card-bg;
+                            clip: true;
+
+                            if (item.status != 4 && item.progress > 0) : Rectangle {
+                                x: 0px;
+                                y: 0px;
+                                width: parent.width * item.progress;
+                                height: 100%;
+                                background: (#79c78d).transparentize(0.84);
+                            }
 
                             HorizontalLayout {
                                 padding-left: 10px;
@@ -402,10 +489,32 @@ export component CompleteDialog inherits Rectangle {
             HorizontalLayout {
                 height: 34px;
                 spacing: 12px;
-                alignment: end;
+                cross-axis-alignment: center;
+
+                if (root.clean-visible) : DialogButton {
+                    text: I18n.complete_clean_temp;
+                    danger: true;
+                    enabled: !root.busy && !root.cleaning;
+                    clicked => { root.clean-confirm = true; }
+                }
+
+                if (root.can-copy-links) : DialogButton {
+                    text: I18n.complete_copy_links;
+                    tone: 1;
+                    clicked => { root.copy_links(); }
+                }
+
+                if (root.can-copy-missing) : DialogButton {
+                    text: I18n.complete_copy_missing;
+                    tone: 1;
+                    clicked => { root.copy_missing(); }
+                }
+
+                Rectangle { horizontal-stretch: 1; background: transparent; }
 
                 DialogButton {
                     text: I18n.complete_rescan;
+                    tone: 2;
                     enabled: !root.busy;
                     clicked => { root.rescan(); }
                 }
@@ -415,6 +524,260 @@ export component CompleteDialog inherits Rectangle {
                     primary: root.can-download;
                     enabled: root.can-download;
                     clicked => { if (root.can-download) { root.download(); } }
+                }
+            }
+        }
+    }
+
+    if (root.clean-confirm && !root.busy) : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        background: transparent;
+
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            background: #000000;
+            opacity: 0.45;
+
+            TouchArea {
+                width: 100%;
+                height: 100%;
+                clicked => { }
+            }
+        }
+
+        clean-card := Rectangle {
+            width: min(parent.width - 80px, 420px);
+            height: clean-layout.preferred-height;
+            x: (parent.width - self.width) / 2;
+            y: max(16px, (parent.height - self.height) / 2);
+            background: Theme.input-bg;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.card-border;
+
+            clean-layout := VerticalLayout {
+                padding-left: 24px;
+                padding-right: 24px;
+                padding-top: 20px;
+                padding-bottom: 20px;
+                spacing: 14px;
+                alignment: start;
+
+                HorizontalLayout {
+                    height: 24px;
+
+                    Text {
+                        text: I18n.complete_clean_title;
+                        color: Theme.text;
+                        font-size: 16px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+
+                    CloseButton {
+                        clicked => { root.clean-confirm = false; }
+                    }
+                }
+
+                Text {
+                    text: I18n.complete_clean_message;
+                    color: Theme.text-dim;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                }
+
+                if (root.clean-roots.length > 0) : Rectangle {
+                    width: 100%;
+                    height: root.clean-list-height;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: Theme.card-border;
+                    background: Theme.bg;
+                    clip: true;
+
+                    ScrollView {
+                        width: 100%;
+                        height: 100%;
+                        content-width: self.visible-width;
+
+                        VerticalLayout {
+                            width: 100%;
+                            padding: 6px;
+                            spacing: 4px;
+
+                            for path in root.clean-roots : Rectangle {
+                                width: 100%;
+                                height: 28px;
+                                border-radius: 4px;
+                                background: item-ta.has-hover
+                                    ? (#60A5FA).transparentize(0.86)
+                                    : transparent;
+
+                                Text {
+                                    x: 8px;
+                                    width: parent.width - 16px;
+                                    height: 100%;
+                                    text: path;
+                                    color: Theme.accent;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+
+                                item-ta := TouchArea {
+                                    width: 100%;
+                                    height: 100%;
+                                    clicked => { root.open_path(path); }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    height: 34px;
+                    spacing: 12px;
+                    alignment: end;
+
+                    DialogButton {
+                        text: I18n.cancel;
+                        clicked => { root.clean-confirm = false; }
+                    }
+
+                    DialogButton {
+                        text: I18n.complete_clean_confirm;
+                        danger: true;
+                        clicked => {
+                            root.clean-confirm = false;
+                            root.clean_temp();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (root.close-confirm && root.stage == 3) : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        background: transparent;
+
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            background: #000000;
+            opacity: 0.45;
+
+            TouchArea {
+                width: 100%;
+                height: 100%;
+                clicked => { }
+            }
+        }
+
+        confirm-card := Rectangle {
+            width: min(parent.width - 80px, 420px);
+            height: confirm-layout.preferred-height;
+            x: (parent.width - self.width) / 2;
+            y: max(16px, (parent.height - self.height) / 2);
+            background: Theme.input-bg;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.card-border;
+
+            confirm-layout := VerticalLayout {
+                padding-left: 24px;
+                padding-right: 24px;
+                padding-top: 20px;
+                padding-bottom: 20px;
+                spacing: 14px;
+                alignment: start;
+
+                HorizontalLayout {
+                    height: 24px;
+
+                    Text {
+                        text: I18n.complete_close_title;
+                        color: Theme.text;
+                        font-size: 16px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+
+                    CloseButton {
+                        clicked => { root.close-confirm = false; }
+                    }
+                }
+
+                Text {
+                    text: I18n.complete_close_message;
+                    color: Theme.text-dim;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                }
+
+                Rectangle {
+                    width: 100%;
+                    height: temp-path-layout.preferred-height;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    background: temp-path-ta.has-hover && root.temp-dir != ""
+                        ? (#60A5FA).transparentize(0.86)
+                        : (#60A5FA).transparentize(0.93);
+                    border-color: temp-path-ta.has-hover && root.temp-dir != ""
+                        ? Theme.accent
+                        : Theme.card-border;
+
+                    temp-path-layout := VerticalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        padding-top: 8px;
+                        padding-bottom: 8px;
+
+                        Text {
+                            text: root.temp-dir == ""
+                                ? I18n.complete_close_temp_pending
+                                : root.temp-dir;
+                            color: root.temp-dir == "" ? Theme.text-dim : Theme.accent;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    temp-path-ta := TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        enabled: root.temp-dir != "";
+                        clicked => { root.open_path(root.temp-dir); }
+                    }
+                }
+
+                HorizontalLayout {
+                    height: 34px;
+                    spacing: 12px;
+                    alignment: end;
+
+                    DialogButton {
+                        text: I18n.cancel;
+                        clicked => { root.close-confirm = false; }
+                    }
+
+                    DialogButton {
+                        text: I18n.complete_close_confirm;
+                        primary: true;
+                        clicked => {
+                            root.close-confirm = false;
+                            root.close();
+                        }
+                    }
                 }
             }
         }

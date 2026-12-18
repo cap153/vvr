@@ -755,3 +755,13 @@ pub fn human_size(bytes: u64) -> String {
         format!("{:.0} KB", bytes as f64 / 1024.0)
     }
 }
+
+/// 依赖补全对话框使用：超过 1 GB 时改用 GB 显示。
+pub fn human_size_gb(bytes: u64) -> String {
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    if bytes as f64 >= GB {
+        format!("{:.2} GB", bytes as f64 / GB)
+    } else {
+        human_size(bytes)
+    }
+}

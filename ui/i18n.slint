@@ -80,6 +80,20 @@ export global I18n {
     out property <string> complete_status_downloaded: zh ? "已下载" : "Downloaded";
     out property <string> complete_status_failed: zh ? "下载失败" : "Failed";
     out property <string> complete_scan_failed: zh ? "扫描失败" : "Scan failed";
+    out property <string> complete_close_title: zh ? "确认关闭" : "Close while downloading";
+    out property <string> complete_close_message: zh
+        ? "关闭后会停止当前下载。未完成的文件会保留在以下临时目录（点击路径可在资源管理器中打开），下次可以继续："
+        : "Closing stops the current download. Unfinished files are kept in this temporary folder (click the path to open it in Explorer) and can be resumed next time:";
+    out property <string> complete_close_temp_pending: zh ? "正在准备临时目录…" : "Preparing temporary folder…";
+    out property <string> complete_close_confirm: zh ? "仍要关闭" : "Close anyway";
+    out property <string> complete_clean_temp: zh ? "清理临时文件" : "Clean temporary files";
+    out property <string> complete_copy_links: zh ? "复制下载链接" : "Copy links";
+    out property <string> complete_copy_missing: zh ? "复制未找到的包名" : "Copy missing names";
+    out property <string> complete_clean_title: zh ? "清理临时文件" : "Clean temporary files";
+    out property <string> complete_clean_message: zh
+        ? "会把以下临时文件夹整体移到回收站，包括所有未完成的下载文件（点击路径可在资源管理器中打开）："
+        : "The following temporary folders will be moved to the Recycle Bin, including unfinished downloads (click a path to open it in Explorer):";
+    out property <string> complete_clean_confirm: zh ? "移到回收站" : "Move to Recycle Bin";
 
     out property <string> sync_no_root: zh
         ? "所选游戏路径下没有 AddonPackages，请检查游戏路径"
@@ -350,13 +364,15 @@ export global I18n {
             + files_done + "/" + files_total + " · " + done_text + " / " + total_text;
     }
 
-    public pure function complete_finished(ok: int, failed: int) -> string {
+    public pure function complete_finished(ok: int, failed: int, size_text: string) -> string {
         if (failed > 0) {
             return zh
-                ? "已下载 " + ok + " 个依赖，失败 " + failed + " 个"
-                : "Downloaded " + ok + ", failed " + failed;
+                ? "已下载 " + ok + " 个依赖，共 " + size_text + "，失败 " + failed + " 个"
+                : "Downloaded " + ok + ", " + size_text + " total, " + failed + " failed";
         }
-        return zh ? "已下载 " + ok + " 个依赖" : "Downloaded " + ok + " dependencies";
+        return zh
+            ? "已下载 " + ok + " 个依赖，共 " + size_text
+            : "Downloaded " + ok + " dependencies, " + size_text + " total";
     }
 
     public pure function delete_question(name: string) -> string {

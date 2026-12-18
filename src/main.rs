@@ -17,6 +17,7 @@ mod settings;
 mod sort;
 mod library;
 mod thumbs;
+mod tmp_store;
 mod tray;
 mod update;
 mod var_pkg;

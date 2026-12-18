@@ -26,6 +26,7 @@ pub struct MissingDep {
     pub required: String,
     pub base: String,
     pub status: u8,
+    pub progress: f32,
     pub size: u64,
     pub download_url: String,
     pub filename: String,
@@ -40,6 +41,7 @@ impl MissingDep {
             required: key.raw_version.clone(),
             base: key.base(),
             status: STATUS_UNAVAILABLE,
+            progress: 0.0,
             size: 0,
             download_url: String::new(),
             filename: String::new(),
@@ -336,14 +338,16 @@ fn fetch_plan_dependencies(
     client: &HubClient,
     plans: &[DownloadPlan],
     cancel: &Arc<AtomicBool>,
+    max_workers: usize,
 ) -> Vec<(usize, PlanMetaResult)> {
     if plans.is_empty() {
         return Vec::new();
     }
+    let max_workers = max_workers.clamp(1, 8);
     let next = AtomicUsize::new(0);
     std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(plans.len().min(8));
-        for _ in 0..plans.len().clamp(1, 8) {
+        let mut handles = Vec::with_capacity(plans.len().min(max_workers));
+        for _ in 0..plans.len().clamp(1, max_workers) {
             let client = client.clone();
             let cancel = Arc::clone(cancel);
             let next = &next;
@@ -398,6 +402,7 @@ pub fn scan(
         let _ = tx.send(ScanEvent::Done(entries));
         return;
     }
+    let proxied = !matches!(&proxy, ProxyMode::None);
     let client = match HubClient::new(&proxy) {
         Ok(client) => client,
         Err(err) => {
@@ -552,7 +557,8 @@ pub fn scan(
             }
         }
         let _ = tx.send(ScanEvent::Progress { done: processed });
-        let results = fetch_plan_dependencies(&client, &plans, &cancel);
+        let results =
+            fetch_plan_dependencies(&client, &plans, &cancel, if proxied { 4 } else { 8 });
         if cancel.load(Ordering::Acquire) {
             return;
         }
@@ -644,6 +650,7 @@ pub struct DownloadItem {
 }
 
 pub enum DownloadEvent {
+    TempDir { path: String },
     Started { index: usize },
     Progress {
         done: u64,
@@ -651,6 +658,7 @@ pub enum DownloadEvent {
         files_done: u32,
         files_total: u32,
     },
+    ItemProgress { index: usize, progress: f32 },
     Finished { index: usize, error: Option<String> },
     Done { ok: u32 },
 }
@@ -675,13 +683,19 @@ pub fn download_all(
             return;
         }
     };
+    let temp_dir = crate::tmp_store::target_temp_root(&dir)
+        .unwrap_or_else(|_| dir.join(".vvr-temp"));
+    let _ = tx.send(DownloadEvent::TempDir {
+        path: temp_dir.to_string_lossy().to_string(),
+    });
     let total_bytes: u64 = items.iter().map(|item| item.size).sum();
     let total_files = items.len() as u32;
     let done_bytes = AtomicU64::new(0);
     let done_files = AtomicU32::new(0);
     let ok_count = AtomicU32::new(0);
     let next = AtomicUsize::new(0);
-    let worker_count = items.len().clamp(1, 4);
+    let proxied = !matches!(&proxy, ProxyMode::None);
+    let worker_count = items.len().clamp(1, if proxied { 2 } else { 4 });
     std::thread::scope(|scope| {
         for _ in 0..worker_count {
             let client = client.clone();
@@ -704,19 +718,43 @@ pub fn download_all(
                     };
                     let _ = tx.send(DownloadEvent::Started { index: item.index });
                     let last = Cell::new(0u64);
+                    let last_progress = Cell::new(0.0f32);
                     let result = client.download(
                         &item.download_url,
                         &item.filename,
                         item.size,
                         dir,
                         &cancel,
-                        &|done, _| {
-                            let delta = done.saturating_sub(last.get());
-                            last.set(done);
-                            if delta == 0 {
+                        &|done, total| {
+                            let denom = if total > 0 { total } else { item.size };
+                            if denom > 0 {
+                                let progress =
+                                    ((done as f64 / denom as f64).clamp(0.0, 1.0)) as f32;
+                                if (progress - last_progress.get()).abs() > 0.0005 {
+                                    last_progress.set(progress);
+                                    let _ = tx.send(DownloadEvent::ItemProgress {
+                                        index: item.index,
+                                        progress,
+                                    });
+                                }
+                            }
+                            let prev = last.get();
+                            if done == prev {
                                 return;
                             }
-                            let total_done = done_bytes.fetch_add(delta, Ordering::Relaxed) + delta;
+                            last.set(done);
+                            let total_done = if done > prev {
+                                let delta = done - prev;
+                                done_bytes.fetch_add(delta, Ordering::Relaxed) + delta
+                            } else {
+                                let back = prev - done;
+                                let _ = done_bytes.try_update(
+                                    Ordering::Relaxed,
+                                    Ordering::Relaxed,
+                                    |cur| Some(cur.saturating_sub(back)),
+                                );
+                                done_bytes.load(Ordering::Relaxed)
+                            };
                             let _ = tx.send(DownloadEvent::Progress {
                                 done: total_done,
                                 total: total_bytes,
@@ -740,8 +778,13 @@ pub fn download_all(
                             ok_count.fetch_add(1, Ordering::Relaxed);
                         }
                         Err(_) => {
-                            if last.get() > 0 {
-                                done_bytes.fetch_sub(last.get(), Ordering::Relaxed);
+                            let contribution = last.get();
+                            if contribution > 0 {
+                                let _ = done_bytes.try_update(
+                                    Ordering::Relaxed,
+                                    Ordering::Relaxed,
+                                    |cur| Some(cur.saturating_sub(contribution)),
+                                );
                             }
                         }
                     }

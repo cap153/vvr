@@ -144,6 +144,7 @@ struct State {
     /// 启动后首次显示预览页时，把上次选中的目录滚进可视区。
     pending_tree_reveal: bool,
     tree_reveal_wait: u8,
+    tree_reveal_settle: bool,
     pending_lib_scroll: Option<PendingScrollY>,
     lib_reveal_wait: u8,
     pending_settings_scroll: Option<PendingScrollY>,
@@ -736,6 +737,7 @@ pub fn run() {
             pending_tree_scroll: None,
             pending_tree_reveal: true,
             tree_reveal_wait: 3,
+            tree_reveal_settle: false,
             pending_lib_scroll: None,
             lib_reveal_wait: 0,
             pending_settings_scroll: None,
@@ -1174,10 +1176,19 @@ impl App {
                     .take()
                     .map(|p| p.y)
                     .unwrap_or_else(|| self.ui.get_tree_scroll_pos().max(0.0));
+                st.pending_scroll = None;
             } else if st.page == 0 {
-                st.lib_scroll = self.ui.get_library_scroll_pos().max(0.0);
+                st.lib_scroll = st
+                    .pending_lib_scroll
+                    .take()
+                    .map(|p| p.y)
+                    .unwrap_or_else(|| self.ui.get_library_scroll_pos().max(0.0));
             } else if st.page == 2 {
-                st.settings_scroll = self.ui.get_settings_scroll_pos().max(0.0);
+                st.settings_scroll = st
+                    .pending_settings_scroll
+                    .take()
+                    .map(|p| p.y)
+                    .unwrap_or_else(|| self.ui.get_settings_scroll_pos().max(0.0));
             }
             release_model_images(&mut st);
             clear_image_cache(&mut st);
@@ -1233,16 +1244,15 @@ impl App {
             let st = self.st.borrow();
             (st.lib_scroll, st.settings_scroll)
         };
+        if page == 0 {
+            self.st.borrow_mut().pending_lib_scroll = Some(PendingScrollY {
+                y: lib_y,
+                settle: false,
+            });
+        }
         self.rebuild_libraries();
         if page == 0 {
-            {
-                let mut st = self.st.borrow_mut();
-                st.lib_scroll = lib_y;
-                st.pending_lib_scroll = Some(PendingScrollY {
-                    y: lib_y,
-                    settle: false,
-                });
-            }
+            self.st.borrow_mut().lib_scroll = lib_y;
             self.ui.set_library_scroll_target(lib_y);
         } else if page == 1 {
             self.rebuild_cards();
@@ -3240,20 +3250,6 @@ impl App {
         });
     }
 
-    fn apply_cards_scroll_now(self: &Rc<Self>, key: &str, page: usize) {
-        let y = self
-            .st
-            .borrow()
-            .scroll_memo
-            .get(&(key.to_string(), page))
-            .copied()
-            .unwrap_or(0.0);
-        self.st.borrow_mut().pending_scroll = None;
-        self.ui.set_cards_scroll_target(y);
-        let token = self.ui.get_cards_scroll_token().wrapping_add(1);
-        self.ui.set_cards_scroll_token(token);
-    }
-
     fn rebuild_cards_keep_scroll(self: &Rc<Self>) {
         let restore = {
             let mut st = self.st.borrow_mut();
@@ -3273,6 +3269,9 @@ impl App {
     fn poll_pending_scroll(self: &Rc<Self>) {
         let y = {
             let mut st = self.st.borrow_mut();
+            if st.models_released {
+                return;
+            }
             let Some(mut pending) = st.pending_scroll.take() else {
                 return;
             };
@@ -3299,6 +3298,9 @@ impl App {
     fn poll_pending_tree_scroll(self: &Rc<Self>) {
         let y = {
             let mut st = self.st.borrow_mut();
+            if st.models_released {
+                return;
+            }
             let Some(mut pending) = st.pending_tree_scroll.take() else {
                 return;
             };
@@ -3321,6 +3323,9 @@ impl App {
     fn poll_pending_lib_scroll(self: &Rc<Self>) {
         let y = {
             let mut st = self.st.borrow_mut();
+            if st.models_released {
+                return;
+            }
             let Some(mut pending) = st.pending_lib_scroll.take() else {
                 return;
             };
@@ -3343,6 +3348,9 @@ impl App {
     fn poll_pending_settings_scroll(self: &Rc<Self>) {
         let y = {
             let mut st = self.st.borrow_mut();
+            if st.models_released {
+                return;
+            }
             let Some(mut pending) = st.pending_settings_scroll.take() else {
                 return;
             };
@@ -3377,12 +3385,19 @@ impl App {
                     .take()
                     .map(|p| p.y)
                     .unwrap_or_else(|| self.ui.get_tree_scroll_pos().max(0.0));
+                st.pending_scroll = None;
             } else if st.page == 0 {
-                st.pending_lib_scroll = None;
-                st.lib_scroll = self.ui.get_library_scroll_pos().max(0.0);
+                st.lib_scroll = st
+                    .pending_lib_scroll
+                    .take()
+                    .map(|p| p.y)
+                    .unwrap_or_else(|| self.ui.get_library_scroll_pos().max(0.0));
             } else if st.page == 2 {
-                st.pending_settings_scroll = None;
-                st.settings_scroll = self.ui.get_settings_scroll_pos().max(0.0);
+                st.settings_scroll = st
+                    .pending_settings_scroll
+                    .take()
+                    .map(|p| p.y)
+                    .unwrap_or_else(|| self.ui.get_settings_scroll_pos().max(0.0));
             }
             st.page = page;
             let tree_y = if page == 1 { st.tree_scroll } else { 0.0 };
@@ -3395,8 +3410,22 @@ impl App {
             };
             let lib_y = if page == 0 { st.lib_scroll } else { 0.0 };
             let settings_y = if page == 2 { st.settings_scroll } else { 0.0 };
-            if page == 1 {
+            if page == 0 {
+                st.pending_lib_scroll = Some(PendingScrollY {
+                    y: lib_y,
+                    settle: false,
+                });
+            } else if page == 1 {
+                st.pending_tree_scroll = Some(PendingScrollY {
+                    y: tree_y,
+                    settle: false,
+                });
                 st.pending_scroll = None;
+            } else if page == 2 {
+                st.pending_settings_scroll = Some(PendingScrollY {
+                    y: settings_y,
+                    settle: false,
+                });
             }
             remember_nav(&mut st);
             (tree_y, cards_y, lib_y, settings_y)
@@ -3412,12 +3441,7 @@ impl App {
         }
         self.ui.set_page(page);
         if page == 0 {
-            let token = self.ui.get_library_scroll_token().wrapping_add(1);
-            self.ui.set_library_scroll_token(token);
             self.reveal_pending_library();
-        } else if page == 2 {
-            let token = self.ui.get_settings_scroll_token().wrapping_add(1);
-            self.ui.set_settings_scroll_token(token);
         }
         if page != 2 {
             self.ui.set_settings_game_open(false);
@@ -3440,16 +3464,7 @@ impl App {
                 )
             };
             if need_tree {
-                self.st.borrow_mut().pending_tree_scroll = Some(PendingScrollY {
-                    y: tree_y,
-                    settle: false,
-                });
                 self.rebuild_tree();
-            } else {
-                self.st.borrow_mut().pending_tree_scroll = None;
-                self.ui.set_tree_scroll_target(tree_y);
-                let token = self.ui.get_tree_scroll_token().wrapping_add(1);
-                self.ui.set_tree_scroll_token(token);
             }
             if need_cards {
                 self.rebuild_cards();
@@ -3459,7 +3474,7 @@ impl App {
                 (cards_view_key(&st), st.card_page)
             };
             if let Some(key) = key {
-                self.apply_cards_scroll_now(&key, page);
+                self.schedule_cards_scroll(key, page);
             }
         }
         if page == 2 {
@@ -3787,6 +3802,7 @@ impl App {
                 st.var_picker_tree.set_vec(Vec::new());
                 clear_image_cache(&mut st);
                 st.cards.set_vec(Vec::new());
+                st.tree_reveal_settle = false;
                 st.tree.set_vec(Vec::new());
                 st.cards_dirty = true;
                 if st.search_active {
@@ -4420,6 +4436,7 @@ impl App {
         let mut st = self.st.borrow_mut();
         if !st.pending_tree_reveal
             || st.page != 1
+            || st.models_released
             || st.pending_tree_scroll.is_some()
             || !WINDOW_SHOWN.load(Ordering::Acquire)
         {
@@ -4460,21 +4477,26 @@ impl App {
             st.tree_reveal_wait -= 1;
             return;
         }
+        // 启动扫描和预设扫描完成前，树行还会增减/重建；此时按旧行号滚动可能
+        // 在扫描结束后失效，所以等模型稳定后再找选中的行。
+        if st.scan_rx.is_some() || st.delta_rx.is_some() || !st.preset_rx.is_empty() {
+            return;
+        }
         let Some(idx) = (0..st.tree.row_count()).find(|&i| {
             st.tree
                 .row_data(i)
                 .is_some_and(|row| row.selected && !row.header)
         }) else {
-            // 启动扫描还没完成时，上次选中的深层目录还没出现在树里，继续等它出现；
-            // 扫描结束后仍没有可见的选中行（例如所属分区被收起），就别再每轮轮询。
-            let scanning = st.scan_rx.is_some()
-                || st.delta_rx.is_some()
-                || !st.preset_rx.is_empty();
-            if !scanning {
-                st.pending_tree_reveal = false;
-            }
+            // 扫描结束后仍没有可见的选中行（例如所属分区被收起），别再每轮轮询。
+            st.pending_tree_reveal = false;
             return;
         };
+        // 树模型刚换完时 layout 还没更新，直接设 content-y 会被旧的 content-height 夹回旧位置。
+        // 先等一轮，让 Slint 完成布局后再滚动。
+        if !st.tree_reveal_settle {
+            st.tree_reveal_settle = true;
+            return;
+        }
         st.pending_tree_reveal = false;
         drop(st);
         self.ui.set_tree_reveal_index(idx as i32);
@@ -4504,7 +4526,7 @@ impl App {
             let Some(key) = st.pending_lib_reveal.clone() else {
                 return;
             };
-            if st.page != 0 {
+            if st.page != 0 || st.models_released {
                 return;
             }
             let Some(idx) = st.libs.iter().position(|l| path_key(&l.path) == key) else {
@@ -4525,18 +4547,25 @@ impl App {
     }
 
     fn rebuild_libraries(self: &Rc<Self>) {
-        let (lib_scroll, on_lib_page) = {
+        let (lib_scroll, on_lib_page, apply_scroll) = {
             let st = self.st.borrow();
             let on_lib_page = st.page == 0;
+            let has_pending = st.pending_lib_scroll.is_some();
             let y = if on_lib_page {
                 st.pending_lib_scroll
                     .as_ref()
                     .map(|p| p.y)
-                    .unwrap_or_else(|| self.ui.get_library_scroll_pos().max(0.0))
+                    .unwrap_or_else(|| {
+                        if st.models_released {
+                            st.lib_scroll
+                        } else {
+                            self.ui.get_library_scroll_pos().max(0.0)
+                        }
+                    })
             } else {
                 st.lib_scroll
             };
-            (y, on_lib_page)
+            (y, on_lib_page, on_lib_page && !st.models_released && !has_pending)
         };
         let mut jobs = Vec::new();
         {
@@ -4618,10 +4647,16 @@ impl App {
             } else {
                 st.lib_scroll = lib_scroll;
             }
+            if let Some(pending) = &mut st.pending_lib_scroll {
+                pending.settle = false;
+            }
+            if st.pending_lib_reveal.is_some() {
+                st.lib_reveal_wait = 2;
+            }
         }
         if self.st.borrow().libs.is_empty() {
             self.ui.set_library_scroll_pos(0.0);
-        } else if on_lib_page {
+        } else if on_lib_page && apply_scroll {
             self.ui.set_library_scroll_target(lib_scroll);
             let token = self.ui.get_library_scroll_token().wrapping_add(1);
             self.ui.set_library_scroll_token(token);
@@ -4924,16 +4959,28 @@ impl App {
         }
         let scroll = if st.page == 1 {
             st.pending_tree_scroll
-                .take()
+                .as_ref()
                 .map(|p| p.y)
-                .unwrap_or_else(|| self.ui.get_tree_scroll_pos().max(0.0))
+                .unwrap_or_else(|| {
+                    if st.models_released {
+                        st.tree_scroll
+                    } else {
+                        self.ui.get_tree_scroll_pos().max(0.0)
+                    }
+                })
         } else {
             st.tree_scroll
         };
+        let apply_scroll =
+            st.page == 1 && st.pending_tree_scroll.is_none() && !st.models_released;
         st.tree_scroll = scroll;
         st.tree_stale = false;
+        st.tree_reveal_settle = false;
+        if let Some(pending) = &mut st.pending_tree_scroll {
+            pending.settle = false;
+        }
         st.tree.set_vec(rows);
-        if st.page == 1 {
+        if apply_scroll {
             self.ui.set_tree_scroll_target(scroll);
             let token = self.ui.get_tree_scroll_token().wrapping_add(1);
             self.ui.set_tree_scroll_token(token);
@@ -4941,6 +4988,9 @@ impl App {
     }
 
     fn rebuild_cards(self: &Rc<Self>) {
+        if let Some(pending) = &mut self.st.borrow_mut().pending_scroll {
+            pending.settle = false;
+        }
         self.ui.invoke_clear_name_tip();
         let search_active = self.st.borrow().search_active;
         if search_active {

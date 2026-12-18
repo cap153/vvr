@@ -185,6 +185,7 @@ export component RuleDialog inherits Rectangle {
     /// 每次新增条件后 +1，用于把条件列表滚到底部。
     in property <int> scroll-token: 0;
     private property <bool> scroll-pending: false;
+    private property <int> scroll-ticks: 0;
     private property <bool> has-scroll: false;
     private property <length> list-scroll-y: 0px;
     private property <length> match-label-w: max(
@@ -234,7 +235,10 @@ export component RuleDialog inherits Rectangle {
     height: 100%;
     background: transparent;
 
-    changed scroll-token => { root.scroll-pending = true; }
+    changed scroll-token => {
+        root.scroll-ticks = 0;
+        root.scroll-pending = true;
+    }
 
     Rectangle {
         width: 100%;
@@ -643,10 +647,13 @@ export component RuleDialog inherits Rectangle {
                             interval: 30ms;
                             running: root.scroll-pending;
                             triggered => {
-                                root.scroll-pending = false;
                                 conditions-scroll.content-y =
                                     -max(0px, conditions-scroll.content-height - conditions-scroll.height);
                                 root.list-scroll-y = conditions-scroll.content-y;
+                                root.scroll-ticks += 1;
+                                if (root.scroll-ticks >= 2) {
+                                    root.scroll-pending = false;
+                                }
                             }
                         }
                         }

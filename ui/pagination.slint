@@ -7,6 +7,8 @@ export component Pagination inherits Rectangle {
     in property <int> page-count: 1;
     in property <[int]> tokens: [];
     in property <int> page-size: 50;
+    /// 当前页实际显示的条目数（最后一页可能少于每页档位）。
+    in property <int> page-items: 0;
     callback page-selected(int);
     callback page-size-changed(int);
     private property <bool> size-open: false;
@@ -215,7 +217,7 @@ export component Pagination inherits Rectangle {
                 spacing: 5px;
 
                 Text {
-                    text: I18n.page_size_text(root.page-size);
+                    text: I18n.page_size_text(root.page-items);
                     color: (size-ta.has-hover || root.size-open) ? #ffffff : Theme.text;
                     font-size: 11.5px;
                     vertical-alignment: center;

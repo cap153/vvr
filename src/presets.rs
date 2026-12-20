@@ -59,6 +59,19 @@ impl Category {
     }
 }
 
+/// 游戏目录下全部预设直接引用到的包（用于孤儿包判断）。
+pub fn all_dependency_refs(game_root: &Path) -> Vec<String> {
+    let mut deps = Vec::new();
+    for cat in CATEGORIES {
+        for item in scan(&category_dir(game_root, &cat)) {
+            deps.extend(item.deps);
+        }
+    }
+    deps.sort();
+    deps.dedup();
+    deps
+}
+
 /// 游戏根目录 -> `Custom/Atom/Person`。
 pub fn person_dir(game_root: &Path) -> PathBuf {
     game_root.join("Custom").join("Atom").join("Person")

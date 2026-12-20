@@ -1,0 +1,545 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme, TreeRow, VarCard, TipLine } from "theme.slint";
+import { DialogButton } from "dialog.slint";
+import { I18n } from "i18n.slint";
+import { CheckToggle, TreeRowView } from "tree_row.slint";
+import { VarCardView } from "var_card.slint";
+import { Pagination } from "pagination.slint";
+import { SearchBox } from "search_box.slint";
+
+component CloseButton inherits Rectangle {
+    callback clicked();
+
+    width: 24px;
+    height: 24px;
+    border-radius: 4px;
+    background: ta.has-hover ? Theme.close-hover : transparent;
+
+    Path {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 9px;
+        height: 9px;
+        viewbox-width: 10;
+        viewbox-height: 10;
+        stroke: ta.has-hover ? #ffffff : Theme.text-dim;
+        stroke-width: 1.1px;
+        stroke-line-cap: round;
+        commands: "M 1.2 1.2 L 8.8 8.8 M 8.8 1.2 L 1.2 8.8";
+    }
+
+    ta := TouchArea {
+        width: 100%;
+        height: 100%;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component OrphanDialog inherits Rectangle {
+    in property <bool> open: false;
+    in property <bool> scanning: false;
+    in property <bool> deleting: false;
+    in property <[TreeRow]> tree: [];
+    in property <[VarCard]> cards: [];
+    in property <int> page-index: 1;
+    in property <int> page-count: 1;
+    in property <[int]> page-tokens: [];
+    in property <int> page-size: 50;
+    in-out property <string> search-text: "";
+    in-out property <int> scroll-token: 0;
+    in property <length> scroll-target: 0px;
+    in property <bool> mouse-pressed: false;
+    in property <int> selected-count: 0;
+    in property <[string]> selected-names: [];
+    in property <int> delete-failed-count: 0;
+    in property <bool> scan-failed: false;
+    in property <bool> search-active: false;
+    in property <int> page-check: 0;
+    in property <int> search-check: 0;
+
+    callback closed();
+    callback confirm-delete();
+    callback tree-select(path: string, index: int);
+    callback tree-toggle(path: string);
+    callback tree-toggle-all(path: string);
+    callback card-toggle(index: int);
+    callback search-edited(text: string);
+    callback page-selected(page: int);
+    callback page-size-changed(size: int);
+    callback page-toggle();
+    callback search-toggle();
+    callback scroll-changed(y: length);
+
+    private property <bool> confirm-open: false;
+    private property <length> scroll-pos: -picker-scroll.content-y;
+    private property <bool> scroll-pending: false;
+    private property <int> scroll-ticks: 0;
+    private property <length> confirm-list-height:
+        max(44px, min(220px, root.selected-names.length * 28px + 12px));
+    private property <[TipLine]> tip-lines: [];
+    private property <string> tip-owner: "";
+    private property <string> tip-measure: "";
+    private property <length> tip-ax: 0px;
+    private property <length> tip-ay: 0px;
+    private property <length> tip-aw: 0px;
+    private property <length> tip-w: Math.min(
+        Math.max(tip-measure-text.preferred-width + 18px, 160px),
+        root.width - 16px
+    );
+    private property <length> tip-h: root.tip-lines.length * 18px + 12px;
+    private property <length> tip-x: Math.max(
+        8px,
+        Math.min(
+            root.width - root.tip-w - 8px,
+            root.tip-ax + root.tip-aw / 2 - root.tip-w / 2
+        )
+    );
+    private property <length> tip-y: Math.max(
+        8px,
+        Math.min(root.tip-ay, root.height - root.tip-h - 8px)
+    );
+
+    function clear-tip() {
+        root.tip-lines = [];
+        root.tip-owner = "";
+    }
+
+    changed cards => { root.clear-tip(); }
+    changed open => {
+        if (!root.open) {
+            root.confirm-open = false;
+        } else {
+            root.scroll-ticks = 0;
+            root.scroll-pending = true;
+        }
+    }
+    changed selected-count => {
+        if (root.selected-count == 0) {
+            root.confirm-open = false;
+        }
+    }
+
+    visible: root.open;
+    background: rgba(0, 0, 0, 0.55);
+    init => {
+        root.scroll-ticks = 0;
+        root.scroll-pending = true;
+    }
+    changed scroll-token => {
+        root.scroll-ticks = 0;
+        root.scroll-pending = true;
+    }
+    changed scroll-pos => { root.scroll-changed(root.scroll-pos); }
+
+    Timer {
+        interval: 30ms;
+        running: root.scroll-pending;
+        triggered => {
+            picker-scroll.content-y = -root.scroll-target;
+            root.scroll-ticks += 1;
+            if (root.scroll-ticks >= 2) {
+                root.scroll-pending = false;
+            }
+        }
+    }
+
+    TouchArea {
+        width: 100%;
+        height: 100%;
+        clicked => { }
+    }
+
+    Rectangle {
+        x: 60px;
+        y: 40px;
+        width: parent.width - 120px;
+        height: parent.height - 80px;
+        border-radius: 10px;
+        border-width: 1px;
+        border-color: Theme.card-border;
+        background: Theme.bg;
+        clip: true;
+
+        TouchArea {
+            width: 100%;
+            height: 100%;
+            clicked => { }
+        }
+
+        VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+
+            Rectangle {
+                height: 34px;
+                background: transparent;
+
+                Text {
+                    x: 0px;
+                    y: 0px;
+                    height: 100%;
+                    text: I18n.orphan_title;
+                    color: Theme.text;
+                    font-size: 16px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+
+                SearchBox {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    width: Math.max(120px, Math.min(320px, parent.width - 360px));
+                    text <=> root.search-text;
+                    mouse-pressed: root.mouse-pressed;
+                    edited(t) => { root.search-edited(t); }
+                }
+
+                HorizontalLayout {
+                    x: 0px;
+                    width: 100%;
+                    height: 100%;
+                    alignment: end;
+                    spacing: 8px;
+
+                    DialogButton {
+                        text: I18n.cancel;
+                        enabled: !root.deleting;
+                        clicked => { root.closed(); }
+                    }
+
+                    DialogButton {
+                        text: root.deleting ? I18n.orphan_deleting : I18n.delete;
+                        danger: true;
+                        enabled: root.selected-count > 0 && !root.scanning && !root.deleting;
+                        clicked => {
+                            if (root.selected-count > 0) {
+                                root.confirm-open = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (root.scan-failed) : Text {
+                text: I18n.orphan_scan_failed;
+                color: Theme.danger;
+                font-size: 12px;
+                overflow: elide;
+            }
+
+            if (root.delete-failed-count > 0) : Text {
+                text: I18n.orphan_delete_failed(root.delete-failed-count);
+                color: Theme.danger;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+
+            HorizontalLayout {
+                vertical-stretch: 1;
+                min-height: 0px;
+                spacing: 12px;
+
+                Rectangle {
+                    width: 220px;
+                    border-radius: 8px;
+                    background: Theme.sidebar-bg;
+                    clip: true;
+
+                    ScrollView {
+                        width: 100%;
+                        height: 100%;
+                        content-width: self.visible-width;
+
+                        VerticalLayout {
+                            padding: 6px;
+                            spacing: 2px;
+
+                            for row[i] in root.tree : TreeRowView {
+                                item: root.tree[i];
+                                row-index: i;
+                                guide-gap: 2px;
+                                show-checkbox: true;
+                                show-zero-count: true;
+                                check-disabled: root.scanning || root.deleting;
+                                selected => { root.tree-select(root.tree[i].path, i); }
+                                toggled => { root.tree-toggle(root.tree[i].path); }
+                                toggled_all => { root.tree-toggle-all(root.tree[i].path); }
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    background: Theme.bg;
+
+                    if (root.cards.length == 0) : Text {
+                        width: 100%;
+                        height: 100%;
+                        text: root.scan-failed
+                            ? ""
+                            : (root.scanning
+                                ? I18n.orphan_scanning
+                                : (root.search-text == ""
+                                    ? I18n.orphan_empty
+                                    : I18n.search_empty));
+                        color: Theme.text-dim;
+                        font-size: 14px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    picker-scroll := ScrollView {
+                        width: parent.width + 29px;
+                        height: 100%;
+                        content-width: self.visible-width;
+
+                        property <length> grid-width: self.width - 29px;
+                        property <int> cols: Math.max(1, Math.floor((self.grid-width - 32px - 4px) / 170px));
+                        property <length> card-w: Math.max(130px, (self.grid-width - 32px - (self.cols - 1) * 12px) / self.cols);
+
+                        GridLayout {
+                            width: picker-scroll.grid-width;
+                            padding-left: 16px;
+                            padding-right: 16px;
+                            padding-bottom: 16px;
+                            padding-top: 6px;
+                            spacing: 12px;
+
+                            for card[i] in root.cards : VarCardView {
+                                row: i / picker-scroll.cols;
+                                col: Math.mod(i, picker-scroll.cols);
+                                min-width: picker-scroll.card-w;
+                                max-width: picker-scroll.card-w;
+                                height: picker-scroll.card-w + 48px;
+                                card: root.cards[i];
+                                card-index: i;
+                                show-meta: true;
+                                check-disabled: root.deleting || root.scanning;
+                                clicked => { root.card-toggle(i); }
+                                toggled => { root.card-toggle(i); }
+                                name-hover(idx, x, y, w, h, show) => {
+                                    if (idx >= 0 && idx < root.cards.length) {
+                                        if (show) {
+                                            root.tip-owner = root.cards[idx].key;
+                                            root.tip-lines = root.cards[idx].tip-lines;
+                                            root.tip-measure = root.cards[idx].tip-measure;
+                                            root.tip-ax = x;
+                                            root.tip-ay = y;
+                                            root.tip-aw = w;
+                                        } else if (root.tip-owner == root.cards[idx].key) {
+                                            root.clear-tip();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                height: 34px;
+                background: transparent;
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    cross-axis-alignment: center;
+
+                    Rectangle { horizontal-stretch: 1; background: transparent; }
+
+                    if (root.search-active) : CheckToggle {
+                        state: root.search-check;
+                        text: I18n.search_results;
+                        disabled: root.scanning || root.deleting;
+                        toggled => { root.search-toggle(); }
+                    }
+
+                    CheckToggle {
+                        state: root.page-check;
+                        text: I18n.current_page;
+                        disabled: root.scanning || root.deleting;
+                        toggled => { root.page-toggle(); }
+                    }
+
+                    Pagination {
+                        current: root.page-index;
+                        page-count: root.page-count;
+                        tokens: root.page-tokens;
+
+                        page-size: root.page-size;
+                        page-items: root.cards.length;
+                        page-selected(page) => { root.page-selected(page); }
+                        page-size-changed(size) => { root.page-size-changed(size); }
+                    }
+                }
+            }
+        }
+    }
+
+    if (root.confirm-open && root.open) : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        background: transparent;
+        z: 150;
+
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            background: #000000;
+            opacity: 0.45;
+
+            TouchArea {
+                width: 100%;
+                height: 100%;
+                clicked => { }
+            }
+        }
+
+        confirm-card := Rectangle {
+            width: min(parent.width - 80px, 420px);
+            height: confirm-layout.preferred-height;
+            x: (parent.width - self.width) / 2;
+            y: max(16px, (parent.height - self.height) / 2);
+            background: Theme.input-bg;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.card-border;
+
+            confirm-layout := VerticalLayout {
+                padding-left: 24px;
+                padding-right: 24px;
+                padding-top: 20px;
+                padding-bottom: 20px;
+                spacing: 14px;
+                alignment: start;
+
+                HorizontalLayout {
+                    height: 24px;
+
+                    Text {
+                        text: I18n.orphan_delete_title;
+                        color: Theme.text;
+                        font-size: 16px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+
+                    CloseButton {
+                        clicked => { root.confirm-open = false; }
+                    }
+                }
+
+                Text {
+                    text: I18n.orphan_delete_message(root.selected-count);
+                    color: Theme.text-dim;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                }
+
+                if (root.selected-names.length > 0) : Rectangle {
+                    width: 100%;
+                    height: root.confirm-list-height;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: Theme.card-border;
+                    background: Theme.bg;
+                    clip: true;
+
+                    ScrollView {
+                        width: 100%;
+                        height: 100%;
+                        content-width: self.visible-width;
+
+                        VerticalLayout {
+                            width: 100%;
+                            padding: 6px;
+                            spacing: 2px;
+
+                            for name in root.selected-names : Rectangle {
+                                width: 100%;
+                                height: 26px;
+                                background: transparent;
+
+                                Text {
+                                x: 6px;
+                                width: parent.width - 12px;
+                                height: 100%;
+                                text: name;
+                                color: Theme.text;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    height: 34px;
+                    spacing: 12px;
+                    alignment: end;
+
+                    DialogButton {
+                        text: I18n.cancel;
+                        clicked => { root.confirm-open = false; }
+                    }
+
+                    DialogButton {
+                        text: I18n.orphan_delete_confirm;
+                        danger: true;
+                        clicked => {
+                            root.confirm-open = false;
+                            root.confirm-delete();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    tip-measure-text := Text {
+        visible: false;
+        text: root.tip-measure;
+        font-size: 12px;
+        wrap: no-wrap;
+    }
+
+    if (root.open && root.tip-lines.length > 0 && !root.confirm-open) : Rectangle {
+        x: root.tip-x;
+        y: root.tip-y;
+        width: root.tip-w;
+        height: root.tip-h;
+        border-radius: 7px;
+        border-width: 1px;
+        border-color: Theme.card-border;
+        background: Theme.card-bg;
+        drop-shadow-blur: 12px;
+        drop-shadow-color: #00000066;
+        drop-shadow-offset-y: 3px;
+        z: 120;
+
+        for line[i] in root.tip-lines : HorizontalLayout {
+            x: 9px;
+            y: 6px + i * 18px;
+            width: parent.width - 18px;
+            height: 18px;
+            spacing: 0px;
+
+            for part in line.parts : Text {
+                width: self.preferred-width;
+                height: 100%;
+                text: part.text;
+                color: part.hl == 1
+                    ? Theme.dependency
+                    : (part.hl == 2 ? Theme.creator : Theme.text);
+                font-size: 12px;
+                vertical-alignment: center;
+            }
+        }
+    }
+}

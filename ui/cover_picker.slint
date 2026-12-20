@@ -290,6 +290,7 @@ export component CoverPicker inherits Rectangle {
                         page-count: root.page-count;
                         tokens: root.page-tokens;
                         page-size: root.page-size;
+                        page-items: root.options.length;
                         page-selected(page) => { root.page-selected(page); }
                         page-size-changed(size) => { root.page-size-changed(size); }
                     }

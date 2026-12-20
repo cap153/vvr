@@ -16,6 +16,8 @@ mod service;
 mod settings;
 mod sort;
 mod library;
+mod orphan;
+mod recycle;
 mod thumbs;
 mod tmp_store;
 mod tray;

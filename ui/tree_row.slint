@@ -1,8 +1,9 @@
 import { Theme, TreeRow } from "theme.slint";
 import { I18n } from "i18n.slint";
 
-component CheckBox inherits Rectangle {
+export component CheckBox inherits Rectangle {
     in property <int> state: 0;
+    in property <bool> disabled: false;
     callback toggled();
     callback hover-changed(bool);
 
@@ -17,16 +18,20 @@ component CheckBox inherits Rectangle {
         y: (parent.height - self.height) / 2;
         border-radius: 4px;
         border-width: 1.25px;
-        border-color: root.state == 1
-            ? Theme.accent.transparentize(0.28)
-            : (root.state == 2
-                ? Theme.accent.transparentize(0.45)
-                : (cb-ta.has-hover ? Theme.accent.transparentize(0.35) : Theme.text-disabled.transparentize(0.15)));
-        background: root.state == 1
-            ? Theme.accent.transparentize(0.72)
-            : (root.state == 2
-                ? Theme.accent.transparentize(0.88)
-                : (cb-ta.has-hover ? Theme.accent.transparentize(0.92) : transparent));
+        border-color: root.disabled
+            ? Theme.text-disabled.transparentize(0.55)
+            : (root.state == 1
+                ? Theme.accent.transparentize(0.28)
+                : (root.state == 2
+                    ? Theme.accent.transparentize(0.45)
+                    : (cb-ta.has-hover ? Theme.accent.transparentize(0.35) : Theme.text-disabled.transparentize(0.15))));
+        background: root.disabled
+            ? #ffffff08
+            : (root.state == 1
+                ? Theme.accent.transparentize(0.72)
+                : (root.state == 2
+                    ? Theme.accent.transparentize(0.88)
+                    : (cb-ta.has-hover ? Theme.accent.transparentize(0.92) : transparent)));
         animate border-color, background { duration: 100ms; easing: ease-out; }
 
         if (root.state == 1) : Path {
@@ -55,8 +60,41 @@ component CheckBox inherits Rectangle {
     cb-ta := TouchArea {
         width: 100%;
         height: 100%;
+        enabled: !root.disabled;
         changed has-hover => { root.hover-changed(self.has-hover); }
         clicked => { root.toggled(); }
+    }
+}
+
+export component CheckToggle inherits Rectangle {
+    in property <int> state: 0;
+    in property <string> text: "";
+    in property <bool> disabled: false;
+    callback toggled();
+
+    width: 20px + label.preferred-width;
+    height: 20px;
+    background: transparent;
+
+    HorizontalLayout {
+        width: 100%;
+        height: 100%;
+        spacing: 5px;
+        alignment: start;
+        cross-axis-alignment: center;
+
+        CheckBox {
+            state: root.state;
+            disabled: root.disabled;
+            toggled => { root.toggled(); }
+        }
+
+        label := Text {
+            text: root.text;
+            color: root.disabled ? Theme.text-disabled : Theme.text-dim;
+            font-size: 11.5px;
+            vertical-alignment: center;
+        }
     }
 }
 
@@ -73,6 +111,7 @@ export component TreeRowView inherits Rectangle {
     in property <bool> show-checkbox: true;
     /// 数量为 0 时也显示 "0"（封面选择器要和底部的预览总数对齐）。
     in property <bool> show-zero-count: false;
+    in property <bool> check-disabled: false;
 
     private property <bool> hover: false;
     private property <bool> child-hover: false;
@@ -270,6 +309,7 @@ export component TreeRowView inherits Rectangle {
 
             if (root.show-checkbox) : CheckBox {
                 state: root.item.check-state;
+                disabled: root.check-disabled;
                 hover-changed(h) => { root.child-hover = h; }
                 toggled => { root.toggled_all(); }
             }

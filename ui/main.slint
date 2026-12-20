@@ -1,7 +1,7 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme, VarCard, TreeRow, LibraryRow, CoverOption, TipLine, RuleConditionRow, TabButton, AboutItem, AboutNote, AboutComponent, MissingDepRow } from "theme.slint";
 import { VarCardView } from "var_card.slint";
-import { TreeRowView } from "tree_row.slint";
+import { CheckToggle, TreeRowView } from "tree_row.slint";
 import { LibDialog, DeleteDialog, GroupDialog, ProxyDialog } from "dialog.slint";
 import { RuleDialog } from "rule_dialog.slint";
 import { I18n } from "i18n.slint";
@@ -14,6 +14,7 @@ import { SearchBox } from "search_box.slint";
 import { VarPicker } from "var_picker.slint";
 import { AboutDialog } from "about_dialog.slint";
 import { CompleteDialog } from "complete_dialog.slint";
+import { OrphanDialog } from "orphan_dialog.slint";
 
 export component MainWindow inherits Window {
     title: I18n.app_title;
@@ -26,6 +27,8 @@ export component MainWindow inherits Window {
     in property <int> var-selected-count: 0;
     in property <int> dep-extra-count: 0;
     in property <int> preset-selected-count: 0;
+    in property <int> preview-page-check: 0;
+    in property <int> preview-search-check: 0;
     in property <[VarCard]> cards: [];
     in property <[TreeRow]> tree: [];
     in property <[LibraryRow]> libraries: [];
@@ -98,9 +101,33 @@ export component MainWindow inherits Window {
     in property <string> complete-bytes-done: "";
     in property <float> complete-progress: 0;
     in property <string> complete-bytes-total: "";
+    /// 孤儿包扫描弹窗状态。
+    in property <bool> orphan-open: false;
+    in property <bool> orphan-scanning: false;
+    in property <bool> orphan-deleting: false;
+    in property <[TreeRow]> orphan-tree: [];
+    in property <[VarCard]> orphan-cards: [];
+    in property <int> orphan-page-index: 1;
+    in property <int> orphan-page-count: 1;
+    in property <[int]> orphan-page-tokens: [];
+    in property <int> orphan-page-size: 50;
+    in-out property <string> orphan-search-text: "";
+    in-out property <int> orphan-scroll-token: 0;
+    in-out property <length> orphan-scroll-target: 0px;
+    in-out property <length> orphan-scroll-pos: 0px;
+    in property <int> orphan-selected-count: 0;
+    in property <[string]> orphan-selected-names: [];
+    in property <int> orphan-delete-failed-count: 0;
+    in property <bool> orphan-scan-failed: false;
+    in property <bool> orphan-search-active: false;
+    in property <int> orphan-page-check: 0;
+    in property <int> orphan-search-check: 0;
     /// 预览页名称搜索：输入内容和是否有有效结果条件。
     in-out property <string> search-text: "";
     in property <bool> search-active: false;
+    in property <bool> var-picker-search-active: false;
+    in property <int> var-picker-page-check: 0;
+    in property <int> var-picker-search-check: 0;
     /// 鼠标左键按下状态（Rust 从 winit 回填），供单行输入框做拖选贴边滚动。
     in-out property <bool> mouse-left-pressed: false;
     /// 名称条完整名称浮层（窗口层绘制，避免被卡片裁切）。
@@ -305,6 +332,20 @@ export component MainWindow inherits Window {
     callback complete-clean-temp();
     callback complete-copy-links();
     callback complete-copy-missing();
+    callback orphan-scan();
+    callback orphan-close();
+    callback orphan-confirm-delete();
+    callback orphan-tree-select(path: string, index: int);
+    callback orphan-tree-toggle(path: string);
+    callback orphan-tree-toggle-all(path: string);
+    callback orphan-card-toggle(index: int);
+    callback orphan-search-edited(text: string);
+    callback orphan-page-selected(page: int);
+    callback orphan-page-size-changed(size: int);
+    callback orphan-page-toggle();
+    callback orphan-search-toggle();
+    callback preview-page-toggle();
+    callback preview-search-toggle();
 
     callback tree-select(path: string, index: int);
     callback tree-toggle(path: string);
@@ -364,6 +405,8 @@ export component MainWindow inherits Window {
     callback var-picker-search-edited(text: string);
     callback var-picker-page-selected(page: int);
     callback var-picker-page-size-changed(size: int);
+    callback var-picker-page-toggle();
+    callback var-picker-search-toggle();
 
     VerticalLayout {
         spacing: 0px;
@@ -501,6 +544,12 @@ export component MainWindow inherits Window {
                             text: I18n.preview_mode_complete;
                             active: root.preview-mode == 1;
                             clicked => { root.preview-mode-changed(1); }
+                        }
+
+                        TabButton {
+                            text: I18n.preview_mode_orphan;
+                            active: root.preview-mode == 2;
+                            clicked => { root.preview-mode-changed(2); }
                         }
                     }
                 }
@@ -643,6 +692,7 @@ export component MainWindow inherits Window {
                                     guide-gap: root.tree-row-gap;
                                     item: root.tree[i];
                                     row-index: i;
+                                    check-disabled: root.preview-mode == 2 && root.tree[i].preset;
                                     tree-drag-row: root.tree-drag-row;
                                     tree-drag-dy: root.tree-drag-dy;
                                     tree-row-follow: root.tree-row-follow;
@@ -732,6 +782,7 @@ export component MainWindow inherits Window {
                                     height: preview.card-w + 48px;
                                     card: root.cards[i];
                                     card-index: i;
+                                    check-disabled: root.preview-mode == 2 && root.cards[i].preset;
                                     clicked => { root.card-click(i); }
                                     toggled => { root.card-toggle(i); }
                                     name-hover(idx, x, y, w, h, show) => {
@@ -866,7 +917,9 @@ export component MainWindow inherits Window {
                                 }
 
                                 sync-txt := Text {
-                                    text: root.preview-mode == 0 ? I18n.sync : I18n.complete;
+                                    text: root.preview-mode == 0
+                                        ? I18n.sync
+                                        : (root.preview-mode == 1 ? I18n.complete : I18n.scan);
                                     color: sync-ta.has-hover ? #ffffff : #f2eeff;
                                     font-size: 12px;
                                     font-weight: 500;
@@ -881,8 +934,10 @@ export component MainWindow inherits Window {
                                 clicked => {
                                     if (root.preview-mode == 0) {
                                         root.sync-links();
-                                    } else {
+                                    } else if (root.preview-mode == 1) {
                                         root.complete-deps();
+                                    } else {
+                                        root.orphan-scan();
                                     }
                                 }
                             }
@@ -988,11 +1043,24 @@ export component MainWindow inherits Window {
                         }
 
                         // 5. 右侧固定翻页
+                        if (root.search-active) : CheckToggle {
+                            state: root.preview-search-check;
+                            text: I18n.search_results;
+                            toggled => { root.preview-search-toggle(); }
+                        }
+
+                        CheckToggle {
+                            state: root.preview-page-check;
+                            text: I18n.current_page;
+                            toggled => { root.preview-page-toggle(); }
+                        }
+
                         Pagination {
                             current: root.page-index;
                             page-count: root.page-count;
                             tokens: root.page-tokens;
                             page-size: root.page-size;
+                            page-items: root.cards.length;
                             page-selected(page) => { root.page-selected(page); }
                             page-size-changed(size) => { root.page-size-changed(size); }
                         }
@@ -1173,6 +1241,9 @@ export component MainWindow inherits Window {
         scroll-token <=> root.var-picker-scroll-token;
         scroll-target: root.var-picker-scroll-target;
         mouse-pressed: root.mouse-left-pressed;
+        search-active: root.var-picker-search-active;
+        page-check: root.var-picker-page-check;
+        search-check: root.var-picker-search-check;
         closed => { root.var-picker-close(); }
         confirmed => { root.var-picker-confirm(); }
         tree-select(path, index) => { root.var-picker-tree-select(path, index); }
@@ -1182,6 +1253,8 @@ export component MainWindow inherits Window {
         search-edited(text) => { root.var-picker-search-edited(text); }
         page-selected(page) => { root.var-picker-page-selected(page); }
         page-size-changed(size) => { root.var-picker-page-size-changed(size); }
+        page-toggle => { root.var-picker-page-toggle(); }
+        search-toggle => { root.var-picker-search-toggle(); }
         scroll-changed(y) => { root.var-picker-scroll-pos = y; }
     }
 
@@ -1241,6 +1314,41 @@ export component MainWindow inherits Window {
         clean-temp => { root.complete-clean-temp(); }
         copy-links => { root.complete-copy-links(); }
         copy-missing => { root.complete-copy-missing(); }
+    }
+
+    if (root.orphan-open) : OrphanDialog {
+        open: true;
+        scanning: root.orphan-scanning;
+        deleting: root.orphan-deleting;
+        tree: root.orphan-tree;
+        cards: root.orphan-cards;
+        page-index: root.orphan-page-index;
+        page-count: root.orphan-page-count;
+        page-tokens: root.orphan-page-tokens;
+        page-size: root.orphan-page-size;
+        search-text <=> root.orphan-search-text;
+        scroll-token <=> root.orphan-scroll-token;
+        scroll-target: root.orphan-scroll-target;
+        mouse-pressed: root.mouse-left-pressed;
+        selected-count: root.orphan-selected-count;
+        selected-names: root.orphan-selected-names;
+        delete-failed-count: root.orphan-delete-failed-count;
+        scan-failed: root.orphan-scan-failed;
+        search-active: root.orphan-search-active;
+        page-check: root.orphan-page-check;
+        search-check: root.orphan-search-check;
+        closed => { root.orphan-close(); }
+        confirm-delete => { root.orphan-confirm-delete(); }
+        tree-select(path, index) => { root.orphan-tree-select(path, index); }
+        tree-toggle(path) => { root.orphan-tree-toggle(path); }
+        tree-toggle-all(path) => { root.orphan-tree-toggle-all(path); }
+        card-toggle(index) => { root.orphan-card-toggle(index); }
+        search-edited(text) => { root.orphan-search-edited(text); }
+        page-selected(page) => { root.orphan-page-selected(page); }
+        page-size-changed(size) => { root.orphan-page-size-changed(size); }
+        page-toggle => { root.orphan-page-toggle(); }
+        search-toggle => { root.orphan-search-toggle(); }
+        scroll-changed(y) => { root.orphan-scroll-pos = y; }
     }
 
     if (root.cover-open) : CoverPicker {

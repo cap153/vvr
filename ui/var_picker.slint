@@ -2,7 +2,7 @@ import { ScrollView } from "std-widgets.slint";
 import { Theme, TreeRow, VarCard, TipLine } from "theme.slint";
 import { DialogButton } from "dialog.slint";
 import { I18n } from "i18n.slint";
-import { TreeRowView } from "tree_row.slint";
+import { CheckToggle, TreeRowView } from "tree_row.slint";
 import { VarCardView } from "var_card.slint";
 import { Pagination } from "pagination.slint";
 import { SearchBox } from "search_box.slint";
@@ -22,6 +22,9 @@ export component VarPicker inherits Rectangle {
     private property <bool> scroll-pending: false;
     private property <int> scroll-ticks: 0;
     in property <bool> mouse-pressed: false;
+    in property <bool> search-active: false;
+    in property <int> page-check: 0;
+    in property <int> search-check: 0;
 
     callback closed();
     callback confirmed();
@@ -32,6 +35,8 @@ export component VarPicker inherits Rectangle {
     callback search-edited(text: string);
     callback page-selected(page: int);
     callback page-size-changed(size: int);
+    callback page-toggle();
+    callback search-toggle();
     callback scroll-changed(y: length);
 
     private property <[TipLine]> tip-lines: [];
@@ -238,10 +243,10 @@ export component VarPicker inherits Rectangle {
                                 col: Math.mod(i, picker-scroll.cols);
                                 min-width: picker-scroll.card-w;
                                 max-width: picker-scroll.card-w;
-                                height: picker-scroll.card-w + 26px;
+                                height: picker-scroll.card-w + 48px;
                                 card: root.cards[i];
                                 card-index: i;
-                                show-meta: false;
+                                show-meta: true;
                                 clicked => { root.card-toggle(i); }
                                 toggled => { root.card-toggle(i); }
                                 name-hover(idx, x, y, w, h, show) => {
@@ -270,14 +275,28 @@ export component VarPicker inherits Rectangle {
 
                 HorizontalLayout {
                     spacing: 10px;
+                    cross-axis-alignment: center;
 
                     Rectangle { horizontal-stretch: 1; background: transparent; }
+
+                    if (root.search-active) : CheckToggle {
+                        state: root.search-check;
+                        text: I18n.search_results;
+                        toggled => { root.search-toggle(); }
+                    }
+
+                    CheckToggle {
+                        state: root.page-check;
+                        text: I18n.current_page;
+                        toggled => { root.page-toggle(); }
+                    }
 
                     Pagination {
                         current: root.page-index;
                         page-count: root.page-count;
                         tokens: root.page-tokens;
                         page-size: root.page-size;
+                        page-items: root.cards.length;
                         page-selected(page) => { root.page-selected(page); }
                         page-size-changed(size) => { root.page-size-changed(size); }
                     }

@@ -96,6 +96,41 @@ impl Index {
     }
 }
 
+/// 已安装包之间的依赖边，以及预设直接引用到的本地包下标。
+/// 解析规则与同步闭包一致；包自身依赖自己时不记入依赖边。
+pub(crate) fn dependency_graph(
+    packages: &[VarPackage],
+    libraries: &[PathBuf],
+    preset_deps: &[String],
+) -> (Vec<Vec<usize>>, Vec<usize>) {
+    let mut edges = vec![Vec::new(); packages.len()];
+    let mut preset_targets = Vec::new();
+    if packages.is_empty() {
+        return (edges, preset_targets);
+    }
+    let index = Index::new(packages, libraries);
+    let mut cache: HashMap<String, Option<usize>> = HashMap::new();
+    for (i, p) in packages.iter().enumerate() {
+        for dep in &p.dependencies {
+            if let Some(hit) = index.dep(&mut cache, dep)
+                && hit != i
+            {
+                edges[i].push(hit);
+            }
+        }
+        edges[i].sort_unstable();
+        edges[i].dedup();
+    }
+    for dep in preset_deps {
+        if let Some(hit) = index.dep(&mut cache, dep) {
+            preset_targets.push(hit);
+        }
+    }
+    preset_targets.sort_unstable();
+    preset_targets.dedup();
+    (edges, preset_targets)
+}
+
 pub fn resolve(
     selected: &HashSet<PathBuf>,
     packages: &[VarPackage],
@@ -198,11 +233,10 @@ fn normalized_identity(creator: &str, package: &str) -> Option<String> {
 
 pub(crate) fn identity_bases(p: &VarPackage) -> Vec<String> {
     let mut out = Vec::new();
-    if let Some(base) = normalized_identity(&p.creator, &p.package) {
+    if let Some(base) = normalized_identity(p.creator.trim(), p.package.trim()) {
         out.push(base);
     }
-    if let Some((creator, package)) = crate::var_pkg::filename_identity(&p.path)
-        && let Some(base) = normalized_identity(&creator, &package)
+    if let Some(base) = normalized_identity(p.meta_creator.trim(), p.meta_package.trim())
         && !out.contains(&base)
     {
         out.push(base);
@@ -319,6 +353,8 @@ mod tests {
             dependencies: deps.iter().map(|s| s.to_string()).collect(),
             pinyin: Default::default(),
             creator_pinyin: Default::default(),
+            meta_creator: String::new(),
+            meta_package: String::new(),
             preview: None,
             key: 0,
         }

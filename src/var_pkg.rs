@@ -78,6 +78,11 @@ pub struct VarPackage {
     pub pinyin: crate::search::PinyinFields,
     #[serde(default)]
     pub creator_pinyin: crate::search::PinyinFields,
+    /// meta.json 里的作者/包名（仅用于兼容依赖别名；显示/搜索以文件名为准）。
+    #[serde(default)]
+    pub meta_creator: String,
+    #[serde(default)]
+    pub meta_package: String,
     pub preview: Option<Preview>,
     /// 缩略图缓存键：路径 + 大小 + 修改时间。
     pub key: u64,
@@ -217,7 +222,9 @@ fn inspect_file_with(
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_default();
-    let (mut creator, mut package, version) = parse_stem(&stem);
+    let (creator, package, version) = parse_stem(&stem);
+    let mut meta_creator = String::new();
+    let mut meta_package = String::new();
 
     let mut kind = VarKind::Other;
     let mut preview = None;
@@ -239,11 +246,11 @@ fn inspect_file_with(
                     && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&buf) {
                         if let Some(s) = v.get("creatorName").and_then(|x| x.as_str())
                             && !s.is_empty() {
-                                creator = s.to_string();
+                                meta_creator = s.to_string();
                             }
                         if let Some(s) = v.get("packageName").and_then(|x| x.as_str())
                             && !s.is_empty() {
-                                package = s.to_string();
+                                meta_package = s.to_string();
                             }
                         if let Some(d) = v.get("dependencies").and_then(|x| x.as_object()) {
                             dependencies = d.keys().cloned().collect();
@@ -279,30 +286,38 @@ fn inspect_file_with(
         dependencies,
         pinyin,
         creator_pinyin,
+        meta_creator,
+        meta_package,
         preview,
         key,
     }
 }
 
 impl VarPackage {
-    /// 补齐旧缓存里缺失的拼音字段（不重新打开 zip）。
+    /// 补齐旧缓存里缺失的拼音字段，并把旧缓存里的元数据身份迁移为文件名身份。
     pub fn ensure_pinyin(&mut self) {
+        if let Some(stem) = self.path.file_stem().map(|s| s.to_string_lossy()) {
+            let (creator, package, _) = parse_stem(&stem);
+            if !creator.is_empty()
+                && !package.is_empty()
+                && (self.creator != creator || self.package != package)
+            {
+                if self.meta_creator.is_empty() && self.meta_package.is_empty() {
+                    self.meta_creator = std::mem::take(&mut self.creator);
+                    self.meta_package = std::mem::take(&mut self.package);
+                }
+                self.creator = creator;
+                self.package = package;
+                self.pinyin = crate::search::pinyin_fields(&self.package);
+                self.creator_pinyin = crate::search::pinyin_fields(&self.creator);
+            }
+        }
         if self.pinyin.full.is_empty() && !self.package.is_empty() {
             self.pinyin = crate::search::pinyin_fields(&self.package);
         }
         if self.creator_pinyin.full.is_empty() && !self.creator.is_empty() {
             self.creator_pinyin = crate::search::pinyin_fields(&self.creator);
         }
-    }
-}
-
-pub(crate) fn filename_identity(path: &Path) -> Option<(String, String)> {
-    let stem = path.file_stem()?.to_string_lossy();
-    let (creator, package, version) = parse_stem(&stem);
-    if creator.is_empty() || package.is_empty() || version.is_empty() {
-        None
-    } else {
-        Some((creator, package))
     }
 }
 

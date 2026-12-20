@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use slint::{Model, ModelRc, VecModel};
@@ -17,6 +17,8 @@ use crate::usn;
 use crate::i18n;
 use crate::library::{self, Library};
 use crate::link_sync;
+use crate::orphan;
+use crate::recycle;
 use crate::presets::{self, PresetItem};
 use crate::settings::{self, Settings};
 use crate::thumbs::{Job, Pool, Scope};
@@ -74,6 +76,35 @@ enum ScanScope {
     Root(PathBuf),
 }
 
+struct OrphanDeleteResult {
+    deleted: Vec<PathBuf>,
+    failed: Vec<(PathBuf, String)>,
+}
+
+#[derive(Default)]
+struct OrphanState {
+    open: bool,
+    scanning: bool,
+    deleting: bool,
+    scan_rx: Option<Receiver<Vec<PathBuf>>>,
+    delete_rx: Option<Receiver<OrphanDeleteResult>>,
+    scan_scope: HashSet<PathBuf>,
+    orphans: Vec<PathBuf>,
+    orphan_keys: HashSet<String>,
+    selection: HashSet<PathBuf>,
+    selected_dir: PathBuf,
+    selected_lib: Option<usize>,
+    expanded: HashSet<PathBuf>,
+    search: String,
+    page: usize,
+    page_size: usize,
+    paths: Vec<PathBuf>,
+    preset_deps: Vec<String>,
+    preset_root: Option<PathBuf>,
+    scan_failed: bool,
+    delete_failed_count: usize,
+}
+
 #[derive(Default)]
 struct CompleteState {
     open: bool,
@@ -115,7 +146,7 @@ struct RuleDraft {
 }
 
 struct State {
-    /// 预览页模式：0 按需启动 / 1 依赖补全。
+    /// 预览页模式：0 按需启动 / 1 依赖补全 / 2 孤儿包。
     preview_mode: u8,
     libs: Vec<Library>,
     all: Vec<VarPackage>,
@@ -132,6 +163,8 @@ struct State {
     selection: HashSet<PathBuf>,
     /// 依赖补全模式自己的勾选，和按需启动互不影响。
     complete_selection: HashSet<PathBuf>,
+    /// 孤儿包模式自己的勾选，和另外两个模式互不影响。
+    orphan_selection: HashSet<PathBuf>,
     /// 点击同步后算出来的依赖包（按大小写不敏感的路径去重），只用于画粉框。
     dep_paths: HashSet<String>,
     /// 每个「视图 + 页码」的卡片滚动位置，切换目录/预设分类后各自恢复。
@@ -208,6 +241,10 @@ struct State {
     var_picker_cards: Rc<VecModel<VarCard>>,
     /// VAR 选择器当前页缩略图 key -> 当前页下标。
     var_picker_key_index: HashMap<u64, usize>,
+    orphan: OrphanState,
+    orphan_tree: Rc<VecModel<TreeRow>>,
+    orphan_cards: Rc<VecModel<VarCard>>,
+    orphan_key_index: HashMap<u64, usize>,
     scan_rx: Option<Receiver<(u64, ScanJobResult)>>,
     scan_gen: u64,
     scan_scope: Option<ScanScope>,
@@ -352,6 +389,13 @@ fn release_model_images(st: &mut State) {
             st.var_picker_cards.set_row_data(i, card);
         }
     }
+    for i in 0..st.orphan_cards.row_count() {
+        if let Some(mut card) = st.orphan_cards.row_data(i) {
+            card.image = slint::Image::default();
+            card.has_preview = false;
+            st.orphan_cards.set_row_data(i, card);
+        }
+    }
 }
 
 fn scan_cache(st: &mut State) -> Arc<HashMap<u64, VarPackage>> {
@@ -424,6 +468,99 @@ struct PendingScrollY {
 enum VisibleItem {
     Package(u32),
     Preset(u16, u32),
+}
+
+fn check_state_from_counts(selected: usize, total: usize) -> i32 {
+    if total == 0 || selected == 0 {
+        0
+    } else if selected >= total {
+        1
+    } else {
+        2
+    }
+}
+
+fn preview_selection_target(st: &State, item: VisibleItem) -> Option<(bool, PathBuf)> {
+    match item {
+        VisibleItem::Package(i) => st
+            .all
+            .get(i as usize)
+            .map(|p| (false, p.path.clone())),
+        VisibleItem::Preset(cat, i) => {
+            if st.preview_mode == 2 {
+                return None;
+            }
+            let cat = presets::CATEGORIES.get(cat as usize)?;
+            st.presets
+                .get(cat.key)?
+                .get(i as usize)
+                .map(|p| (true, p.vap.clone()))
+        }
+    }
+}
+
+fn preview_check_state(st: &State, items: &[VisibleItem]) -> i32 {
+    let vars = mode_vars(st);
+    let presets = mode_presets(st);
+    let mut total = 0usize;
+    let mut selected = 0usize;
+    for &item in items {
+        let Some((preset, path)) = preview_selection_target(st, item) else {
+            continue;
+        };
+        total += 1;
+        if (preset && presets.contains(&path)) || (!preset && vars.contains(&path)) {
+            selected += 1;
+        }
+    }
+    check_state_from_counts(selected, total)
+}
+
+fn preview_check_states(st: &State) -> (i32, i32) {
+    let source = if st.search_active {
+        &st.search_hits
+    } else {
+        &st.visible
+    };
+    let page_size = st.settings.page_size.max(1) as usize;
+    let start = st.card_page.saturating_mul(page_size);
+    let page_items = if start < source.len() {
+        let end = (start + page_size).min(source.len());
+        &source[start..end]
+    } else {
+        &[]
+    };
+    let page_check = preview_check_state(st, page_items);
+    let search_check = if st.search_active {
+        preview_check_state(st, &st.search_hits)
+    } else {
+        0
+    };
+    (page_check, search_check)
+}
+
+fn var_picker_check_state(st: &State, indices: &[u32]) -> i32 {
+    let mut total = 0usize;
+    let mut selected = 0usize;
+    for &pi in indices {
+        let Some(p) = st.all.get(pi as usize) else {
+            continue;
+        };
+        total += 1;
+        if st.var_picker.selection.contains(&p.path) {
+            selected += 1;
+        }
+    }
+    check_state_from_counts(selected, total)
+}
+
+fn orphan_check_state(st: &State, paths: &[PathBuf]) -> i32 {
+    let total = paths.len();
+    let selected = paths
+        .iter()
+        .filter(|p| st.orphan.selection.contains(*p))
+        .count();
+    check_state_from_counts(selected, total)
 }
 
 fn visible_item_path(st: &State, item: VisibleItem) -> Option<&Path> {
@@ -633,6 +770,7 @@ pub fn run() {
     let initial_preset_selection = load_preset_selection(&cfg);
     let initial_complete_selection = load_complete_selection(&cfg);
     let initial_complete_preset_selection = load_complete_preset_selection(&cfg);
+    let initial_orphan_selection = load_orphan_selection(&cfg);
     let initial_complete_path = cfg.complete_download_path.clone();
     let initial_dep_paths = load_dep_paths(&cfg);
     let initial_page = cfg.last_page.min(2) as i32;
@@ -661,6 +799,8 @@ pub fn run() {
     let cover_options = Rc::new(VecModel::<CoverOption>::default());
     let var_picker_tree = Rc::new(VecModel::<TreeRow>::default());
     let var_picker_cards = Rc::new(VecModel::<VarCard>::default());
+    let orphan_tree = Rc::new(VecModel::<TreeRow>::default());
+    let orphan_cards = Rc::new(VecModel::<VarCard>::default());
 
     let ui = MainWindow::new().expect("创建窗口失败");
     ui.global::<I18n>()
@@ -688,6 +828,9 @@ pub fn run() {
     ui.set_var_picker_tree(ModelRc::from(var_picker_tree.clone()));
     ui.set_var_picker_cards(ModelRc::from(var_picker_cards.clone()));
     ui.set_var_picker_page_size(cfg.page_size as i32);
+    ui.set_orphan_tree(ModelRc::from(orphan_tree.clone()));
+    ui.set_orphan_cards(ModelRc::from(orphan_cards.clone()));
+    ui.set_orphan_page_size(cfg.page_size as i32);
     ui.set_game_index(cfg.game_index as i32);
 
     // 鼠标左键按下状态：Slint 的 TextInput 拖选时会抓住鼠标，单行输入框的
@@ -733,6 +876,7 @@ pub fn run() {
             visible: Vec::new(),
             selection: initial_selection,
             complete_selection: initial_complete_selection,
+            orphan_selection: initial_orphan_selection,
             dep_paths: initial_dep_paths,
             scroll_memo: HashMap::new(),
             card_page_memo: HashMap::new(),
@@ -797,6 +941,13 @@ pub fn run() {
             var_picker_tree,
             var_picker_cards,
             var_picker_key_index: HashMap::new(),
+            orphan: OrphanState {
+                page_size: cfg.page_size.max(1) as usize,
+                ..OrphanState::default()
+            },
+            orphan_tree,
+            orphan_cards,
+            orphan_key_index: HashMap::new(),
             scan_rx: None,
             scan_gen: 0,
             scan_scope: None,
@@ -1233,6 +1384,9 @@ impl App {
         if self.st.borrow().var_picker.open {
             self.refresh_var_picker();
         }
+        if self.st.borrow().orphan.open {
+            self.rebuild_orphan_cards();
+        }
     }
 
     /// 从托盘恢复窗口时按当前页面重建被释放的模型图片。
@@ -1294,6 +1448,9 @@ impl App {
         }
         if self.st.borrow().var_picker.open {
             self.refresh_var_picker();
+        }
+        if self.st.borrow().orphan.open {
+            self.rebuild_orphan_cards();
         }
     }
 
@@ -1432,6 +1589,12 @@ impl App {
             .on_var_picker_page_size_changed(move |size| a.var_picker_page_size_changed(size));
 
         let a = self.clone();
+        self.ui.on_var_picker_page_toggle(move || a.var_picker_page_toggle());
+
+        let a = self.clone();
+        self.ui.on_var_picker_search_toggle(move || a.var_picker_search_toggle());
+
+        let a = self.clone();
         self.ui
             .on_group_edit_name_changed(move |text| a.set_group_edit_name(text.to_string()));
 
@@ -1555,6 +1718,57 @@ impl App {
 
         let a = self.clone();
         self.ui.on_complete_copy_missing(move || a.complete_copy_missing());
+
+        let a = self.clone();
+        self.ui.on_orphan_scan(move || a.open_orphan_dialog());
+
+        let a = self.clone();
+        self.ui.on_orphan_close(move || a.close_orphan_dialog());
+
+        let a = self.clone();
+        self.ui.on_orphan_confirm_delete(move || a.orphan_confirm_delete());
+
+        let a = self.clone();
+        self.ui
+            .on_orphan_tree_select(move |path, index| {
+                a.orphan_tree_select(path.to_string(), index)
+            });
+
+        let a = self.clone();
+        self.ui
+            .on_orphan_tree_toggle(move |path| a.orphan_tree_toggle_expand(path.to_string()));
+
+        let a = self.clone();
+        self.ui
+            .on_orphan_tree_toggle_all(move |path| a.orphan_tree_toggle_all(path.to_string()));
+
+        let a = self.clone();
+        self.ui
+            .on_orphan_card_toggle(move |index| a.orphan_card_toggle(index as usize));
+
+        let a = self.clone();
+        self.ui
+            .on_orphan_search_edited(move |text| a.orphan_search_edited(text.to_string()));
+
+        let a = self.clone();
+        self.ui
+            .on_orphan_page_selected(move |page| a.orphan_page_selected(page));
+
+        let a = self.clone();
+        self.ui
+            .on_orphan_page_size_changed(move |size| a.orphan_page_size_changed(size));
+
+        let a = self.clone();
+        self.ui.on_orphan_page_toggle(move || a.orphan_page_toggle());
+
+        let a = self.clone();
+        self.ui.on_orphan_search_toggle(move || a.orphan_search_toggle());
+
+        let a = self.clone();
+        self.ui.on_preview_page_toggle(move || a.toggle_preview_current_page());
+
+        let a = self.clone();
+        self.ui.on_preview_search_toggle(move || a.toggle_preview_search_results());
 
         let a = self.clone();
         self.ui.on_close_after_launch_changed(move |on| {
@@ -2274,7 +2488,7 @@ impl App {
     }
 
     fn set_preview_mode(self: &Rc<Self>, mode: i32) {
-        let mode = if mode == 1 { 1 } else { 0 };
+        let mode = if mode >= 2 { 2 } else if mode == 1 { 1 } else { 0 };
         {
             let mut st = self.st.borrow_mut();
             if st.preview_mode == mode {
@@ -2974,6 +3188,952 @@ impl App {
         }
     }
 
+    // ── 孤儿包 ─────────────────────────────────────────────
+
+    fn open_orphan_dialog(self: &Rc<Self>) {
+        let scope = {
+            let mut st = self.st.borrow_mut();
+            let known: HashSet<String> = st.all.iter().map(|p| path_key(&p.path)).collect();
+            let scope: HashSet<PathBuf> = st
+                .orphan_selection
+                .iter()
+                .filter(|p| known.contains(&path_key(p)))
+                .cloned()
+                .collect();
+            let all_presets_loaded = presets::CATEGORIES
+                .iter()
+                .all(|cat| st.presets.contains_key(cat.key));
+            let mut preset_deps = Vec::new();
+            let mut preset_root = None;
+            if all_presets_loaded {
+                preset_deps = st
+                    .presets
+                    .values()
+                    .flatten()
+                    .flat_map(|item| item.deps.iter().cloned())
+                    .collect::<Vec<_>>();
+                preset_deps.sort();
+                preset_deps.dedup();
+            } else if let Some(game) = st
+                .settings
+                .selected_game()
+                .filter(|game| !game.path.trim().is_empty())
+            {
+                preset_root = Some(settings::game_root_of(&game.path));
+            }
+            let page_size = st.settings.page_size.max(1) as usize;
+            st.orphan_tree.set_vec(Vec::new());
+            st.orphan_cards.set_vec(Vec::new());
+            st.orphan_key_index.clear();
+            let d = &mut st.orphan;
+            d.open = true;
+            d.scanning = true;
+            d.deleting = false;
+            d.scan_rx = None;
+            d.delete_rx = None;
+            d.scan_scope = scope.clone();
+            d.orphans.clear();
+            d.orphan_keys.clear();
+            d.selection.clear();
+            d.selected_dir.clear();
+            d.selected_lib = None;
+            d.expanded.clear();
+            d.search.clear();
+            d.page = 0;
+            d.page_size = page_size;
+            d.paths.clear();
+            d.preset_deps = preset_deps;
+            d.preset_root = preset_root;
+            d.scan_failed = false;
+            d.delete_failed_count = 0;
+            scope
+        };
+        self.pool.cancel_scope(Scope::Orphan);
+        self.ui.set_orphan_open(true);
+        self.ui.set_orphan_search_text("".into());
+        self.ui.set_orphan_scroll_target(0.0);
+        self.ui.set_orphan_scroll_pos(0.0);
+        let token = self.ui.get_orphan_scroll_token().wrapping_add(1);
+        self.ui.set_orphan_scroll_token(token);
+        self.rebuild_orphan_tree();
+        self.rebuild_orphan_cards();
+        self.start_orphan_scan(scope);
+    }
+
+    fn start_orphan_scan(self: &Rc<Self>, scope: HashSet<PathBuf>) {
+        if scope.is_empty() {
+            let mut st = self.st.borrow_mut();
+            st.orphan.scanning = false;
+            st.orphan.scan_rx = None;
+            st.orphan.scan_failed = false;
+            st.orphan.orphans.clear();
+            st.orphan.orphan_keys.clear();
+            st.orphan.selection.clear();
+            st.orphan.paths.clear();
+            drop(st);
+            self.rebuild_orphan_tree();
+            self.rebuild_orphan_cards();
+            return;
+        }
+        let (packages, libraries, preset_deps, preset_root, tx) = {
+            let mut st = self.st.borrow_mut();
+            let packages = st.all.clone();
+            let libraries: Vec<PathBuf> = st
+                .libs
+                .iter()
+                .filter(|l| !l.path.as_os_str().is_empty())
+                .map(|l| l.path.clone())
+                .collect();
+            let (tx, rx) = channel();
+            st.orphan.scan_rx = Some(rx);
+            st.orphan.scanning = true;
+            st.orphan.scan_failed = false;
+            st.orphan.scan_scope = scope.clone();
+            (
+                packages,
+                libraries,
+                st.orphan.preset_deps.clone(),
+                st.orphan.preset_root.clone(),
+                tx,
+            )
+        };
+        std::thread::spawn(move || {
+            let preset_deps = match preset_root {
+                Some(root) => presets::all_dependency_refs(&root),
+                None => preset_deps,
+            };
+            let result = orphan::find_orphans(&packages, &libraries, &scope, &preset_deps);
+            let _ = tx.send(result);
+        });
+        self.sync_orphan_ui();
+    }
+
+    fn close_orphan_dialog(self: &Rc<Self>) {
+        {
+            let mut st = self.st.borrow_mut();
+            if st.orphan.deleting {
+                return;
+            }
+            let d = &mut st.orphan;
+            d.open = false;
+            d.scanning = false;
+            d.scan_rx = None;
+            d.delete_rx = None;
+            d.scan_scope.clear();
+            d.orphans.clear();
+            d.orphan_keys.clear();
+            d.selection.clear();
+            d.selected_dir.clear();
+            d.selected_lib = None;
+            d.expanded.clear();
+            d.search.clear();
+            d.page = 0;
+            d.paths.clear();
+            d.preset_deps.clear();
+            d.preset_root = None;
+            d.scan_failed = false;
+            d.delete_failed_count = 0;
+            st.orphan_key_index.clear();
+            st.orphan_tree.set_vec(Vec::new());
+            st.orphan_cards.set_vec(Vec::new());
+        }
+        self.pool.cancel_scope(Scope::Orphan);
+        self.ui.set_orphan_open(false);
+        self.ui.set_orphan_search_text("".into());
+    }
+
+    fn reset_orphan_scroll(&self) {
+        self.ui.set_orphan_scroll_target(0.0);
+        self.ui.set_orphan_scroll_pos(0.0);
+        let token = self.ui.get_orphan_scroll_token().wrapping_add(1);
+        self.ui.set_orphan_scroll_token(token);
+    }
+
+    fn sync_orphan_ui(&self) {
+        let (
+            open,
+            scanning,
+            deleting,
+            page_index,
+            page_count,
+            page_size,
+            names,
+            delete_failed_count,
+            scan_failed,
+            search_active,
+            page_check,
+            search_check,
+        ) = {
+            let st = self.st.borrow();
+            let d = &st.orphan;
+            let page_size = d.page_size.max(1);
+            let page_count = d.paths.len().div_ceil(page_size).max(1);
+            let page_index = (d.page + 1).min(page_count).max(1);
+            let search_active = !search_terms(&d.search).is_empty();
+            let start = d.page.saturating_mul(page_size);
+            let page_check = if start < d.paths.len() {
+                let end = (start + page_size).min(d.paths.len());
+                orphan_check_state(&st, &d.paths[start..end])
+            } else {
+                0
+            };
+            let search_check = if search_active {
+                orphan_check_state(&st, &d.paths)
+            } else {
+                0
+            };
+            let selected_keys: HashSet<String> =
+                d.selection.iter().map(|p| path_key(p)).collect();
+            let mut texts: Vec<String> = Vec::new();
+            if !selected_keys.is_empty() {
+                for p in &st.all {
+                    if !selected_keys.contains(&path_key(&p.path)) {
+                        continue;
+                    }
+                    let text = if p.creator.is_empty() && p.package.is_empty() {
+                        p.path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_default()
+                    } else {
+                        format!("{}.{}.{}", p.creator, p.package, p.version)
+                    };
+                    texts.push(text);
+                }
+                texts.sort_by(|a, b| crate::sort::natural_cmp(a, b));
+            }
+            let names: Vec<slint::SharedString> =
+                texts.into_iter().map(Into::into).collect();
+            (
+                d.open,
+                d.scanning,
+                d.deleting,
+                page_index as i32,
+                page_count as i32,
+                page_size as i32,
+                names,
+                d.delete_failed_count as i32,
+                d.scan_failed,
+                search_active,
+                page_check,
+                search_check,
+            )
+        };
+        self.ui.set_orphan_open(open);
+        self.ui.set_orphan_scanning(scanning);
+        self.ui.set_orphan_deleting(deleting);
+        self.ui.set_orphan_page_index(page_index);
+        self.ui.set_orphan_page_count(page_count);
+        self.ui.set_orphan_page_size(page_size);
+        self.ui.set_orphan_page_tokens(ModelRc::from(Rc::new(VecModel::from(
+            page_tokens(page_index as usize, page_count as usize),
+        ))));
+        let selected_count = names.len() as i32;
+        self.ui.set_orphan_selected_count(selected_count);
+        self.ui
+            .set_orphan_selected_names(ModelRc::from(Rc::new(VecModel::from(names))));
+        self.ui.set_orphan_delete_failed_count(delete_failed_count);
+        self.ui.set_orphan_scan_failed(scan_failed);
+        self.ui.set_orphan_search_active(search_active);
+        self.ui.set_orphan_page_check(page_check);
+        self.ui.set_orphan_search_check(search_check);
+    }
+
+    fn orphan_tree_toggle_expand(self: &Rc<Self>, path: String) {
+        {
+            let mut st = self.st.borrow_mut();
+            let dir = PathBuf::from(path);
+            if !st.orphan.expanded.remove(&dir) {
+                st.orphan.expanded.insert(dir);
+            }
+        }
+        self.rebuild_orphan_tree();
+    }
+
+    fn orphan_tree_select(self: &Rc<Self>, path: String, row_index: i32) {
+        let dir = if path == ALL_LIBS {
+            PathBuf::new()
+        } else {
+            PathBuf::from(path)
+        };
+        let selected_lib = {
+            let st = self.st.borrow();
+            let selected_lib = orphan_tree_library_root(&st, row_index.max(0) as usize);
+            if st.orphan.selected_dir == dir
+                && st.orphan.selected_lib == selected_lib
+                && st.orphan.search.is_empty()
+            {
+                return;
+            }
+            selected_lib
+        };
+        {
+            let mut st = self.st.borrow_mut();
+            st.orphan.selected_dir = dir;
+            st.orphan.selected_lib = selected_lib;
+            st.orphan.search.clear();
+            st.orphan.page = 0;
+        }
+        self.ui.set_orphan_search_text("".into());
+        self.rebuild_orphan_tree();
+        self.rebuild_orphan_cards();
+        self.reset_orphan_scroll();
+    }
+
+    fn orphan_tree_toggle_all(self: &Rc<Self>, path: String) {
+        let all = path == ALL_LIBS;
+        let dir = PathBuf::from(path);
+        {
+            let mut st = self.st.borrow_mut();
+            if st.orphan.scanning || st.orphan.deleting {
+                return;
+            }
+            let paths: Vec<PathBuf> = st
+                .orphan
+                .orphans
+                .iter()
+                .filter(|p| all || under(p, &dir))
+                .cloned()
+                .collect();
+            if paths.is_empty() {
+                return;
+            }
+            let all_selected = paths.iter().all(|p| st.orphan.selection.contains(p));
+            for p in paths {
+                if all_selected {
+                    st.orphan.selection.remove(&p);
+                } else {
+                    st.orphan.selection.insert(p);
+                }
+            }
+            let offset = st.orphan.page * st.orphan.page_size.max(1);
+            for i in 0..st.orphan_cards.row_count() {
+                let selected = {
+                    let Some(path) = st.orphan.paths.get(offset + i) else {
+                        break;
+                    };
+                    st.orphan.selection.contains(path)
+                };
+                if let Some(mut card) = st.orphan_cards.row_data(i)
+                    && card.selected != selected
+                {
+                    card.selected = selected;
+                    st.orphan_cards.set_row_data(i, card);
+                }
+            }
+        }
+        self.rebuild_orphan_tree();
+        self.sync_orphan_ui();
+    }
+
+    fn orphan_card_toggle(self: &Rc<Self>, index: usize) {
+        {
+            let mut st = self.st.borrow_mut();
+            if st.orphan.scanning || st.orphan.deleting {
+                return;
+            }
+            let offset = st.orphan.page * st.orphan.page_size.max(1);
+            let Some(path) = st.orphan.paths.get(offset + index).cloned() else {
+                return;
+            };
+            let selected = if st.orphan.selection.remove(&path) {
+                false
+            } else {
+                st.orphan.selection.insert(path);
+                true
+            };
+            if let Some(mut card) = st.orphan_cards.row_data(index)
+                && card.selected != selected
+            {
+                card.selected = selected;
+                st.orphan_cards.set_row_data(index, card);
+            }
+        }
+        self.rebuild_orphan_tree();
+        self.sync_orphan_ui();
+    }
+
+    fn orphan_page_toggle(self: &Rc<Self>) {
+        let paths = {
+            let st = self.st.borrow();
+            if !st.orphan.open || st.orphan.scanning || st.orphan.deleting {
+                return;
+            }
+            let page_size = st.orphan.page_size.max(1);
+            let start = st.orphan.page.saturating_mul(page_size);
+            let end = (start + page_size).min(st.orphan.paths.len());
+            if start >= st.orphan.paths.len() {
+                Vec::new()
+            } else {
+                st.orphan.paths[start..end].to_vec()
+            }
+        };
+        self.orphan_toggle_paths(&paths);
+    }
+
+    fn orphan_search_toggle(self: &Rc<Self>) {
+        let paths = {
+            let st = self.st.borrow();
+            if !st.orphan.open
+                || st.orphan.scanning
+                || st.orphan.deleting
+                || search_terms(&st.orphan.search).is_empty()
+            {
+                return;
+            }
+            st.orphan.paths.clone()
+        };
+        self.orphan_toggle_paths(&paths);
+    }
+
+    fn orphan_toggle_paths(self: &Rc<Self>, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+        let mut st = self.st.borrow_mut();
+        if st.orphan.scanning || st.orphan.deleting {
+            return;
+        }
+        let paths: Vec<PathBuf> = paths
+            .iter()
+            .filter(|p| st.orphan.orphan_keys.contains(&path_key(p)))
+            .cloned()
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+        let all_selected = paths.iter().all(|p| st.orphan.selection.contains(p));
+        for p in paths {
+            if all_selected {
+                st.orphan.selection.remove(&p);
+            } else {
+                st.orphan.selection.insert(p);
+            }
+        }
+        let offset = st.orphan.page * st.orphan.page_size.max(1);
+        for i in 0..st.orphan_cards.row_count() {
+            let selected = {
+                let Some(path) = st.orphan.paths.get(offset + i) else {
+                    break;
+                };
+                st.orphan.selection.contains(path)
+            };
+            if let Some(mut card) = st.orphan_cards.row_data(i)
+                && card.selected != selected
+            {
+                card.selected = selected;
+                st.orphan_cards.set_row_data(i, card);
+            }
+        }
+        drop(st);
+        self.rebuild_orphan_tree();
+        self.sync_orphan_ui();
+    }
+
+    fn orphan_search_edited(self: &Rc<Self>, text: String) {
+        {
+            let st = self.st.borrow();
+            if st.orphan.search == text {
+                return;
+            }
+        }
+        {
+            let mut st = self.st.borrow_mut();
+            st.orphan.search = text;
+            st.orphan.page = 0;
+        }
+        self.rebuild_orphan_cards();
+        self.reset_orphan_scroll();
+    }
+
+    fn orphan_page_selected(self: &Rc<Self>, page: i32) {
+        let page = {
+            let st = self.st.borrow();
+            let page_size = st.orphan.page_size.max(1);
+            let page_count = st.orphan.paths.len().div_ceil(page_size).max(1);
+            let next = (page.max(1) as usize - 1).min(page_count - 1);
+            if next == st.orphan.page {
+                return;
+            }
+            next
+        };
+        self.st.borrow_mut().orphan.page = page;
+        self.rebuild_orphan_cards();
+        self.reset_orphan_scroll();
+    }
+
+    fn orphan_page_size_changed(self: &Rc<Self>, size: i32) {
+        let size = settings::normalize_page_size(size.max(0) as u32) as usize;
+        {
+            let mut st = self.st.borrow_mut();
+            if st.orphan.page_size == size {
+                return;
+            }
+            st.orphan.page_size = size;
+            st.orphan.page = 0;
+        }
+        self.rebuild_orphan_cards();
+        self.reset_orphan_scroll();
+    }
+
+    fn rebuild_orphan_tree(&self) {
+        let all_label = self
+            .ui
+            .global::<I18n>()
+            .get_all_libraries()
+            .to_string();
+        let st = self.st.borrow();
+        let d = &st.orphan;
+        let selected_lib = if d.selected_dir.as_os_str().is_empty() {
+            None
+        } else {
+            d.selected_lib
+                .filter(|i| {
+                    st.libs
+                        .get(*i)
+                        .is_some_and(|lib| under(&d.selected_dir, &lib.path))
+                })
+                .or_else(|| library_index_for_path(&st.libs, &d.selected_dir))
+        };
+        let ctx = TreeCtx {
+            all: &st.all,
+            expanded: &d.expanded,
+            selected: &d.selected_dir,
+            selected_lib,
+            select_within_lib: true,
+            selection: &d.selection,
+            allowed: Some(&d.orphan_keys),
+            hide_empty: true,
+        };
+        let mut rows = Vec::new();
+        let count = st
+            .all
+            .iter()
+            .filter(|p| d.orphan_keys.contains(&path_key(&p.path)))
+            .count() as i32;
+        let selected_count = st
+            .all
+            .iter()
+            .filter(|p| {
+                d.orphan_keys.contains(&path_key(&p.path))
+                    && d.selection.contains(&p.path)
+            })
+            .count() as i32;
+        let check_state = if selected_count == 0 {
+            0
+        } else if count > 0 && selected_count >= count {
+            1
+        } else {
+            2
+        };
+        rows.push(TreeRow {
+            label: all_label.into(),
+            path: ALL_LIBS.into(),
+            depth: 0,
+            has_children: false,
+            expanded: false,
+            selected: d.selected_dir.as_os_str().is_empty(),
+            header: false,
+            preset: false,
+            rule: false,
+            rule_group: false,
+            ancestor: false,
+            fresh: false,
+            count,
+            selected_count,
+            check_state,
+        });
+        for (i, lib) in st.libs.iter().enumerate() {
+            if lib.path.as_os_str().is_empty() {
+                continue;
+            }
+            flatten_tree(
+                &lib.path,
+                0,
+                &lib.name,
+                i,
+                RootMark {
+                    scanning: false,
+                    fresh: false,
+                },
+                &ctx,
+                &mut rows,
+            );
+        }
+        st.orphan_tree.set_vec(rows);
+    }
+
+    fn rebuild_orphan_cards(&self) {
+        let mut jobs = Vec::new();
+        {
+            let mut st = self.st.borrow_mut();
+            st.orphan_key_index.clear();
+            let search = st.orphan.search.clone();
+            let terms = search_terms(&search);
+            let joined = terms.join(" ");
+            let dot_hit = search.contains('.');
+            let search_active = !terms.is_empty();
+            let dir = st.orphan.selected_dir.clone();
+            let allowed = st.orphan.orphan_keys.clone();
+            let all = std::mem::take(&mut st.all);
+            let mut refs: Vec<(usize, u16)> = if search_active {
+                all.iter()
+                    .enumerate()
+                    .filter_map(|(i, p)| {
+                        if !allowed.contains(&path_key(&p.path)) {
+                            return None;
+                        }
+                        package_search_score(p, &terms).map(|score| (i, score))
+                    })
+                    .collect()
+            } else {
+                all.iter()
+                    .enumerate()
+                    .filter(|(_, p)| {
+                        allowed.contains(&path_key(&p.path))
+                            && (dir.as_os_str().is_empty() || under(&p.path, &dir))
+                    })
+                    .map(|(i, _)| (i, 0))
+                    .collect()
+            };
+            if !search_active {
+                refs.sort_by(|a, b| card_order(&all[a.0], &all[b.0]));
+            } else {
+                refs.sort_by(|a, b| {
+                    b.1.cmp(&a.1)
+                        .then_with(|| {
+                            crate::sort::natural_cmp(&all[a.0].package, &all[b.0].package)
+                        })
+                        .then_with(|| all[a.0].path.cmp(&all[b.0].path))
+                });
+            }
+            let total = refs.len();
+            let page_size = st.orphan.page_size.max(1);
+            let page_count = total.div_ceil(page_size).max(1);
+            if st.orphan.page >= page_count {
+                st.orphan.page = page_count - 1;
+            }
+            let start = st.orphan.page * page_size;
+            let end = (start + page_size).min(total);
+            let mut cards = Vec::with_capacity(end.saturating_sub(start));
+            for (idx, &(pi, _)) in refs[start..end].iter().enumerate() {
+                let p = &all[pi];
+                let cached = cached_image(&mut st, p.key);
+                let has = cached.is_some();
+                let (r, g, b) = p.kind.rgb();
+                let name_hl = mark_dot_hits(
+                    &crate::search::highlight_parts(&p.package, &p.pinyin, &joined),
+                    &search,
+                );
+                let name_parts = text_parts(&name_hl);
+                let creator_hl = mark_dot_hits(
+                    &crate::search::highlight_parts(&p.creator, &p.creator_pinyin, &joined),
+                    &search,
+                );
+                let (tip_lines, tip_measure) = build_tip_lines(
+                    &p.creator,
+                    &p.package,
+                    &creator_hl,
+                    &name_hl,
+                    false,
+                    dot_hit,
+                );
+                let mut creator = creator_hl;
+                creator.push((".".to_string(), dot_hit));
+                cards.push(VarCard {
+                    key: p.key.to_string().into(),
+                    creator: p.creator.clone().into(),
+                    name: p.package.clone().into(),
+                    version: version_text(&p.version).into(),
+                    kind: p.kind.index(),
+                    badge_color: slint::Color::from_rgb_u8(r, g, b),
+                    selected: st.orphan.selection.contains(&p.path),
+                    dependency: false,
+                    has_preview: has,
+                    image: cached.unwrap_or_default(),
+                    size_text: var_pkg::human_size(p.size).into(),
+                    deps: p.dependencies.len() as i32,
+                    preset: false,
+                    preset_kind: -1,
+                    name_parts,
+                    creator_parts: text_parts(&creator),
+                    tip_lines,
+                    tip_measure: tip_measure.into(),
+                });
+                let key = p.key;
+                st.orphan_key_index.insert(key, idx);
+                if !has
+                    && !st.failed.contains(&key)
+                    && let Some(preview) = &p.preview
+                {
+                    jobs.push(Job {
+                        key,
+                        var: p.path.clone(),
+                        preview: preview.clone(),
+                    });
+                }
+            }
+            st.orphan.paths = refs
+                .iter()
+                .map(|(pi, _)| all[*pi].path.clone())
+                .collect();
+            st.orphan_cards.set_vec(cards);
+            st.all = all;
+        }
+        self.schedule_thumbs(Scope::Orphan, jobs);
+        self.sync_orphan_ui();
+    }
+
+    fn refresh_orphan_dialog(&self) {
+        {
+            let mut st = self.st.borrow_mut();
+            if !st.orphan.open {
+                return;
+            }
+            if !st.orphan.selected_dir.as_os_str().is_empty()
+                && !st
+                    .orphan
+                    .orphans
+                    .iter()
+                    .any(|p| under(p, &st.orphan.selected_dir))
+            {
+                st.orphan.selected_dir.clear();
+                st.orphan.selected_lib = None;
+            }
+        }
+        self.rebuild_orphan_tree();
+        self.rebuild_orphan_cards();
+    }
+
+    fn orphan_confirm_delete(self: &Rc<Self>) {
+        let (paths, tx) = {
+            let mut st = self.st.borrow_mut();
+            if !st.orphan.open || st.orphan.deleting || st.orphan.scanning {
+                return;
+            }
+            let mut paths: Vec<PathBuf> = st
+                .orphan
+                .selection
+                .iter()
+                .filter(|p| st.orphan.orphan_keys.contains(&path_key(p)))
+                .cloned()
+                .collect();
+            if paths.is_empty() {
+                return;
+            }
+            paths.sort();
+            let (tx, rx) = channel();
+            st.orphan.deleting = true;
+            st.orphan.delete_rx = Some(rx);
+            st.orphan.delete_failed_count = 0;
+            (paths, tx)
+        };
+        self.sync_orphan_ui();
+        std::thread::spawn(move || {
+            let mut deleted = Vec::new();
+            let mut failed = Vec::new();
+            for path in paths {
+                match recycle::send_to_recycle_bin(&path) {
+                    Ok(()) => deleted.push(path),
+                    Err(err) => failed.push((path, err)),
+                }
+            }
+            let _ = tx.send(OrphanDeleteResult { deleted, failed });
+        });
+    }
+
+    fn remove_deleted_packages(self: &Rc<Self>, deleted: &[PathBuf]) {
+        let changed = {
+            let mut st = self.st.borrow_mut();
+            let deleted_keys: HashSet<String> =
+                deleted.iter().map(|p| path_key(p)).collect();
+            let before = st.all.len();
+            st.all
+                .retain(|p| !deleted_keys.contains(&path_key(&p.path)));
+            if st.all.len() == before {
+                false
+            } else {
+                st.pkg_cache = None;
+                let known: HashSet<String> =
+                    st.all.iter().map(|p| path_key(&p.path)).collect();
+                let (dropped_sync, dropped_complete, dropped_orphan) =
+                    prune_selection_sets(&mut st, &known);
+                prune_orphan_dialog_paths(&mut st, &known);
+                let dropped_any = dropped_sync || dropped_complete || dropped_orphan;
+                if dropped_any {
+                    if (dropped_sync && st.preview_mode == 0)
+                        || (dropped_complete && st.preview_mode == 1)
+                        || (dropped_orphan && st.preview_mode == 2)
+                    {
+                        self.selection_changed(&mut st);
+                    } else {
+                        refresh_tree_checks(&mut st);
+                    }
+                }
+                if dropped_sync {
+                    if st.preview_mode != 0 {
+                        st.selection_gen = st.selection_gen.wrapping_add(1);
+                    }
+                    forget_sync_dep_paths(&mut st);
+                    write_vars_for_mode(&mut st, 0);
+                }
+                if dropped_complete {
+                    write_vars_for_mode(&mut st, 1);
+                }
+                if dropped_orphan {
+                    write_vars_for_mode(&mut st, 2);
+                }
+                if dropped_any {
+                    crate::settings::save(&st.settings);
+                }
+                let deps_before = st.dep_paths.len();
+                st.dep_paths.retain(|k| known.contains(k));
+                if st.dep_paths.len() != deps_before {
+                    remember_dep_paths(&mut st);
+                }
+                if st.search_active {
+                    self.refresh_search(&mut st);
+                }
+                st.cards_dirty = true;
+                true
+            }
+        };
+        if changed {
+            let cache = self
+                .st
+                .borrow()
+                .all
+                .iter()
+                .map(|p| (p.key, p.clone()))
+                .collect();
+            cache::save_owned(cache);
+            self.sync_selection_counts(&self.st.borrow());
+            self.rebuild_libraries();
+            self.rebuild_tree();
+            if self.st.borrow().page == 1 {
+                self.rebuild_cards();
+            }
+            if self.st.borrow().cover.open {
+                self.rebuild_cover_tree();
+                self.rebuild_cover_options();
+            }
+            self.refresh_var_picker();
+        }
+    }
+
+    fn poll_orphan(self: &Rc<Self>) {
+        let mut scan_result = None;
+        let mut scan_dead = false;
+        {
+            let mut st = self.st.borrow_mut();
+            if let Some(rx) = st.orphan.scan_rx.as_ref() {
+                match rx.try_recv() {
+                    Ok(paths) => scan_result = Some(paths),
+                    Err(TryRecvError::Empty) => {}
+                    Err(TryRecvError::Disconnected) => scan_dead = true,
+                }
+                if scan_result.is_some() || scan_dead {
+                    st.orphan.scan_rx = None;
+                }
+            }
+        }
+        if let Some(paths) = scan_result {
+            {
+                let mut st = self.st.borrow_mut();
+                let known: HashSet<String> =
+                    st.all.iter().map(|p| path_key(&p.path)).collect();
+                let mut seen = HashSet::new();
+                let orphans: Vec<PathBuf> = paths
+                    .into_iter()
+                    .filter(|p| {
+                        let key = path_key(p);
+                        known.contains(&key) && seen.insert(key)
+                    })
+                    .collect();
+                let keys: HashSet<String> =
+                    orphans.iter().map(|p| path_key(p)).collect();
+                st.orphan.orphans = orphans;
+                st.orphan.orphan_keys = keys.clone();
+                st.orphan.selection.retain(|p| keys.contains(&path_key(p)));
+                st.orphan.scanning = false;
+                st.orphan.scan_failed = false;
+                if !st.orphan.selected_dir.as_os_str().is_empty()
+                    && !st
+                        .orphan
+                        .orphans
+                        .iter()
+                        .any(|p| under(p, &st.orphan.selected_dir))
+                {
+                    st.orphan.selected_dir.clear();
+                    st.orphan.selected_lib = None;
+                }
+            }
+            self.rebuild_orphan_tree();
+            self.rebuild_orphan_cards();
+            return;
+        }
+        if scan_dead {
+            let mut st = self.st.borrow_mut();
+            st.orphan.scanning = false;
+            st.orphan.scan_failed = true;
+            drop(st);
+            self.sync_orphan_ui();
+        }
+
+        let mut delete_result = None;
+        {
+            let mut st = self.st.borrow_mut();
+            if let Some(rx) = st.orphan.delete_rx.as_ref() {
+                match rx.try_recv() {
+                    Ok(result) => {
+                        delete_result = Some(result);
+                        st.orphan.delete_rx = None;
+                    }
+                    Err(TryRecvError::Empty) => {}
+                    Err(TryRecvError::Disconnected) => {
+                        st.orphan.delete_rx = None;
+                        delete_result = Some(OrphanDeleteResult {
+                            deleted: Vec::new(),
+                            failed: Vec::new(),
+                        });
+                    }
+                }
+            }
+        }
+        let Some(result) = delete_result else {
+            return;
+        };
+        for (path, err) in &result.failed {
+            eprintln!(
+                "[orphan] 删除到回收站失败：{}：{err}",
+                path.display()
+            );
+        }
+        let had_deleted = !result.deleted.is_empty();
+        {
+            let mut st = self.st.borrow_mut();
+            st.orphan.deleting = false;
+            st.orphan.delete_failed_count = result.failed.len();
+        }
+        if had_deleted {
+            self.remove_deleted_packages(&result.deleted);
+            let scope = self.st.borrow().orphan.scan_scope.clone();
+            if scope.is_empty() {
+                {
+                    let mut st = self.st.borrow_mut();
+                    st.orphan.scanning = false;
+                    st.orphan.scan_rx = None;
+                }
+                self.refresh_orphan_dialog();
+            } else {
+                self.rebuild_orphan_tree();
+                self.rebuild_orphan_cards();
+                self.start_orphan_scan(scope);
+            }
+        }
+        self.sync_orphan_ui();
+    }
+
     fn sync_links(self: &Rc<Self>) {
         if SYNCING.swap(true, Ordering::SeqCst) {
             return;
@@ -3173,6 +4333,9 @@ impl App {
         self.ui.set_dep_extra_count(dep_extra);
         self.ui.set_preset_selected_count(preset_count);
         self.ui.set_selected_count(var_count + preset_count);
+        let (page_check, search_check) = preview_check_states(st);
+        self.ui.set_preview_page_check(page_check);
+        self.ui.set_preview_search_check(search_check);
     }
 
     fn save_sidebar_width(self: &Rc<Self>, width: f32) {
@@ -3929,9 +5092,10 @@ impl App {
         st.all.sort_by(|a, b| a.path.cmp(&b.path));
 
         let known: HashSet<String> = st.all.iter().map(|p| path_key(&p.path)).collect();
-        let (dropped_selection, dropped_complete) =
+        let (dropped_selection, dropped_complete, dropped_orphan) =
             prune_selection_sets(&mut st, &known);
-        let dropped_any = dropped_selection || dropped_complete;
+        let dropped_any = dropped_selection || dropped_complete || dropped_orphan;
+        prune_orphan_dialog_paths(&mut st, &known);
         // 包被删掉后，上次同步记下的粉框也要跟着失效。
         let deps_before = st.dep_paths.len();
         st.dep_paths.retain(|k| known.contains(k));
@@ -3940,6 +5104,7 @@ impl App {
         if dropped_any {
             if (dropped_selection && st.preview_mode == 0)
                 || (dropped_complete && st.preview_mode == 1)
+                || (dropped_orphan && st.preview_mode == 2)
             {
                 self.selection_changed(&mut st);
             } else {
@@ -3954,6 +5119,9 @@ impl App {
             }
             if dropped_complete {
                 write_vars_for_mode(&mut st, 1);
+            }
+            if dropped_orphan {
+                write_vars_for_mode(&mut st, 2);
             }
             crate::settings::save(&st.settings);
         }
@@ -3982,6 +5150,7 @@ impl App {
             self.rebuild_cover_options();
         }
         self.refresh_var_picker();
+        self.refresh_orphan_dialog();
     }
 
     // ── 扫描 ─────────────────────────────────────────────────
@@ -4117,6 +5286,7 @@ impl App {
         self.poll_pending_settings_scroll();
         self.poll_watch();
         self.poll_complete();
+        self.poll_orphan();
 
         let mut thumb_usage = None;
         let mut thumb_cleared = None;
@@ -4299,12 +5469,7 @@ impl App {
                                 .unwrap_or_default()
                         };
                         if !paths.is_empty() {
-                            {
-                                let set = if mode == 0 {
-                                    &mut st.preset_selection
-                                } else {
-                                    &mut st.complete_preset_selection
-                                };
+                            if let Some(set) = presets_for_mode_mut(&mut st, mode) {
                                 for path in paths {
                                     if target {
                                         set.insert(path);
@@ -4427,6 +5592,15 @@ impl App {
                 card.has_preview = true;
                 st.var_picker_cards.set_row_data(idx, card);
             }
+
+            // 孤儿包扫描结果
+            if let (Some(img), Some(&idx)) = (&decoded, st.orphan_key_index.get(&r.key))
+                && let Some(mut card) = st.orphan_cards.row_data(idx)
+            {
+                card.image = img.clone();
+                card.has_preview = true;
+                st.orphan_cards.set_row_data(idx, card);
+            }
         }
         drop(st);
 
@@ -4463,8 +5637,9 @@ impl App {
 
             // 全量扫描会丢掉已删除的包，勾选也要跟着失效，否则同步会一直带着幽灵路径。
             let known: HashSet<String> = st.all.iter().map(|p| path_key(&p.path)).collect();
-            let (dropped_sync, dropped_complete) =
+            let (dropped_sync, dropped_complete, dropped_orphan) =
                 prune_selection_sets(&mut st, &known);
+            prune_orphan_dialog_paths(&mut st, &known);
             // 包被删掉后，上次同步记下的粉框也要跟着失效。
             let deps_before = st.dep_paths.len();
             st.dep_paths.retain(|k| known.contains(k));
@@ -4480,16 +5655,20 @@ impl App {
             }
             let mut dropped = dropped_sync;
             let mut dropped_any_complete = dropped_complete;
+            let mut dropped_any_orphan = dropped_orphan;
             if cleared_dir {
                 st.selection.clear();
                 st.complete_selection.clear();
+                st.orphan_selection.clear();
                 dropped = true;
                 dropped_any_complete = true;
+                dropped_any_orphan = true;
             }
-            let dropped_any = dropped || dropped_any_complete;
+            let dropped_any = dropped || dropped_any_complete || dropped_any_orphan;
             if dropped_any {
                 if (dropped && st.preview_mode == 0)
                     || (dropped_any_complete && st.preview_mode == 1)
+                    || (dropped_any_orphan && st.preview_mode == 2)
                 {
                     self.selection_changed(&mut st);
                 } else {
@@ -4504,6 +5683,9 @@ impl App {
                 }
                 if dropped_any_complete {
                     write_vars_for_mode(&mut st, 1);
+                }
+                if dropped_any_orphan {
+                    write_vars_for_mode(&mut st, 2);
                 }
                 crate::settings::save(&st.settings);
             }
@@ -4539,6 +5721,7 @@ impl App {
             self.rebuild_cover_options();
         }
         self.refresh_var_picker();
+        self.refresh_orphan_dialog();
     }
 
     /// 应用“只扫新库”的结果：合并进现有包列表，保留其他库和 USN 检查点。
@@ -4568,8 +5751,9 @@ impl App {
             st.scan_scope = None;
 
             let known: HashSet<String> = st.all.iter().map(|p| path_key(&p.path)).collect();
-            let (dropped_sync, dropped_complete) =
+            let (dropped_sync, dropped_complete, dropped_orphan) =
                 prune_selection_sets(&mut st, &known);
+            prune_orphan_dialog_paths(&mut st, &known);
             let deps_before = st.dep_paths.len();
             st.dep_paths.retain(|k| known.contains(k));
             let dropped_deps = st.dep_paths.len() != deps_before;
@@ -4584,16 +5768,20 @@ impl App {
             }
             let mut dropped = dropped_sync;
             let mut dropped_any_complete = dropped_complete;
+            let mut dropped_any_orphan = dropped_orphan;
             if cleared_dir {
                 st.selection.clear();
                 st.complete_selection.clear();
+                st.orphan_selection.clear();
                 dropped = true;
                 dropped_any_complete = true;
+                dropped_any_orphan = true;
             }
-            let dropped_any = dropped || dropped_any_complete;
+            let dropped_any = dropped || dropped_any_complete || dropped_any_orphan;
             if dropped_any {
                 if (dropped && st.preview_mode == 0)
                     || (dropped_any_complete && st.preview_mode == 1)
+                    || (dropped_any_orphan && st.preview_mode == 2)
                 {
                     self.selection_changed(&mut st);
                 } else {
@@ -4608,6 +5796,9 @@ impl App {
                 }
                 if dropped_any_complete {
                     write_vars_for_mode(&mut st, 1);
+                }
+                if dropped_any_orphan {
+                    write_vars_for_mode(&mut st, 2);
                 }
                 crate::settings::save(&st.settings);
             }
@@ -4640,6 +5831,7 @@ impl App {
             self.rebuild_cover_options();
         }
         self.refresh_var_picker();
+        self.refresh_orphan_dialog();
         if let Some((key, page)) = scroll_restore {
             self.schedule_cards_scroll(key, page);
         }
@@ -4939,6 +6131,8 @@ impl App {
             selected_lib,
             select_within_lib: true,
             selection: mode_vars(&st),
+            allowed: None,
+            hide_empty: false,
         };
         for key in &st.settings.preview_sections {
             let (label, expanded) = match key.as_str() {
@@ -5367,6 +6561,7 @@ impl App {
         )))));
         self.ui.set_preset_mode(false);
         self.ui.set_rule_mode(false);
+        self.sync_selection_counts(&self.st.borrow());
     }
 
     /// 预设卡片：复用库卡片的尺寸与排版，显示分类标签、名字和依赖数。
@@ -5501,6 +6696,7 @@ impl App {
         )))));
         self.ui.set_preset_mode(true);
         self.ui.set_rule_mode(false);
+        self.sync_selection_counts(&self.st.borrow());
     }
 
     /// 进入库目录/预设/规则时统一清空搜索框，避免旧搜索覆盖新视图。
@@ -5818,6 +7014,7 @@ impl App {
         )))));
         self.ui.set_preset_mode(preset_mode);
         self.ui.set_rule_mode(false);
+        self.sync_selection_counts(&self.st.borrow());
     }
 
     fn go_page(self: &Rc<Self>, page: i32) {
@@ -6194,6 +7391,94 @@ impl App {
         self.rebuild_tree();
     }
 
+    fn toggle_preview_current_page(self: &Rc<Self>) {
+        let items = {
+            let st = self.st.borrow();
+            let source = if st.search_active {
+                &st.search_hits
+            } else {
+                &st.visible
+            };
+            let page_size = st.settings.page_size.max(1) as usize;
+            let start = st.card_page.saturating_mul(page_size);
+            let end = (start + page_size).min(source.len());
+            if start >= source.len() {
+                Vec::new()
+            } else {
+                source[start..end].to_vec()
+            }
+        };
+        self.toggle_preview_items(&items);
+    }
+
+    fn toggle_preview_search_results(self: &Rc<Self>) {
+        let items = {
+            let st = self.st.borrow();
+            if !st.search_active || st.search_hits.is_empty() {
+                return;
+            }
+            st.search_hits.clone()
+        };
+        self.toggle_preview_items(&items);
+    }
+
+    fn toggle_preview_items(self: &Rc<Self>, items: &[VisibleItem]) {
+        if items.is_empty() {
+            return;
+        }
+        let mut st = self.st.borrow_mut();
+        let mode = st.preview_mode;
+        let mut targets: Vec<(bool, PathBuf)> = Vec::new();
+        for &item in items {
+            if let Some(target) = preview_selection_target(&st, item) {
+                targets.push(target);
+            }
+        }
+        if targets.is_empty() {
+            return;
+        }
+        let all_selected = {
+            let vars = mode_vars(&st);
+            let presets = mode_presets(&st);
+            targets.iter().all(|(preset, path)| {
+                if *preset {
+                    presets.contains(path)
+                } else {
+                    vars.contains(path)
+                }
+            })
+        };
+        let mut preset_changed = false;
+        for (preset, path) in targets {
+            if preset {
+                if let Some(set) = presets_for_mode_mut(&mut st, mode) {
+                    if all_selected {
+                        set.remove(&path);
+                    } else {
+                        set.insert(path);
+                    }
+                    preset_changed = true;
+                }
+            } else {
+                let set = mode_vars_mut(&mut st);
+                if all_selected {
+                    set.remove(&path);
+                } else {
+                    set.insert(path);
+                }
+            }
+        }
+        self.selection_changed(&mut st);
+        forget_dep_paths(&mut st);
+        refresh_selected_cards(&mut st);
+        write_vars_for_mode(&mut st, mode);
+        if preset_changed {
+            write_presets_for_mode(&mut st, mode);
+        }
+        crate::settings::save(&st.settings);
+        self.ui.set_selected_count(selected_total(&st) as i32);
+    }
+
     fn toggle_card(self: &Rc<Self>, idx: usize) {
         let mut st = self.st.borrow_mut();
         let offset = st.card_page * st.settings.page_size as usize;
@@ -6209,11 +7494,12 @@ impl App {
             .map(|card| card.preset)
             .unwrap_or_else(|| st.preset_cat.is_some());
         let mode = st.preview_mode;
+        if preset && mode == 2 {
+            return;
+        }
         let selected = if preset {
-            let set = if mode == 0 {
-                &mut st.preset_selection
-            } else {
-                &mut st.complete_preset_selection
+            let Some(set) = presets_for_mode_mut(&mut st, mode) else {
+                return;
             };
             if set.remove(&path) {
                 false
@@ -6222,11 +7508,7 @@ impl App {
                 true
             }
         } else {
-            let set = if mode == 0 {
-                &mut st.selection
-            } else {
-                &mut st.complete_selection
-            };
+            let set = mode_vars_mut(&mut st);
             if set.remove(&path) {
                 false
             } else {
@@ -6331,6 +7613,9 @@ impl App {
             let count = {
                 let mut st = self.st.borrow_mut();
                 let mode = st.preview_mode;
+                if mode == 2 {
+                    return;
+                }
                 let ready = if key == ALL_PRESETS {
                     presets::CATEGORIES
                         .iter()
@@ -6383,7 +7668,9 @@ impl App {
                     items.iter().all(|p| sel.contains(&p.vap))
                 };
                 {
-                    let set = mode_presets_mut(&mut st);
+                    let Some(set) = presets_for_mode_mut(&mut st, mode) else {
+                        return;
+                    };
                     for p in &items {
                         if all_selected {
                             set.remove(&p.vap);
@@ -6981,6 +8268,26 @@ impl App {
 
     // ── 规则里的手动 VAR 包选择器 ────────────────────────────
 
+    fn sync_var_picker_checks(&self, st: &State) {
+        let search_active = !search_terms(&st.var_picker.search).is_empty();
+        let page_size = st.var_picker.page_size.max(1);
+        let start = st.var_picker.page.saturating_mul(page_size);
+        let page_check = if start < st.var_picker.paths.len() {
+            let end = (start + page_size).min(st.var_picker.paths.len());
+            var_picker_check_state(st, &st.var_picker.paths[start..end])
+        } else {
+            0
+        };
+        let search_check = if search_active {
+            var_picker_check_state(st, &st.var_picker.paths)
+        } else {
+            0
+        };
+        self.ui.set_var_picker_search_active(search_active);
+        self.ui.set_var_picker_page_check(page_check);
+        self.ui.set_var_picker_search_check(search_check);
+    }
+
     fn open_var_picker(self: &Rc<Self>) {
         let count;
         let search;
@@ -7124,6 +8431,7 @@ impl App {
         }
         self.pool.cancel_scope(Scope::VarPicker);
         self.ui.set_var_picker_open(false);
+        self.sync_var_picker_checks(&self.st.borrow());
     }
 
     fn reset_var_picker_session(self: &Rc<Self>) {
@@ -7145,6 +8453,7 @@ impl App {
         self.ui.set_var_picker_scroll_pos(0.0);
         let token = self.ui.get_var_picker_scroll_token().wrapping_add(1);
         self.ui.set_var_picker_scroll_token(token);
+        self.sync_var_picker_checks(&self.st.borrow());
     }
 
     fn confirm_var_picker(self: &Rc<Self>) {
@@ -7262,6 +8571,7 @@ impl App {
             }
         }
         self.rebuild_var_picker_tree();
+        self.sync_var_picker_checks(&self.st.borrow());
     }
 
     fn var_picker_card_toggle(self: &Rc<Self>, index: usize) {
@@ -7291,6 +8601,85 @@ impl App {
             }
         }
         self.rebuild_var_picker_tree();
+        self.sync_var_picker_checks(&self.st.borrow());
+    }
+
+    fn var_picker_page_toggle(self: &Rc<Self>) {
+        let items = {
+            let st = self.st.borrow();
+            if !st.var_picker.open {
+                return;
+            }
+            let page_size = st.var_picker.page_size.max(1);
+            let start = st.var_picker.page.saturating_mul(page_size);
+            let end = (start + page_size).min(st.var_picker.paths.len());
+            if start >= st.var_picker.paths.len() {
+                Vec::new()
+            } else {
+                st.var_picker.paths[start..end].to_vec()
+            }
+        };
+        self.var_picker_toggle_indices(&items);
+    }
+
+    fn var_picker_search_toggle(self: &Rc<Self>) {
+        let items = {
+            let st = self.st.borrow();
+            if !st.var_picker.open
+                || search_terms(&st.var_picker.search).is_empty()
+            {
+                return;
+            }
+            st.var_picker.paths.clone()
+        };
+        self.var_picker_toggle_indices(&items);
+    }
+
+    fn var_picker_toggle_indices(self: &Rc<Self>, indices: &[u32]) {
+        if indices.is_empty() {
+            return;
+        }
+        let mut st = self.st.borrow_mut();
+        if !st.var_picker.open {
+            return;
+        }
+        let paths: Vec<PathBuf> = indices
+            .iter()
+            .filter_map(|&pi| st.all.get(pi as usize).map(|p| p.path.clone()))
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+        let all_selected = paths
+            .iter()
+            .all(|p| st.var_picker.selection.contains(p));
+        for p in paths {
+            if all_selected {
+                st.var_picker.selection.remove(&p);
+            } else {
+                st.var_picker.selection.insert(p);
+            }
+        }
+        let offset = st.var_picker.page * st.var_picker.page_size.max(1);
+        for i in 0..st.var_picker_cards.row_count() {
+            let selected = {
+                let Some(&pi) = st.var_picker.paths.get(offset + i) else {
+                    break;
+                };
+                st.all
+                    .get(pi as usize)
+                    .is_some_and(|p| st.var_picker.selection.contains(&p.path))
+            };
+            if let Some(mut card) = st.var_picker_cards.row_data(i)
+                && card.selected != selected
+            {
+                card.selected = selected;
+                st.var_picker_cards.set_row_data(i, card);
+            }
+        }
+        drop(st);
+        self.rebuild_var_picker_tree();
+        self.sync_var_picker_checks(&self.st.borrow());
     }
 
     fn var_picker_search_edited(self: &Rc<Self>, text: String) {
@@ -7364,6 +8753,8 @@ impl App {
             selected_lib,
             select_within_lib: true,
             selection: &st.var_picker.selection,
+            allowed: None,
+            hide_empty: false,
         };
         let mut rows = Vec::new();
         let count = st.all.len() as i32;
@@ -7531,6 +8922,7 @@ impl App {
                 page_count,
             )))));
         self.schedule_thumbs(Scope::VarPicker, jobs);
+        self.sync_var_picker_checks(&self.st.borrow());
     }
 
     /// 侧栏行拖拽（分区标题 / 规则；phase：0 按下 / 1 拖动 / 2 松开）。
@@ -8090,12 +9482,18 @@ impl App {
     fn clear_selection(self: &Rc<Self>) {
         let mut st = self.st.borrow_mut();
         let mode = st.preview_mode;
-        if mode == 0 {
-            st.selection.clear();
-            st.preset_selection.clear();
-        } else {
-            st.complete_selection.clear();
-            st.complete_preset_selection.clear();
+        match mode {
+            0 => {
+                st.selection.clear();
+                st.preset_selection.clear();
+            }
+            1 => {
+                st.complete_selection.clear();
+                st.complete_preset_selection.clear();
+            }
+            _ => {
+                st.orphan_selection.clear();
+            }
         }
         st.pending_preset_toggle = None;
         self.selection_changed(&mut st);
@@ -8109,7 +9507,9 @@ impl App {
         }
         self.ui.set_selected_count(0);
         remember_selection(&mut st);
-        remember_preset_selection(&mut st);
+        if mode != 2 {
+            remember_preset_selection(&mut st);
+        }
     }
 
     // ── 库管理 ───────────────────────────────────────────────
@@ -8511,6 +9911,7 @@ impl App {
             st.preset_selection = load_preset_selection(&st.settings);
             st.complete_selection = load_complete_selection(&st.settings);
             st.complete_preset_selection = load_complete_preset_selection(&st.settings);
+            st.orphan_selection = load_orphan_selection(&st.settings);
             st.selection_gen = st.selection_gen.wrapping_add(1);
             self.selection_changed(&mut st);
             st.dep_paths = load_dep_paths(&st.settings);
@@ -8573,6 +9974,7 @@ impl App {
                         st.complete_selection = load_complete_selection(&st.settings);
                         st.complete_preset_selection =
                             load_complete_preset_selection(&st.settings);
+                        st.orphan_selection = load_orphan_selection(&st.settings);
                         st.selection_gen = st.selection_gen.wrapping_add(1);
                         self.selection_changed(&mut st);
                         st.dep_paths = load_dep_paths(&st.settings);
@@ -8608,6 +10010,11 @@ impl App {
                                     .complete_preset_selections
                                     .insert(path_text.clone(), list);
                             }
+                            if let Some(list) = st.settings.orphan_selections.remove(&old) {
+                                st.settings
+                                    .orphan_selections
+                                    .insert(path_text.clone(), list);
+                            }
                             if let Some(list) = st.settings.sync_deps.remove(&old) {
                                 st.settings.sync_deps.insert(path_text.clone(), list);
                             }
@@ -8618,6 +10025,7 @@ impl App {
                         st.complete_selection = load_complete_selection(&st.settings);
                         st.complete_preset_selection =
                             load_complete_preset_selection(&st.settings);
+                        st.orphan_selection = load_orphan_selection(&st.settings);
                         st.selection_gen = st.selection_gen.wrapping_add(1);
                         self.selection_changed(&mut st);
                         st.dep_paths = load_dep_paths(&st.settings);
@@ -8813,6 +10221,7 @@ impl App {
                     st.settings.preset_selections.remove(&removed.path);
                     st.settings.complete_selections.remove(&removed.path);
                     st.settings.complete_preset_selections.remove(&removed.path);
+                    st.settings.orphan_selections.remove(&removed.path);
                     st.settings.sync_deps.remove(&removed.path);
                     if st.settings.game_index > i {
                         st.settings.game_index -= 1;
@@ -8826,6 +10235,7 @@ impl App {
                     st.complete_selection = load_complete_selection(&st.settings);
                     st.complete_preset_selection =
                         load_complete_preset_selection(&st.settings);
+                    st.orphan_selection = load_orphan_selection(&st.settings);
                     st.selection_gen = st.selection_gen.wrapping_add(1);
                     self.selection_changed(&mut st);
                     st.dep_paths = load_dep_paths(&st.settings);
@@ -8863,6 +10273,7 @@ impl App {
                     st.selected_dir.clear();
                     st.selection.clear();
                     st.complete_selection.clear();
+                    st.orphan_selection.clear();
                     st.selection_gen = st.selection_gen.wrapping_add(1);
                     forget_sync_dep_paths(&mut st);
                 }
@@ -9693,7 +11104,7 @@ fn prune_rule_groups(settings: &mut settings::Settings) {
     settings.rule_groups_collapsed = collapsed;
 }
 
-/// 包的搜索分：名称和作者各自算分，取较高的一档（命中段都显示粉色）。
+/// 包的搜索分：按文件名解析出的名称和作者各自算分，取较高的一档。
 fn package_search_score(p: &VarPackage, terms: &[String]) -> Option<u16> {
     let first = terms.first()?;
     if terms.len() == 1 {
@@ -10146,6 +11557,15 @@ struct TreeCtx<'a> {
     selected_lib: Option<usize>,
     select_within_lib: bool,
     selection: &'a HashSet<PathBuf>,
+    allowed: Option<&'a HashSet<String>>,
+    hide_empty: bool,
+}
+
+impl TreeCtx<'_> {
+    fn allows(&self, p: &VarPackage) -> bool {
+        self.allowed
+            .is_none_or(|allowed| allowed.contains(&path_key(&p.path)))
+    }
 }
 
 fn flatten_tree(
@@ -10157,12 +11577,21 @@ fn flatten_tree(
     ctx: &TreeCtx<'_>,
     rows: &mut Vec<TreeRow>,
 ) {
-    let children = child_dirs(ctx.all, dir);
-    let total = count_in(ctx.all, dir);
+    let total = ctx
+        .all
+        .iter()
+        .filter(|p| ctx.allows(p) && under(&p.path, dir))
+        .count();
+    if ctx.hide_empty && total == 0 {
+        return;
+    }
+    let children = child_dirs_filtered(ctx.all, dir, ctx.allowed);
     let selected_count = ctx
         .all
         .iter()
-        .filter(|p| under(&p.path, dir) && ctx.selection.contains(&p.path))
+        .filter(|p| {
+            ctx.allows(p) && under(&p.path, dir) && ctx.selection.contains(&p.path)
+        })
         .count();
     let check_state = if selected_count == 0 {
         0
@@ -10217,8 +11646,19 @@ fn flatten_tree(
 }
 
 fn child_dirs(all: &[VarPackage], dir: &Path) -> Vec<PathBuf> {
+    child_dirs_filtered(all, dir, None)
+}
+
+fn child_dirs_filtered(
+    all: &[VarPackage],
+    dir: &Path,
+    allowed: Option<&HashSet<String>>,
+) -> Vec<PathBuf> {
     let mut set = BTreeSet::new();
     for p in all {
+        if allowed.is_some_and(|allowed| !allowed.contains(&path_key(&p.path))) {
+            continue;
+        }
         if let Some(rel) = strip_prefix_ci(&p.path, dir) {
             let mut it = rel.components();
             if let (Some(first), Some(_)) = (it.next(), it.next()) {
@@ -10253,6 +11693,20 @@ fn tree_library_root(st: &State, mut index: usize) -> Option<usize> {
 fn picker_tree_library_root(st: &State, mut index: usize) -> Option<usize> {
     loop {
         let row = st.var_picker_tree.row_data(index)?;
+        if row.depth == 0 {
+            let path = Path::new(row.path.as_str());
+            return st
+                .libs
+                .iter()
+                .position(|lib| path_key(&lib.path) == path_key(path));
+        }
+        index = index.checked_sub(1)?;
+    }
+}
+
+fn orphan_tree_library_root(st: &State, mut index: usize) -> Option<usize> {
+    loop {
+        let row = st.orphan_tree.row_data(index)?;
         if row.depth == 0 {
             let path = Path::new(row.path.as_str());
             return st
@@ -10465,6 +11919,10 @@ fn load_complete_preset_selection(cfg: &Settings) -> HashSet<PathBuf> {
     load_selection_map(cfg, &cfg.complete_preset_selections)
 }
 
+fn load_orphan_selection(cfg: &Settings) -> HashSet<PathBuf> {
+    load_selection_map(cfg, &cfg.orphan_selections)
+}
+
 /// 当前游戏上次同步算出的依赖包路径键（用于重建粉框）。
 fn load_dep_paths(cfg: &Settings) -> HashSet<String> {
     cfg.selected_game()
@@ -10508,15 +11966,26 @@ fn complete_row(item: &MissingDep) -> MissingDepRow {
     }
 }
 
-fn prune_selection_sets(st: &mut State, known: &HashSet<String>) -> (bool, bool) {
+fn prune_selection_sets(st: &mut State, known: &HashSet<String>) -> (bool, bool, bool) {
     let sync_before = st.selection.len();
     st.selection.retain(|p| known.contains(&path_key(p)));
     let complete_before = st.complete_selection.len();
     st.complete_selection.retain(|p| known.contains(&path_key(p)));
+    let orphan_before = st.orphan_selection.len();
+    st.orphan_selection.retain(|p| known.contains(&path_key(p)));
     (
         st.selection.len() != sync_before,
         st.complete_selection.len() != complete_before,
+        st.orphan_selection.len() != orphan_before,
     )
+}
+
+fn prune_orphan_dialog_paths(st: &mut State, known: &HashSet<String>) {
+    st.orphan.orphans.retain(|p| known.contains(&path_key(p)));
+    st.orphan.orphan_keys.retain(|k| known.contains(k));
+    st.orphan.selection.retain(|p| known.contains(&path_key(p)));
+    st.orphan.scan_scope.retain(|p| known.contains(&path_key(p)));
+    st.orphan.paths.retain(|p| known.contains(&path_key(p)));
 }
 
 /// 勾选变了：粉框已失效，上次同步记下的依赖也一起忘掉。
@@ -10782,43 +12251,32 @@ fn toggle_all_paths(set: &mut HashSet<PathBuf>, paths: &[PathBuf]) {
     }
 }
 
+fn empty_preset_set() -> &'static HashSet<PathBuf> {
+    static EMPTY: OnceLock<HashSet<PathBuf>> = OnceLock::new();
+    EMPTY.get_or_init(HashSet::new)
+}
+
 fn mode_vars(st: &State) -> &HashSet<PathBuf> {
-    if st.preview_mode == 0 {
-        &st.selection
-    } else {
-        &st.complete_selection
-    }
+    vars_for_mode(st, st.preview_mode)
 }
 
 fn mode_vars_mut(st: &mut State) -> &mut HashSet<PathBuf> {
-    if st.preview_mode == 0 {
-        &mut st.selection
-    } else {
-        &mut st.complete_selection
+    match st.preview_mode {
+        0 => &mut st.selection,
+        1 => &mut st.complete_selection,
+        _ => &mut st.orphan_selection,
     }
 }
 
 fn mode_presets(st: &State) -> &HashSet<PathBuf> {
-    if st.preview_mode == 0 {
-        &st.preset_selection
-    } else {
-        &st.complete_preset_selection
-    }
-}
-
-fn mode_presets_mut(st: &mut State) -> &mut HashSet<PathBuf> {
-    if st.preview_mode == 0 {
-        &mut st.preset_selection
-    } else {
-        &mut st.complete_preset_selection
-    }
+    presets_for_mode(st, st.preview_mode)
 }
 
 fn vars_for_mode(st: &State, mode: u8) -> &HashSet<PathBuf> {
-    if mode == 0 {
-        &st.selection
-    } else {
-        &st.complete_selection
+    match mode {
+        0 => &st.selection,
+        1 => &st.complete_selection,
+        _ => &st.orphan_selection,
     }
 }
 
@@ -10827,10 +12285,18 @@ fn selected_total(st: &State) -> usize {
 }
 
 fn presets_for_mode(st: &State, mode: u8) -> &HashSet<PathBuf> {
-    if mode == 0 {
-        &st.preset_selection
-    } else {
-        &st.complete_preset_selection
+    match mode {
+        0 => &st.preset_selection,
+        1 => &st.complete_preset_selection,
+        _ => empty_preset_set(),
+    }
+}
+
+fn presets_for_mode_mut(st: &mut State, mode: u8) -> Option<&mut HashSet<PathBuf>> {
+    match mode {
+        0 => Some(&mut st.preset_selection),
+        1 => Some(&mut st.complete_preset_selection),
+        _ => None,
     }
 }
 
@@ -10839,16 +12305,22 @@ fn write_vars_for_mode(st: &mut State, mode: u8) {
         return;
     };
     let key = game.path.clone();
-    let vars = if mode == 0 { &st.selection } else { &st.complete_selection };
+    let vars = vars_for_mode(st, mode);
     let mut list: Vec<String> = vars
         .iter()
         .map(|p| p.to_string_lossy().to_string())
         .collect();
     list.sort();
-    if mode == 0 {
-        st.settings.selections.insert(key, list);
-    } else {
-        st.settings.complete_selections.insert(key, list);
+    match mode {
+        0 => {
+            st.settings.selections.insert(key, list);
+        }
+        1 => {
+            st.settings.complete_selections.insert(key, list);
+        }
+        _ => {
+            st.settings.orphan_selections.insert(key, list);
+        }
     }
 }
 
@@ -10857,10 +12329,10 @@ fn write_presets_for_mode(st: &mut State, mode: u8) {
         return;
     };
     let key = game.path.clone();
-    let presets = if mode == 0 {
-        &st.preset_selection
-    } else {
-        &st.complete_preset_selection
+    let presets = match mode {
+        0 => &st.preset_selection,
+        1 => &st.complete_preset_selection,
+        _ => return,
     };
     let mut list: Vec<String> = presets
         .iter()
@@ -10882,6 +12354,9 @@ fn remember_selection(st: &mut State) {
 
 /// 预设勾选同样按游戏分别记住。
 fn remember_preset_selection(st: &mut State) {
+    if st.preview_mode == 2 {
+        return;
+    }
     write_presets_for_mode(st, st.preview_mode);
     crate::settings::save(&st.settings);
 }
@@ -10891,6 +12366,7 @@ fn remember_all_selections(st: &mut State) {
     write_presets_for_mode(st, 0);
     write_vars_for_mode(st, 1);
     write_presets_for_mode(st, 1);
+    write_vars_for_mode(st, 2);
     crate::settings::save(&st.settings);
 }
 
@@ -11369,6 +12845,8 @@ mod tests {
                 dependencies: Vec::new(),
                 pinyin: crate::search::pinyin_fields(name),
                 creator_pinyin: crate::search::pinyin_fields(creator),
+                meta_creator: String::new(),
+                meta_package: String::new(),
                 preview: None,
                 key: 0,
             }

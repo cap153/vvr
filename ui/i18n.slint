@@ -12,7 +12,16 @@ export global I18n {
     out property <string> nav_settings: zh ? "设置" : "Settings";
     out property <string> preview_mode_sync: zh ? "按需启动" : "On-demand";
     out property <string> preview_mode_complete: zh ? "依赖补全" : "Dependencies";
+    out property <string> preview_mode_orphan: zh ? "孤儿包" : "Orphans";
     out property <string> complete: zh ? "补全" : "Complete";
+    out property <string> scan: zh ? "扫描" : "Scan";
+    out property <string> orphan_title: zh ? "孤儿包" : "Orphan packages";
+    out property <string> orphan_scanning: zh ? "正在扫描孤儿包…" : "Scanning orphan packages…";
+    out property <string> orphan_empty: zh ? "没有找到孤儿包" : "No orphan packages found";
+    out property <string> orphan_deleting: zh ? "删除中…" : "Deleting…";
+    out property <string> orphan_delete_title: zh ? "确认删除" : "Delete orphan packages";
+    out property <string> orphan_delete_confirm: zh ? "移到回收站" : "Move to Recycle Bin";
+    out property <string> orphan_scan_failed: zh ? "扫描孤儿包失败" : "Failed to scan orphan packages";
 
     out property <string> library_folders: zh ? "库目录" : "Library folders";
     out property <string> all_libraries: zh ? "全部" : "All";
@@ -100,6 +109,8 @@ export global I18n {
         : "No AddonPackages under the selected game path — check the game path";
 
     out property <string> clear_selection: zh ? "清除选择" : "Clear selection";
+    out property <string> current_page: zh ? "当前页" : "Current page";
+    out property <string> search_results: zh ? "搜索结果" : "Search results";
     out property <string> no_preview: zh ? "无预览" : "No preview";
     out property <string> pick_library: zh ? "在左侧选择一个库" : "Select a library on the left";
     out property <string> pick_root_hint: zh
@@ -336,6 +347,18 @@ export global I18n {
             : (n == 0
                 ? (zh ? "没有需要清理的链接" : "Nothing to clean up")
                 : (zh ? "已清理 " + n + " 个链接" : "Cleared " + n + " links"));
+    }
+
+    public pure function orphan_delete_message(count: int) -> string {
+        return zh
+            ? "将把选中的 " + count + " 个孤儿包移到回收站："
+            : "The " + count + " selected orphan packages will be moved to the Recycle Bin:";
+    }
+
+    public pure function orphan_delete_failed(count: int) -> string {
+        return zh
+            ? "有 " + count + " 个孤儿包未能移到回收站，请检查文件是否被占用。"
+            : count + " orphan packages could not be moved to the Recycle Bin. Check whether the files are in use.";
     }
 
     public pure function complete_summary(total: int, downloadable: int) -> string {

@@ -33,13 +33,15 @@ component CloseButton inherits Rectangle {
 export component DialogButton inherits Rectangle {
     in property <string> text: "";
     in property <bool> primary: false;
-    /// 0 默认 / 1 蓝色 / 2 绿色
+    /// 0 默认 / 1 蓝色 / 2 绿色 / 3 黄色
     in property <int> tone: 0;
     in property <bool> danger: false;
     in property <bool> enabled: true;
     callback clicked();
 
-    private property <color> tone-color: root.tone == 1 ? #79b8e8 : #79c78d;
+    private property <color> tone-color: root.tone == 1
+        ? #79b8e8
+        : (root.tone == 2 ? #79c78d : #e6be42);
     width: max(82px, label.preferred-width + 24px);
     height: 32px;
     border-radius: 7px;
@@ -50,7 +52,7 @@ export component DialogButton inherits Rectangle {
             ? (ta.has-hover ? Theme.accent.darker(0.15) : Theme.accent.transparentize(0.45))
             : (danger
                 ? (ta.has-hover ? Theme.close-hover : Theme.danger.transparentize(0.55))
-                : (root.tone == 1 || root.tone == 2
+                : (root.tone != 0
                     ? (ta.has-hover
                         ? root.tone-color.transparentize(0.35)
                         : root.tone-color.transparentize(0.72))
@@ -61,7 +63,7 @@ export component DialogButton inherits Rectangle {
             ? (ta.has-hover ? Theme.accent.darker(0.2) : Theme.accent.transparentize(0.92))
             : (danger
                 ? (ta.has-hover ? Theme.close-hover : Theme.danger.transparentize(0.92))
-                : (root.tone == 1 || root.tone == 2
+                : (root.tone != 0
                     ? (ta.has-hover
                         ? root.tone-color.transparentize(0.82)
                         : root.tone-color.transparentize(0.9))
@@ -78,7 +80,7 @@ export component DialogButton inherits Rectangle {
                 ? (ta.has-hover ? #ffffff : Theme.accent)
                 : (danger
                     ? (ta.has-hover ? #ffffff : Theme.danger)
-                    : (root.tone == 1 || root.tone == 2
+                    : (root.tone != 0
                         ? (ta.has-hover ? #ffffff : root.tone-color)
                         : (ta.has-hover ? #ffffff : Theme.text-dim))));
         font-size: 12.5px;

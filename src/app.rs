@@ -81,6 +81,11 @@ struct OrphanDeleteResult {
     failed: Vec<(PathBuf, String)>,
 }
 
+struct OrphanMoveResult {
+    moved: Vec<(PathBuf, PathBuf)>,
+    failed: Vec<(PathBuf, String)>,
+}
+
 #[derive(Default)]
 struct OrphanState {
     open: bool,
@@ -101,8 +106,14 @@ struct OrphanState {
     paths: Vec<PathBuf>,
     preset_deps: Vec<String>,
     preset_root: Option<PathBuf>,
+    moving: bool,
+    move_rx: Option<Receiver<OrphanMoveResult>>,
+    move_open: bool,
+    move_target: PathBuf,
+    move_expanded: HashSet<PathBuf>,
     scan_failed: bool,
     delete_failed_count: usize,
+    move_failed_count: usize,
 }
 
 #[derive(Default)]
@@ -1765,6 +1776,23 @@ impl App {
         self.ui.on_orphan_search_toggle(move || a.orphan_search_toggle());
 
         let a = self.clone();
+        self.ui.on_orphan_move_requested(move || a.orphan_open_move_dialog());
+
+        let a = self.clone();
+        self.ui.on_orphan_move_closed(move || a.orphan_close_move_dialog());
+
+        let a = self.clone();
+        self.ui
+            .on_orphan_move_toggle(move |path| a.orphan_move_toggle_path(path.to_string()));
+
+        let a = self.clone();
+        self.ui
+            .on_orphan_move_picked(move |path| a.orphan_move_pick_path(path.to_string()));
+
+        let a = self.clone();
+        self.ui.on_orphan_move_confirm(move || a.orphan_confirm_move());
+
+        let a = self.clone();
         self.ui.on_preview_page_toggle(move || a.toggle_preview_current_page());
 
         let a = self.clone();
@@ -3244,8 +3272,14 @@ impl App {
             d.paths.clear();
             d.preset_deps = preset_deps;
             d.preset_root = preset_root;
+            d.moving = false;
+            d.move_rx = None;
+            d.move_open = false;
+            d.move_target.clear();
+            d.move_expanded.clear();
             d.scan_failed = false;
             d.delete_failed_count = 0;
+            d.move_failed_count = 0;
             scope
         };
         self.pool.cancel_scope(Scope::Orphan);
@@ -3311,7 +3345,7 @@ impl App {
     fn close_orphan_dialog(self: &Rc<Self>) {
         {
             let mut st = self.st.borrow_mut();
-            if st.orphan.deleting {
+            if st.orphan.deleting || st.orphan.moving {
                 return;
             }
             let d = &mut st.orphan;
@@ -3331,8 +3365,14 @@ impl App {
             d.paths.clear();
             d.preset_deps.clear();
             d.preset_root = None;
+            d.moving = false;
+            d.move_rx = None;
+            d.move_open = false;
+            d.move_target.clear();
+            d.move_expanded.clear();
             d.scan_failed = false;
             d.delete_failed_count = 0;
+            d.move_failed_count = 0;
             st.orphan_key_index.clear();
             st.orphan_tree.set_vec(Vec::new());
             st.orphan_cards.set_vec(Vec::new());
@@ -3359,6 +3399,10 @@ impl App {
             page_size,
             names,
             delete_failed_count,
+            move_failed_count,
+            moving,
+            move_open,
+            move_path,
             scan_failed,
             search_active,
             page_check,
@@ -3413,6 +3457,10 @@ impl App {
                 page_size as i32,
                 names,
                 d.delete_failed_count as i32,
+                d.move_failed_count as i32,
+                d.moving,
+                d.move_open,
+                d.move_target.to_string_lossy().to_string(),
                 d.scan_failed,
                 search_active,
                 page_check,
@@ -3433,6 +3481,10 @@ impl App {
         self.ui
             .set_orphan_selected_names(ModelRc::from(Rc::new(VecModel::from(names))));
         self.ui.set_orphan_delete_failed_count(delete_failed_count);
+        self.ui.set_orphan_move_failed_count(move_failed_count);
+        self.ui.set_orphan_moving(moving);
+        self.ui.set_orphan_move_open(move_open);
+        self.ui.set_orphan_move_path(move_path.into());
         self.ui.set_orphan_scan_failed(scan_failed);
         self.ui.set_orphan_search_active(search_active);
         self.ui.set_orphan_page_check(page_check);
@@ -3485,7 +3537,7 @@ impl App {
         let dir = PathBuf::from(path);
         {
             let mut st = self.st.borrow_mut();
-            if st.orphan.scanning || st.orphan.deleting {
+            if st.orphan.scanning || st.orphan.deleting || st.orphan.moving {
                 return;
             }
             let paths: Vec<PathBuf> = st
@@ -3529,7 +3581,7 @@ impl App {
     fn orphan_card_toggle(self: &Rc<Self>, index: usize) {
         {
             let mut st = self.st.borrow_mut();
-            if st.orphan.scanning || st.orphan.deleting {
+            if st.orphan.scanning || st.orphan.deleting || st.orphan.moving {
                 return;
             }
             let offset = st.orphan.page * st.orphan.page_size.max(1);
@@ -3553,10 +3605,137 @@ impl App {
         self.sync_orphan_ui();
     }
 
+    fn sync_orphan_move_tree(&self) {
+        let st = self.st.borrow();
+        let selected = if st.orphan.move_target.as_os_str().is_empty() {
+            String::new()
+        } else {
+            st.orphan.move_target.to_string_lossy().to_string()
+        };
+        let rows = library_path_rows(&st, &selected, &st.orphan.move_expanded);
+        self.ui
+            .set_orphan_move_tree(ModelRc::from(Rc::new(VecModel::from(rows))));
+    }
+
+    fn orphan_open_move_dialog(self: &Rc<Self>) {
+        {
+            let mut st = self.st.borrow_mut();
+            if !st.orphan.open
+                || st.orphan.scanning
+                || st.orphan.deleting
+                || st.orphan.moving
+            {
+                return;
+            }
+            let selected = st
+                .orphan
+                .selection
+                .iter()
+                .filter(|p| st.orphan.orphan_keys.contains(&path_key(p)))
+                .count();
+            if selected == 0 {
+                return;
+            }
+            st.orphan.move_open = true;
+            st.orphan.move_target.clear();
+            st.orphan.move_expanded.clear();
+        }
+        self.sync_orphan_ui();
+        self.sync_orphan_move_tree();
+    }
+
+    fn orphan_close_move_dialog(self: &Rc<Self>) {
+        {
+            let mut st = self.st.borrow_mut();
+            if st.orphan.moving {
+                return;
+            }
+            st.orphan.move_open = false;
+        }
+        self.sync_orphan_ui();
+    }
+
+    fn orphan_move_toggle_path(self: &Rc<Self>, path: String) {
+        {
+            let mut st = self.st.borrow_mut();
+            if !st.orphan.move_open || st.orphan.moving {
+                return;
+            }
+            let dir = PathBuf::from(path);
+            if !st.orphan.move_expanded.remove(&dir) {
+                st.orphan.move_expanded.insert(dir);
+            }
+        }
+        self.sync_orphan_move_tree();
+    }
+
+    fn orphan_move_pick_path(self: &Rc<Self>, path: String) {
+        {
+            let mut st = self.st.borrow_mut();
+            if !st.orphan.move_open || st.orphan.moving {
+                return;
+            }
+            st.orphan.move_target = PathBuf::from(path);
+        }
+        self.sync_orphan_ui();
+        self.sync_orphan_move_tree();
+    }
+
+    fn orphan_confirm_move(self: &Rc<Self>) {
+        let (paths, target, tx) = {
+            let mut st = self.st.borrow_mut();
+            if !st.orphan.open
+                || st.orphan.moving
+                || st.orphan.deleting
+                || st.orphan.scanning
+                || !st.orphan.move_open
+            {
+                return;
+            }
+            let target = st.orphan.move_target.clone();
+            if target.as_os_str().is_empty() {
+                return;
+            }
+            let mut paths: Vec<PathBuf> = st
+                .orphan
+                .selection
+                .iter()
+                .filter(|p| st.orphan.orphan_keys.contains(&path_key(p)))
+                .cloned()
+                .collect();
+            if paths.is_empty() {
+                return;
+            }
+            paths.sort();
+            let (tx, rx) = channel();
+            st.orphan.move_open = false;
+            st.orphan.moving = true;
+            st.orphan.move_rx = Some(rx);
+            st.orphan.move_failed_count = 0;
+            (paths, target, tx)
+        };
+        self.sync_orphan_ui();
+        std::thread::spawn(move || {
+            let mut moved = Vec::new();
+            let mut failed = Vec::new();
+            for path in paths {
+                match move_orphan_file(&path, &target) {
+                    Ok(dest) => moved.push((path, dest)),
+                    Err(err) => failed.push((path, err)),
+                }
+            }
+            let _ = tx.send(OrphanMoveResult { moved, failed });
+        });
+    }
+
     fn orphan_page_toggle(self: &Rc<Self>) {
         let paths = {
             let st = self.st.borrow();
-            if !st.orphan.open || st.orphan.scanning || st.orphan.deleting {
+            if !st.orphan.open
+                || st.orphan.scanning
+                || st.orphan.deleting
+                || st.orphan.moving
+            {
                 return;
             }
             let page_size = st.orphan.page_size.max(1);
@@ -3577,6 +3756,7 @@ impl App {
             if !st.orphan.open
                 || st.orphan.scanning
                 || st.orphan.deleting
+                || st.orphan.moving
                 || search_terms(&st.orphan.search).is_empty()
             {
                 return;
@@ -3591,7 +3771,7 @@ impl App {
             return;
         }
         let mut st = self.st.borrow_mut();
-        if st.orphan.scanning || st.orphan.deleting {
+        if st.orphan.scanning || st.orphan.deleting || st.orphan.moving {
             return;
         }
         let paths: Vec<PathBuf> = paths
@@ -3903,12 +4083,19 @@ impl App {
         }
         self.rebuild_orphan_tree();
         self.rebuild_orphan_cards();
+        if self.st.borrow().orphan.move_open {
+            self.sync_orphan_move_tree();
+        }
     }
 
     fn orphan_confirm_delete(self: &Rc<Self>) {
         let (paths, tx) = {
             let mut st = self.st.borrow_mut();
-            if !st.orphan.open || st.orphan.deleting || st.orphan.scanning {
+            if !st.orphan.open
+                || st.orphan.deleting
+                || st.orphan.scanning
+                || st.orphan.moving
+            {
                 return;
             }
             let mut paths: Vec<PathBuf> = st
@@ -4021,6 +4208,58 @@ impl App {
         }
     }
 
+    fn remove_moved_packages(self: &Rc<Self>, moved: &[(PathBuf, PathBuf)]) {
+        if moved.is_empty() {
+            return;
+        }
+        let actual_removed: Vec<PathBuf> = moved
+            .iter()
+            .filter(|(from, to)| path_key(from) != path_key(to))
+            .map(|(from, _)| from.clone())
+            .collect();
+        if !actual_removed.is_empty() {
+            self.remove_deleted_packages(&actual_removed);
+        }
+        let moved_keys: HashSet<String> =
+            moved.iter().map(|(from, _)| path_key(from)).collect();
+        let orphan_preview_changed = {
+            let mut st = self.st.borrow_mut();
+            let before = st.orphan_selection.len();
+            st.orphan_selection
+                .retain(|p| !moved_keys.contains(&path_key(p)));
+            let changed = st.orphan_selection.len() != before;
+            st.orphan
+                .selection
+                .retain(|p| !moved_keys.contains(&path_key(p)));
+            st.orphan
+                .scan_scope
+                .retain(|p| !moved_keys.contains(&path_key(p)));
+            st.orphan
+                .orphans
+                .retain(|p| !moved_keys.contains(&path_key(p)));
+            st.orphan.orphan_keys.retain(|k| !moved_keys.contains(k));
+            st.orphan.paths.retain(|p| !moved_keys.contains(&path_key(p)));
+            if changed {
+                if st.preview_mode == 2 {
+                    self.selection_changed(&mut st);
+                } else {
+                    refresh_tree_checks(&mut st);
+                }
+                write_vars_for_mode(&mut st, 2);
+                crate::settings::save(&st.settings);
+                st.cards_dirty = true;
+            }
+            changed
+        };
+        if orphan_preview_changed {
+            self.sync_selection_counts(&self.st.borrow());
+            self.rebuild_tree();
+            if self.st.borrow().page == 1 {
+                self.rebuild_cards();
+            }
+        }
+    }
+
     fn poll_orphan(self: &Rc<Self>) {
         let mut scan_result = None;
         let mut scan_dead = false;
@@ -4078,6 +4317,55 @@ impl App {
             st.orphan.scan_failed = true;
             drop(st);
             self.sync_orphan_ui();
+        }
+
+        let mut move_result = None;
+        {
+            let mut st = self.st.borrow_mut();
+            if let Some(rx) = st.orphan.move_rx.as_ref() {
+                match rx.try_recv() {
+                    Ok(result) => {
+                        move_result = Some(result);
+                        st.orphan.move_rx = None;
+                    }
+                    Err(TryRecvError::Empty) => {}
+                    Err(TryRecvError::Disconnected) => {
+                        st.orphan.move_rx = None;
+                        move_result = Some(OrphanMoveResult {
+                            moved: Vec::new(),
+                            failed: Vec::new(),
+                        });
+                    }
+                }
+            }
+        }
+        if let Some(result) = move_result {
+            for (path, err) in &result.failed {
+                eprintln!("[orphan] 移动失败：{}：{err}", path.display());
+            }
+            {
+                let mut st = self.st.borrow_mut();
+                st.orphan.moving = false;
+                st.orphan.move_failed_count = result.failed.len();
+            }
+            if !result.moved.is_empty() {
+                self.remove_moved_packages(&result.moved);
+                let scope = self.st.borrow().orphan.scan_scope.clone();
+                if scope.is_empty() {
+                    {
+                        let mut st = self.st.borrow_mut();
+                        st.orphan.scanning = false;
+                        st.orphan.scan_rx = None;
+                    }
+                    self.refresh_orphan_dialog();
+                } else {
+                    self.rebuild_orphan_tree();
+                    self.rebuild_orphan_cards();
+                    self.start_orphan_scan(scope);
+                }
+            }
+            self.sync_orphan_ui();
+            return;
         }
 
         let mut delete_result = None;
@@ -10296,6 +10584,49 @@ impl App {
             self.rebuild_cards();
         }
     }
+}
+
+fn move_orphan_file(src: &Path, target_dir: &Path) -> Result<PathBuf, String> {
+    if !src.is_file() {
+        return Err("原文件不存在".into());
+    }
+    if !target_dir.is_dir() {
+        return Err("目标文件夹不存在".into());
+    }
+    let Some(name) = src.file_name() else {
+        return Err("文件名无效".into());
+    };
+    let parent = src.parent().unwrap_or(Path::new(""));
+    if path_key(parent).trim_end_matches('\\')
+        == path_key(target_dir).trim_end_matches('\\')
+    {
+        return Ok(src.to_path_buf());
+    }
+    let dest = target_dir.join(name);
+    if dest.exists() {
+        return Err("目标位置已有同名文件".into());
+    }
+    if std::fs::rename(src, &dest).is_ok() {
+        return Ok(dest);
+    }
+    let stage = target_dir.join(format!(".{}.vvr-move.part", name.to_string_lossy()));
+    if let Err(err) = std::fs::copy(src, &stage) {
+        let _ = std::fs::remove_file(&stage);
+        return Err(format!("复制文件失败：{err}"));
+    }
+    if dest.exists() {
+        let _ = std::fs::remove_file(&stage);
+        return Err("目标位置已有同名文件".into());
+    }
+    if let Err(err) = std::fs::rename(&stage, &dest) {
+        let _ = std::fs::remove_file(&stage);
+        return Err(format!("保存移动文件失败：{err}"));
+    }
+    if let Err(err) = std::fs::remove_file(src) {
+        let _ = std::fs::remove_file(&dest);
+        return Err(format!("删除原文件失败：{err}"));
+    }
+    Ok(dest)
 }
 
 fn open_in_explorer(path: &Path) -> Result<(), String> {

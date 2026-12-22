@@ -118,6 +118,11 @@ export component MainWindow inherits Window {
     in property <int> orphan-selected-count: 0;
     in property <[string]> orphan-selected-names: [];
     in property <int> orphan-delete-failed-count: 0;
+    in property <int> orphan-move-failed-count: 0;
+    in property <bool> orphan-moving: false;
+    in property <bool> orphan-move-open: false;
+    in property <string> orphan-move-path: "";
+    in property <[TreeRow]> orphan-move-tree: [];
     in property <bool> orphan-scan-failed: false;
     in property <bool> orphan-search-active: false;
     in property <int> orphan-page-check: 0;
@@ -344,6 +349,11 @@ export component MainWindow inherits Window {
     callback orphan-page-size-changed(size: int);
     callback orphan-page-toggle();
     callback orphan-search-toggle();
+    callback orphan-move-requested();
+    callback orphan-move-closed();
+    callback orphan-move-toggle(path: string);
+    callback orphan-move-picked(path: string);
+    callback orphan-move-confirm();
     callback preview-page-toggle();
     callback preview-search-toggle();
 
@@ -1333,6 +1343,11 @@ export component MainWindow inherits Window {
         selected-count: root.orphan-selected-count;
         selected-names: root.orphan-selected-names;
         delete-failed-count: root.orphan-delete-failed-count;
+        move-failed-count: root.orphan-move-failed-count;
+        moving: root.orphan-moving;
+        move-open: root.orphan-move-open;
+        move-path: root.orphan-move-path;
+        move-tree: root.orphan-move-tree;
         scan-failed: root.orphan-scan-failed;
         search-active: root.orphan-search-active;
         page-check: root.orphan-page-check;
@@ -1348,6 +1363,11 @@ export component MainWindow inherits Window {
         page-size-changed(size) => { root.orphan-page-size-changed(size); }
         page-toggle => { root.orphan-page-toggle(); }
         search-toggle => { root.orphan-search-toggle(); }
+        move-requested => { root.orphan-move-requested(); }
+        move-closed => { root.orphan-move-closed(); }
+        move-toggle(path) => { root.orphan-move-toggle(path); }
+        move-picked(path) => { root.orphan-move-picked(path); }
+        move-confirm => { root.orphan-move-confirm(); }
         scroll-changed(y) => { root.orphan-scroll-pos = y; }
     }
 

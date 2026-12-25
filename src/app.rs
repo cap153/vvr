@@ -17,6 +17,7 @@ use crate::usn;
 use crate::i18n;
 use crate::library::{self, Library};
 use crate::link_sync;
+use crate::duplicate;
 use crate::orphan;
 use crate::recycle;
 use crate::presets::{self, PresetItem};
@@ -84,6 +85,40 @@ struct OrphanDeleteResult {
 struct OrphanMoveResult {
     moved: Vec<(PathBuf, PathBuf)>,
     failed: Vec<(PathBuf, String)>,
+}
+
+#[derive(Default)]
+struct DuplicateState {
+    open: bool,
+    scanning: bool,
+    deleting: bool,
+    scan_rx: Option<Receiver<Vec<duplicate::DuplicateGroup>>>,
+    delete_rx: Option<Receiver<OrphanDeleteResult>>,
+    scan_scope: HashSet<PathBuf>,
+    groups: Vec<duplicate::DuplicateGroup>,
+    duplicate_keys: HashSet<String>,
+    selection: HashSet<PathBuf>,
+    base_selection: HashSet<PathBuf>,
+    selected_dir: PathBuf,
+    selected_lib: Option<usize>,
+    expanded: HashSet<PathBuf>,
+    search: String,
+    page: usize,
+    page_size: usize,
+    visible_groups: Vec<usize>,
+    sort_key: u8,
+    sort_asc: bool,
+    path_filter: HashMap<String, PathBuf>,
+    filter_open: bool,
+    filter_paths: Vec<PathBuf>,
+    moving: bool,
+    move_rx: Option<Receiver<OrphanMoveResult>>,
+    move_open: bool,
+    move_target: PathBuf,
+    move_expanded: HashSet<PathBuf>,
+    scan_failed: bool,
+    delete_failed_count: usize,
+    move_failed_count: usize,
 }
 
 #[derive(Default)]
@@ -176,6 +211,8 @@ struct State {
     complete_selection: HashSet<PathBuf>,
     /// 孤儿包模式自己的勾选，和另外两个模式互不影响。
     orphan_selection: HashSet<PathBuf>,
+    /// 重复包模式自己的勾选，和另外三个模式互不影响。
+    duplicate_selection: HashSet<PathBuf>,
     /// 点击同步后算出来的依赖包（按大小写不敏感的路径去重），只用于画粉框。
     dep_paths: HashSet<String>,
     /// 每个「视图 + 页码」的卡片滚动位置，切换目录/预设分类后各自恢复。
@@ -256,6 +293,10 @@ struct State {
     orphan_tree: Rc<VecModel<TreeRow>>,
     orphan_cards: Rc<VecModel<VarCard>>,
     orphan_key_index: HashMap<u64, usize>,
+    duplicate: DuplicateState,
+    duplicate_tree: Rc<VecModel<TreeRow>>,
+    duplicate_rows: Rc<VecModel<DuplicateRow>>,
+    duplicate_key_index: HashMap<u64, usize>,
     scan_rx: Option<Receiver<(u64, ScanJobResult)>>,
     scan_gen: u64,
     scan_scope: Option<ScanScope>,
@@ -345,6 +386,7 @@ fn trim_image_cache(st: &mut State) {
             if !st.key_index.contains_key(key)
                 && !st.cover_key_index.contains_key(key)
                 && !st.var_picker_key_index.contains_key(key)
+                && !st.duplicate_key_index.contains_key(key)
                 && !st.cover_index.contains_key(key)
             {
                 victim = Some(i);
@@ -405,6 +447,13 @@ fn release_model_images(st: &mut State) {
             card.image = slint::Image::default();
             card.has_preview = false;
             st.orphan_cards.set_row_data(i, card);
+        }
+    }
+    for i in 0..st.duplicate_rows.row_count() {
+        if let Some(mut row) = st.duplicate_rows.row_data(i) {
+            row.image = slint::Image::default();
+            row.has_preview = false;
+            st.duplicate_rows.set_row_data(i, row);
         }
     }
 }
@@ -498,7 +547,7 @@ fn preview_selection_target(st: &State, item: VisibleItem) -> Option<(bool, Path
             .get(i as usize)
             .map(|p| (false, p.path.clone())),
         VisibleItem::Preset(cat, i) => {
-            if st.preview_mode == 2 {
+            if st.preview_mode >= 2 {
                 return None;
             }
             let cat = presets::CATEGORIES.get(cat as usize)?;
@@ -510,7 +559,7 @@ fn preview_selection_target(st: &State, item: VisibleItem) -> Option<(bool, Path
     }
 }
 
-fn preview_check_state(st: &State, items: &[VisibleItem]) -> i32 {
+fn preview_check_counts(st: &State, items: &[VisibleItem]) -> (usize, usize) {
     let vars = mode_vars(st);
     let presets = mode_presets(st);
     let mut total = 0usize;
@@ -524,10 +573,10 @@ fn preview_check_state(st: &State, items: &[VisibleItem]) -> i32 {
             selected += 1;
         }
     }
-    check_state_from_counts(selected, total)
+    (selected, total)
 }
 
-fn preview_check_states(st: &State) -> (i32, i32) {
+fn preview_check_states(st: &State) -> (i32, i32, usize, usize, usize, usize) {
     let source = if st.search_active {
         &st.search_hits
     } else {
@@ -541,16 +590,29 @@ fn preview_check_states(st: &State) -> (i32, i32) {
     } else {
         &[]
     };
-    let page_check = preview_check_state(st, page_items);
+    let (page_selected, page_total) = preview_check_counts(st, page_items);
+    let page_check = check_state_from_counts(page_selected, page_total);
+    let (search_selected, search_total) = if st.search_active {
+        preview_check_counts(st, &st.search_hits)
+    } else {
+        (0, 0)
+    };
     let search_check = if st.search_active {
-        preview_check_state(st, &st.search_hits)
+        check_state_from_counts(search_selected, search_total)
     } else {
         0
     };
-    (page_check, search_check)
+    (
+        page_check,
+        search_check,
+        page_selected,
+        page_total,
+        search_selected,
+        search_total,
+    )
 }
 
-fn var_picker_check_state(st: &State, indices: &[u32]) -> i32 {
+fn var_picker_check_counts(st: &State, indices: &[u32]) -> (usize, usize) {
     let mut total = 0usize;
     let mut selected = 0usize;
     for &pi in indices {
@@ -562,16 +624,7 @@ fn var_picker_check_state(st: &State, indices: &[u32]) -> i32 {
             selected += 1;
         }
     }
-    check_state_from_counts(selected, total)
-}
-
-fn orphan_check_state(st: &State, paths: &[PathBuf]) -> i32 {
-    let total = paths.len();
-    let selected = paths
-        .iter()
-        .filter(|p| st.orphan.selection.contains(*p))
-        .count();
-    check_state_from_counts(selected, total)
+    (selected, total)
 }
 
 fn visible_item_path(st: &State, item: VisibleItem) -> Option<&Path> {
@@ -782,6 +835,7 @@ pub fn run() {
     let initial_complete_selection = load_complete_selection(&cfg);
     let initial_complete_preset_selection = load_complete_preset_selection(&cfg);
     let initial_orphan_selection = load_orphan_selection(&cfg);
+    let initial_duplicate_selection = load_duplicate_selection(&cfg);
     let initial_complete_path = cfg.complete_download_path.clone();
     let initial_dep_paths = load_dep_paths(&cfg);
     let initial_page = cfg.last_page.min(2) as i32;
@@ -812,6 +866,8 @@ pub fn run() {
     let var_picker_cards = Rc::new(VecModel::<VarCard>::default());
     let orphan_tree = Rc::new(VecModel::<TreeRow>::default());
     let orphan_cards = Rc::new(VecModel::<VarCard>::default());
+    let duplicate_tree = Rc::new(VecModel::<TreeRow>::default());
+    let duplicate_rows = Rc::new(VecModel::<DuplicateRow>::default());
 
     let ui = MainWindow::new().expect("创建窗口失败");
     ui.global::<I18n>()
@@ -842,6 +898,9 @@ pub fn run() {
     ui.set_orphan_tree(ModelRc::from(orphan_tree.clone()));
     ui.set_orphan_cards(ModelRc::from(orphan_cards.clone()));
     ui.set_orphan_page_size(cfg.page_size as i32);
+    ui.set_duplicate_tree(ModelRc::from(duplicate_tree.clone()));
+    ui.set_duplicate_rows(ModelRc::from(duplicate_rows.clone()));
+    ui.set_duplicate_page_size(cfg.page_size as i32);
     ui.set_game_index(cfg.game_index as i32);
 
     // 鼠标左键按下状态：Slint 的 TextInput 拖选时会抓住鼠标，单行输入框的
@@ -888,6 +947,7 @@ pub fn run() {
             selection: initial_selection,
             complete_selection: initial_complete_selection,
             orphan_selection: initial_orphan_selection,
+            duplicate_selection: initial_duplicate_selection,
             dep_paths: initial_dep_paths,
             scroll_memo: HashMap::new(),
             card_page_memo: HashMap::new(),
@@ -959,6 +1019,15 @@ pub fn run() {
             orphan_tree,
             orphan_cards,
             orphan_key_index: HashMap::new(),
+            duplicate: DuplicateState {
+                page_size: cfg.page_size.max(1) as usize,
+                sort_key: 2,
+                sort_asc: true,
+                ..DuplicateState::default()
+            },
+            duplicate_tree,
+            duplicate_rows,
+            duplicate_key_index: HashMap::new(),
             scan_rx: None,
             scan_gen: 0,
             scan_scope: None,
@@ -1398,6 +1467,9 @@ impl App {
         if self.st.borrow().orphan.open {
             self.rebuild_orphan_cards();
         }
+        if self.st.borrow().duplicate.open {
+            self.rebuild_duplicate_rows();
+        }
     }
 
     /// 从托盘恢复窗口时按当前页面重建被释放的模型图片。
@@ -1462,6 +1534,9 @@ impl App {
         }
         if self.st.borrow().orphan.open {
             self.rebuild_orphan_cards();
+        }
+        if self.st.borrow().duplicate.open {
+            self.rebuild_duplicate_rows();
         }
     }
 
@@ -1791,6 +1866,105 @@ impl App {
 
         let a = self.clone();
         self.ui.on_orphan_move_confirm(move || a.orphan_confirm_move());
+
+        let a = self.clone();
+        self.ui.on_duplicate_scan(move || a.open_duplicate_dialog());
+
+        let a = self.clone();
+        self.ui.on_duplicate_close(move || a.close_duplicate_dialog());
+
+        let a = self.clone();
+        self.ui.on_duplicate_confirm_delete(move || a.duplicate_confirm_delete());
+
+        let a = self.clone();
+        self.ui.on_duplicate_tree_select(move |path, index| {
+            a.duplicate_tree_select(path.to_string(), index)
+        });
+
+        let a = self.clone();
+        self.ui.on_duplicate_tree_toggle(move |path| {
+            a.duplicate_tree_toggle_expand(path.to_string())
+        });
+
+        let a = self.clone();
+        self.ui.on_duplicate_tree_toggle_all(move |path| {
+            a.duplicate_tree_toggle_all(path.to_string())
+        });
+
+        let a = self.clone();
+        self.ui.on_duplicate_row_toggle(move |index| {
+            a.duplicate_row_toggle(index as usize)
+        });
+
+        let a = self.clone();
+        self.ui.on_duplicate_search_edited(move |text| {
+            a.duplicate_search_edited(text.to_string())
+        });
+
+        let a = self.clone();
+        self.ui.on_duplicate_page_selected(move |page| {
+            a.duplicate_page_selected(page)
+        });
+
+        let a = self.clone();
+        self.ui.on_duplicate_page_size_changed(move |size| {
+            a.duplicate_page_size_changed(size)
+        });
+
+        let a = self.clone();
+        self.ui.on_duplicate_page_toggle(move || a.duplicate_page_toggle());
+
+        let a = self.clone();
+        self.ui.on_duplicate_search_toggle(move || a.duplicate_search_toggle());
+
+        let a = self.clone();
+        self.ui.on_duplicate_invert(move || a.duplicate_invert());
+
+        let a = self.clone();
+        self.ui.on_duplicate_sort_clicked(move |key| {
+            a.duplicate_sort_clicked(key.to_string())
+        });
+
+        let a = self.clone();
+        self.ui.on_duplicate_path_filter_open_request(move || {
+            a.duplicate_path_filter_open()
+        });
+
+        let a = self.clone();
+        self.ui
+            .on_duplicate_path_filter_pick(move |index, toggle| {
+                a.duplicate_path_filter_pick(index, toggle)
+            });
+
+        let a = self.clone();
+        self.ui.on_duplicate_path_filter_close(move || {
+            a.duplicate_path_filter_close()
+        });
+
+        let a = self.clone();
+        self.ui.on_duplicate_move_requested(move || {
+            a.duplicate_open_move_dialog()
+        });
+
+        let a = self.clone();
+        self.ui.on_duplicate_move_closed(move || {
+            a.duplicate_close_move_dialog()
+        });
+
+        let a = self.clone();
+        self.ui.on_duplicate_move_toggle(move |path| {
+            a.duplicate_move_toggle_path(path.to_string())
+        });
+
+        let a = self.clone();
+        self.ui.on_duplicate_move_picked(move |path| {
+            a.duplicate_move_pick_path(path.to_string())
+        });
+
+        let a = self.clone();
+        self.ui.on_duplicate_move_confirm(move || {
+            a.duplicate_confirm_move()
+        });
 
         let a = self.clone();
         self.ui.on_preview_page_toggle(move || a.toggle_preview_current_page());
@@ -2516,7 +2690,7 @@ impl App {
     }
 
     fn set_preview_mode(self: &Rc<Self>, mode: i32) {
-        let mode = if mode >= 2 { 2 } else if mode == 1 { 1 } else { 0 };
+        let mode = if mode >= 3 { 3 } else if mode == 2 { 2 } else if mode == 1 { 1 } else { 0 };
         {
             let mut st = self.st.borrow_mut();
             if st.preview_mode == mode {
@@ -3407,6 +3581,10 @@ impl App {
             search_active,
             page_check,
             search_check,
+            page_selected,
+            page_total,
+            search_selected,
+            search_total,
         ) = {
             let st = self.st.borrow();
             let d = &st.orphan;
@@ -3415,14 +3593,30 @@ impl App {
             let page_index = (d.page + 1).min(page_count).max(1);
             let search_active = !search_terms(&d.search).is_empty();
             let start = d.page.saturating_mul(page_size);
-            let page_check = if start < d.paths.len() {
+            let page_paths: &[PathBuf] = if start < d.paths.len() {
                 let end = (start + page_size).min(d.paths.len());
-                orphan_check_state(&st, &d.paths[start..end])
+                &d.paths[start..end]
             } else {
-                0
+                &[]
+            };
+            let page_total = page_paths.len();
+            let page_selected = page_paths
+                .iter()
+                .filter(|p| d.selection.contains(*p))
+                .count();
+            let page_check = check_state_from_counts(page_selected, page_total);
+            let (search_selected, search_total) = if search_active {
+                let selected = d
+                    .paths
+                    .iter()
+                    .filter(|p| d.selection.contains(*p))
+                    .count();
+                (selected, d.paths.len())
+            } else {
+                (0, 0)
             };
             let search_check = if search_active {
-                orphan_check_state(&st, &d.paths)
+                check_state_from_counts(search_selected, search_total)
             } else {
                 0
             };
@@ -3465,6 +3659,10 @@ impl App {
                 search_active,
                 page_check,
                 search_check,
+                page_selected as i32,
+                page_total as i32,
+                search_selected as i32,
+                search_total as i32,
             )
         };
         self.ui.set_orphan_open(open);
@@ -3489,6 +3687,10 @@ impl App {
         self.ui.set_orphan_search_active(search_active);
         self.ui.set_orphan_page_check(page_check);
         self.ui.set_orphan_search_check(search_check);
+        self.ui.set_orphan_page_checked(page_selected);
+        self.ui.set_orphan_page_total(page_total);
+        self.ui.set_orphan_search_selected(search_selected);
+        self.ui.set_orphan_search_total(search_total);
     }
 
     fn orphan_tree_toggle_expand(self: &Rc<Self>, path: String) {
@@ -3550,13 +3752,15 @@ impl App {
             if paths.is_empty() {
                 return;
             }
-            let all_selected = paths.iter().all(|p| st.orphan.selection.contains(p));
-            for p in paths {
-                if all_selected {
-                    st.orphan.selection.remove(&p);
-                } else {
-                    st.orphan.selection.insert(p);
-                }
+            if all {
+                toggle_all_paths(&mut st.orphan.selection, &paths);
+            } else {
+                let direct: Vec<PathBuf> = paths
+                    .iter()
+                    .filter(|p| is_direct_child(p, &dir))
+                    .cloned()
+                    .collect();
+                toggle_dir_selection(&mut st.orphan.selection, &paths, &direct);
             }
             let offset = st.orphan.page * st.orphan.page_size.max(1);
             for i in 0..st.orphan_cards.row_count() {
@@ -3883,6 +4087,7 @@ impl App {
             select_within_lib: true,
             selection: &d.selection,
             allowed: Some(&d.orphan_keys),
+            count_allowed: None,
             hide_empty: true,
         };
         let mut rows = Vec::new();
@@ -3918,6 +4123,7 @@ impl App {
             rule: false,
             rule_group: false,
             ancestor: false,
+            check_disabled: false,
             fresh: false,
             count,
             selected_count,
@@ -4143,14 +4349,19 @@ impl App {
                 st.pkg_cache = None;
                 let known: HashSet<String> =
                     st.all.iter().map(|p| path_key(&p.path)).collect();
-                let (dropped_sync, dropped_complete, dropped_orphan) =
+                let (dropped_sync, dropped_complete, dropped_orphan, dropped_duplicate) =
                     prune_selection_sets(&mut st, &known);
                 prune_orphan_dialog_paths(&mut st, &known);
-                let dropped_any = dropped_sync || dropped_complete || dropped_orphan;
+                prune_duplicate_dialog_paths(&mut st, &known);
+                let dropped_any = dropped_sync
+                    || dropped_complete
+                    || dropped_orphan
+                    || dropped_duplicate;
                 if dropped_any {
                     if (dropped_sync && st.preview_mode == 0)
                         || (dropped_complete && st.preview_mode == 1)
                         || (dropped_orphan && st.preview_mode == 2)
+                        || (dropped_duplicate && st.preview_mode == 3)
                     {
                         self.selection_changed(&mut st);
                     } else {
@@ -4169,6 +4380,9 @@ impl App {
                 }
                 if dropped_orphan {
                     write_vars_for_mode(&mut st, 2);
+                }
+                if dropped_duplicate {
+                    write_vars_for_mode(&mut st, 3);
                 }
                 if dropped_any {
                     crate::settings::save(&st.settings);
@@ -4205,6 +4419,7 @@ impl App {
                 self.rebuild_cover_options();
             }
             self.refresh_var_picker();
+            self.refresh_duplicate_dialog();
         }
     }
 
@@ -4422,6 +4637,1544 @@ impl App {
         self.sync_orphan_ui();
     }
 
+    // ── 重复包 ─────────────────────────────────────────────
+
+    fn open_duplicate_dialog(self: &Rc<Self>) {
+        let scope = {
+            let mut st = self.st.borrow_mut();
+            let known: HashSet<String> = st.all.iter().map(|p| path_key(&p.path)).collect();
+            let scope: HashSet<PathBuf> = st
+                .duplicate_selection
+                .iter()
+                .filter(|p| known.contains(&path_key(p)))
+                .cloned()
+                .collect();
+            let page_size = st.settings.page_size.max(1) as usize;
+            st.duplicate_tree.set_vec(Vec::new());
+            st.duplicate_rows.set_vec(Vec::new());
+            st.duplicate_key_index.clear();
+            let d = &mut st.duplicate;
+            d.open = true;
+            d.scanning = true;
+            d.deleting = false;
+            d.scan_rx = None;
+            d.delete_rx = None;
+            d.scan_scope = scope.clone();
+            d.groups.clear();
+            d.duplicate_keys.clear();
+            d.selection.clear();
+            d.base_selection.clear();
+            d.selected_dir.clear();
+            d.selected_lib = None;
+            d.expanded.clear();
+            d.search.clear();
+            d.page = 0;
+            d.page_size = page_size;
+            d.visible_groups.clear();
+            d.sort_key = 2;
+            d.sort_asc = true;
+            d.path_filter.clear();
+            d.filter_open = false;
+            d.filter_paths.clear();
+            d.moving = false;
+            d.move_rx = None;
+            d.move_open = false;
+            d.move_target.clear();
+            d.move_expanded.clear();
+            d.scan_failed = false;
+            d.delete_failed_count = 0;
+            d.move_failed_count = 0;
+            scope
+        };
+        self.pool.cancel_scope(Scope::Duplicate);
+        self.ui.set_duplicate_open(true);
+        self.ui.set_duplicate_search_text("".into());
+        self.ui.set_duplicate_scroll_target(0.0);
+        self.ui.set_duplicate_scroll_pos(0.0);
+        let token = self.ui.get_duplicate_scroll_token().wrapping_add(1);
+        self.ui.set_duplicate_scroll_token(token);
+        self.rebuild_duplicate_tree();
+        self.rebuild_duplicate_rows();
+        self.start_duplicate_scan(scope);
+    }
+
+    fn start_duplicate_scan(self: &Rc<Self>, scope: HashSet<PathBuf>) {
+        if scope.is_empty() {
+            let mut st = self.st.borrow_mut();
+            st.duplicate.scanning = false;
+            st.duplicate.scan_rx = None;
+            st.duplicate.scan_failed = false;
+            st.duplicate.groups.clear();
+            st.duplicate.duplicate_keys.clear();
+            st.duplicate.selection.clear();
+            st.duplicate.base_selection.clear();
+            st.duplicate.visible_groups.clear();
+            drop(st);
+            self.rebuild_duplicate_tree();
+            self.rebuild_duplicate_rows();
+            return;
+        }
+        let (packages, tx) = {
+            let mut st = self.st.borrow_mut();
+            let packages = st.all.clone();
+            let (tx, rx) = channel();
+            st.duplicate.scan_rx = Some(rx);
+            st.duplicate.scanning = true;
+            st.duplicate.scan_failed = false;
+            st.duplicate.scan_scope = scope.clone();
+            (packages, tx)
+        };
+        std::thread::spawn(move || {
+            let result = duplicate::find_duplicates(&packages, &scope);
+            let _ = tx.send(result);
+        });
+        self.sync_duplicate_ui();
+    }
+
+    fn close_duplicate_dialog(self: &Rc<Self>) {
+        {
+            let mut st = self.st.borrow_mut();
+            if st.duplicate.deleting || st.duplicate.moving {
+                return;
+            }
+            let d = &mut st.duplicate;
+            d.open = false;
+            d.scanning = false;
+            d.scan_rx = None;
+            d.delete_rx = None;
+            d.scan_scope.clear();
+            d.groups.clear();
+            d.duplicate_keys.clear();
+            d.selection.clear();
+            d.base_selection.clear();
+            d.selected_dir.clear();
+            d.selected_lib = None;
+            d.expanded.clear();
+            d.search.clear();
+            d.page = 0;
+            d.visible_groups.clear();
+            d.path_filter.clear();
+            d.filter_open = false;
+            d.filter_paths.clear();
+            d.moving = false;
+            d.move_rx = None;
+            d.move_open = false;
+            d.move_target.clear();
+            d.move_expanded.clear();
+            d.scan_failed = false;
+            d.delete_failed_count = 0;
+            d.move_failed_count = 0;
+            st.duplicate_key_index.clear();
+            st.duplicate_tree.set_vec(Vec::new());
+            st.duplicate_rows.set_vec(Vec::new());
+        }
+        self.pool.cancel_scope(Scope::Duplicate);
+        self.ui.set_duplicate_open(false);
+        self.ui.set_duplicate_search_text("".into());
+    }
+
+    fn reset_duplicate_scroll(&self) {
+        self.ui.set_duplicate_scroll_target(0.0);
+        self.ui.set_duplicate_scroll_pos(0.0);
+        let token = self.ui.get_duplicate_scroll_token().wrapping_add(1);
+        self.ui.set_duplicate_scroll_token(token);
+    }
+
+    fn duplicate_page_path_list(&self, d: &DuplicateState, page_only: bool) -> Vec<PathBuf> {
+        let page_size = d.page_size.max(1);
+        let start = d.page.saturating_mul(page_size);
+        let end = if page_only {
+            (start + page_size).min(d.visible_groups.len())
+        } else {
+            d.visible_groups.len()
+        };
+        if start >= end {
+            return Vec::new();
+        }
+        let mut paths = Vec::new();
+        for &gi in &d.visible_groups[start..end] {
+            if let Some(g) = d.groups.get(gi) {
+                paths.extend(g.paths.iter().cloned());
+            }
+        }
+        paths
+    }
+
+    fn sync_duplicate_ui(&self) {
+        let (
+            open,
+            scanning,
+            deleting,
+            page_index,
+            page_count,
+            page_size,
+            page_items,
+            names,
+            delete_failed_count,
+            move_failed_count,
+            moving,
+            move_open,
+            move_path,
+            scan_failed,
+            search_active,
+            page_check,
+            search_check,
+            page_selected,
+            page_total,
+            search_selected,
+            search_total,
+            sort_key_text,
+            sort_asc,
+            path_filter_open,
+            path_filter_active,
+            path_filter_reveal_index,
+        ) = {
+            let st = self.st.borrow();
+            let d = &st.duplicate;
+            let sort_key_text = match d.sort_key {
+                0 => "select",
+                1 => "size",
+                2 => "name",
+                3 => "path",
+                _ => "modified",
+            };
+            let page_size = d.page_size.max(1);
+            let page_count = d.visible_groups.len().div_ceil(page_size).max(1);
+            let page_index = (d.page + 1).min(page_count).max(1);
+            let start = d.page.saturating_mul(page_size);
+            let page_end = (start + page_size).min(d.visible_groups.len());
+            let page_items = page_end.saturating_sub(start);
+            let search_active = !search_terms(&d.search).is_empty();
+            let page_paths = self.duplicate_page_path_list(d, true);
+            let all_paths = self.duplicate_page_path_list(d, false);
+            let page_total = page_paths.len();
+            let page_selected = page_paths
+                .iter()
+                .filter(|p| d.selection.contains(*p))
+                .count();
+            let page_check = check_state_from_counts(page_selected, page_total);
+            let (search_selected, search_total) = if search_active {
+                let selected = all_paths
+                    .iter()
+                    .filter(|p| d.selection.contains(*p))
+                    .count();
+                (selected, all_paths.len())
+            } else {
+                (0, 0)
+            };
+            let search_check = if search_active {
+                check_state_from_counts(search_selected, search_total)
+            } else {
+                0
+            };
+            let selected_keys: HashSet<String> =
+                d.selection.iter().map(|p| path_key(p)).collect();
+            let mut selected_paths: Vec<PathBuf> = st
+                .all
+                .iter()
+                .filter(|pkg| selected_keys.contains(&path_key(&pkg.path)))
+                .map(|pkg| pkg.path.clone())
+                .collect();
+            selected_paths.sort_by_key(|a| path_key(a));
+            let mut texts = unique_path_labels(&selected_paths);
+            texts.sort_by(|a, b| crate::sort::natural_cmp(a, b));
+            let names: Vec<slint::SharedString> =
+                texts.into_iter().map(Into::into).collect();
+            (
+                d.open,
+                d.scanning,
+                d.deleting,
+                page_index as i32,
+                page_count as i32,
+                page_size as i32,
+                page_items as i32,
+                names,
+                d.delete_failed_count as i32,
+                d.move_failed_count as i32,
+                d.moving,
+                d.move_open,
+                d.move_target.to_string_lossy().to_string(),
+                d.scan_failed,
+                search_active,
+                page_check,
+                search_check,
+                page_selected as i32,
+                page_total as i32,
+                search_selected as i32,
+                search_total as i32,
+                sort_key_text,
+                d.sort_asc,
+                d.filter_open,
+                !d.path_filter.is_empty(),
+                d.filter_paths
+                    .iter()
+                    .position(|p| d.path_filter.contains_key(&path_key(p)))
+                    .map(|i| i as i32)
+                    .unwrap_or(-1),
+            )
+        };
+        self.ui.set_duplicate_open(open);
+        self.ui.set_duplicate_scanning(scanning);
+        self.ui.set_duplicate_deleting(deleting);
+        self.ui.set_duplicate_page_index(page_index);
+        self.ui.set_duplicate_page_count(page_count);
+        self.ui.set_duplicate_page_size(page_size);
+        self.ui.set_duplicate_page_items(page_items);
+        self.ui.set_duplicate_page_tokens(ModelRc::from(Rc::new(VecModel::from(
+            page_tokens(page_index as usize, page_count as usize),
+        ))));
+        let selected_count = names.len() as i32;
+        self.ui.set_duplicate_selected_count(selected_count);
+        self.ui
+            .set_duplicate_selected_names(ModelRc::from(Rc::new(VecModel::from(names))));
+        self.ui.set_duplicate_delete_failed_count(delete_failed_count);
+        self.ui.set_duplicate_move_failed_count(move_failed_count);
+        self.ui.set_duplicate_moving(moving);
+        self.ui.set_duplicate_move_open(move_open);
+        self.ui.set_duplicate_move_path(move_path.into());
+        self.ui.set_duplicate_scan_failed(scan_failed);
+        self.ui.set_duplicate_search_active(search_active);
+        self.ui.set_duplicate_page_check(page_check);
+        self.ui.set_duplicate_search_check(search_check);
+        self.ui.set_duplicate_page_checked(page_selected);
+        self.ui.set_duplicate_page_total(page_total);
+        self.ui.set_duplicate_search_selected(search_selected);
+        self.ui.set_duplicate_search_total(search_total);
+        self.ui.set_duplicate_sort_key(sort_key_text.into());
+        self.ui.set_duplicate_sort_asc(sort_asc);
+        self.ui.set_duplicate_path_filter_open(path_filter_open);
+        self.ui
+            .set_duplicate_path_filter_active(path_filter_active);
+        self.ui
+            .set_duplicate_path_filter_reveal_index(path_filter_reveal_index);
+    }
+
+    fn duplicate_tree_toggle_expand(self: &Rc<Self>, path: String) {
+        {
+            let mut st = self.st.borrow_mut();
+            let dir = PathBuf::from(path);
+            if !st.duplicate.expanded.remove(&dir) {
+                st.duplicate.expanded.insert(dir);
+            }
+        }
+        self.rebuild_duplicate_tree();
+    }
+
+    fn duplicate_tree_select(self: &Rc<Self>, path: String, row_index: i32) {
+        let dir = if path == ALL_LIBS {
+            PathBuf::new()
+        } else {
+            PathBuf::from(path)
+        };
+        let selected_lib = {
+            let st = self.st.borrow();
+            let selected_lib = duplicate_tree_library_root(&st, row_index.max(0) as usize);
+            if st.duplicate.selected_dir == dir
+                && st.duplicate.selected_lib == selected_lib
+                && st.duplicate.search.is_empty()
+                && st.duplicate.path_filter.is_empty()
+            {
+                return;
+            }
+            selected_lib
+        };
+        {
+            let mut st = self.st.borrow_mut();
+            if !st.duplicate.path_filter.is_empty() {
+                st.duplicate.selection =
+                    std::mem::take(&mut st.duplicate.base_selection);
+            }
+            st.duplicate.path_filter.clear();
+            st.duplicate.filter_open = false;
+            st.duplicate.filter_paths.clear();
+            st.duplicate.selected_dir = dir;
+            st.duplicate.selected_lib = selected_lib;
+            st.duplicate.search.clear();
+            st.duplicate.page = 0;
+        }
+        self.ui.set_duplicate_search_text("".into());
+        self.rebuild_duplicate_rows();
+        self.rebuild_duplicate_tree();
+        self.reset_duplicate_scroll();
+    }
+
+    fn duplicate_tree_toggle_all(self: &Rc<Self>, path: String) {
+        let all = path == ALL_LIBS;
+        let dir = PathBuf::from(path);
+        {
+            let mut st = self.st.borrow_mut();
+            if st.duplicate.scanning || st.duplicate.deleting || st.duplicate.moving {
+                return;
+            }
+            if !st.duplicate.path_filter.is_empty()
+                && !st.duplicate.selected_dir.as_os_str().is_empty()
+            {
+                let enabled = !all && under(&dir, &st.duplicate.selected_dir);
+                if !enabled {
+                    return;
+                }
+            }
+            let filtered_keys = (!st.duplicate.path_filter.is_empty())
+                .then(|| duplicate_visible_key_set(&st.duplicate));
+            let paths: Vec<PathBuf> = st
+                .all
+                .iter()
+                .filter(|p| {
+                    let key = path_key(&p.path);
+                    st.duplicate.duplicate_keys.contains(&key)
+                        && filtered_keys
+                            .as_ref()
+                            .is_none_or(|keys| keys.contains(&key))
+                        && (all || under(&p.path, &dir))
+                })
+                .map(|p| p.path.clone())
+                .collect();
+            if paths.is_empty() {
+                return;
+            }
+            if all {
+                toggle_all_paths(&mut st.duplicate.selection, &paths);
+            } else {
+                let direct: Vec<PathBuf> = paths
+                    .iter()
+                    .filter(|p| is_direct_child(p, &dir))
+                    .cloned()
+                    .collect();
+                toggle_dir_selection(&mut st.duplicate.selection, &paths, &direct);
+            }
+            for i in 0..st.duplicate_rows.row_count() {
+                let selected = st
+                    .duplicate_rows
+                    .row_data(i)
+                    .map(|r| st.duplicate.selection.contains(&PathBuf::from(r.path.as_str())))
+                    .unwrap_or(false);
+                if let Some(mut row) = st.duplicate_rows.row_data(i)
+                    && row.selected != selected
+                {
+                    row.selected = selected;
+                    st.duplicate_rows.set_row_data(i, row);
+                }
+            }
+        }
+        self.rebuild_duplicate_tree();
+        self.sync_duplicate_ui();
+    }
+
+    fn duplicate_row_toggle(self: &Rc<Self>, index: usize) {
+        {
+            let mut st = self.st.borrow_mut();
+            if st.duplicate.scanning || st.duplicate.deleting || st.duplicate.moving {
+                return;
+            }
+            let Some(row) = st.duplicate_rows.row_data(index) else {
+                return;
+            };
+            let path = PathBuf::from(row.path.as_str());
+            if !st.duplicate.duplicate_keys.contains(&path_key(&path)) {
+                return;
+            }
+            let selected = if st.duplicate.selection.remove(&path) {
+                false
+            } else {
+                st.duplicate.selection.insert(path);
+                true
+            };
+            if let Some(mut row) = st.duplicate_rows.row_data(index)
+                && row.selected != selected
+            {
+                row.selected = selected;
+                st.duplicate_rows.set_row_data(index, row);
+            }
+        }
+        self.rebuild_duplicate_tree();
+        self.sync_duplicate_ui();
+    }
+
+    fn duplicate_toggle_paths(self: &Rc<Self>, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+        {
+            let mut st = self.st.borrow_mut();
+            if st.duplicate.scanning || st.duplicate.deleting || st.duplicate.moving {
+                return;
+            }
+            let paths: Vec<PathBuf> = paths
+                .iter()
+                .filter(|p| st.duplicate.duplicate_keys.contains(&path_key(p)))
+                .cloned()
+                .collect();
+            if paths.is_empty() {
+                return;
+            }
+            let all_selected = paths
+                .iter()
+                .all(|p| st.duplicate.selection.contains(p));
+            for p in paths {
+                if all_selected {
+                    st.duplicate.selection.remove(&p);
+                } else {
+                    st.duplicate.selection.insert(p);
+                }
+            }
+            for i in 0..st.duplicate_rows.row_count() {
+                let selected = st
+                    .duplicate_rows
+                    .row_data(i)
+                    .map(|r| st.duplicate.selection.contains(&PathBuf::from(r.path.as_str())))
+                    .unwrap_or(false);
+                if let Some(mut row) = st.duplicate_rows.row_data(i)
+                    && row.selected != selected
+                {
+                    row.selected = selected;
+                    st.duplicate_rows.set_row_data(i, row);
+                }
+            }
+        }
+        self.rebuild_duplicate_tree();
+        self.sync_duplicate_ui();
+    }
+
+    fn duplicate_page_toggle(self: &Rc<Self>) {
+        let paths = {
+            let st = self.st.borrow();
+            if !st.duplicate.open
+                || st.duplicate.scanning
+                || st.duplicate.deleting
+                || st.duplicate.moving
+            {
+                return;
+            }
+            self.duplicate_page_path_list(&st.duplicate, true)
+        };
+        self.duplicate_toggle_paths(&paths);
+    }
+
+    fn duplicate_search_toggle(self: &Rc<Self>) {
+        let paths = {
+            let st = self.st.borrow();
+            if !st.duplicate.open
+                || st.duplicate.scanning
+                || st.duplicate.deleting
+                || st.duplicate.moving
+                || search_terms(&st.duplicate.search).is_empty()
+            {
+                return;
+            }
+            self.duplicate_page_path_list(&st.duplicate, false)
+        };
+        self.duplicate_toggle_paths(&paths);
+    }
+
+    fn duplicate_invert(self: &Rc<Self>) {
+        {
+            let mut st = self.st.borrow_mut();
+            if !st.duplicate.open
+                || st.duplicate.scanning
+                || st.duplicate.deleting
+                || st.duplicate.moving
+            {
+                return;
+            }
+            let visible = st.duplicate.visible_groups.clone();
+            let mut selected: Vec<PathBuf> = Vec::new();
+            for &gi in &visible {
+                let Some(g) = st.duplicate.groups.get(gi) else {
+                    continue;
+                };
+                if !g.paths.iter().any(|p| st.duplicate.selection.contains(p)) {
+                    continue;
+                }
+                for p in &g.paths {
+                    if st.duplicate.duplicate_keys.contains(&path_key(p)) {
+                        selected.push(p.clone());
+                    }
+                }
+            }
+            if selected.is_empty() {
+                return;
+            }
+            for p in selected {
+                if !st.duplicate.selection.remove(&p) {
+                    st.duplicate.selection.insert(p);
+                }
+            }
+            for i in 0..st.duplicate_rows.row_count() {
+                let selected = st
+                    .duplicate_rows
+                    .row_data(i)
+                    .map(|r| st.duplicate.selection.contains(&PathBuf::from(r.path.as_str())))
+                    .unwrap_or(false);
+                if let Some(mut row) = st.duplicate_rows.row_data(i)
+                    && row.selected != selected
+                {
+                    row.selected = selected;
+                    st.duplicate_rows.set_row_data(i, row);
+                }
+            }
+        }
+        self.rebuild_duplicate_tree();
+        self.sync_duplicate_ui();
+    }
+
+    fn duplicate_search_edited(self: &Rc<Self>, text: String) {
+        {
+            let st = self.st.borrow();
+            if st.duplicate.search == text {
+                return;
+            }
+        }
+        {
+            let mut st = self.st.borrow_mut();
+            st.duplicate.search = text;
+            st.duplicate.page = 0;
+        }
+        self.rebuild_duplicate_rows();
+        self.reset_duplicate_scroll();
+    }
+
+    fn duplicate_page_selected(self: &Rc<Self>, page: i32) {
+        let page = {
+            let st = self.st.borrow();
+            let page_size = st.duplicate.page_size.max(1);
+            let page_count = st.duplicate.visible_groups.len().div_ceil(page_size).max(1);
+            let next = (page.max(1) as usize - 1).min(page_count - 1);
+            if next == st.duplicate.page {
+                return;
+            }
+            next
+        };
+        self.st.borrow_mut().duplicate.page = page;
+        self.rebuild_duplicate_rows();
+        self.reset_duplicate_scroll();
+    }
+
+    fn duplicate_page_size_changed(self: &Rc<Self>, size: i32) {
+        let size = settings::normalize_page_size(size.max(0) as u32) as usize;
+        {
+            let mut st = self.st.borrow_mut();
+            if st.duplicate.page_size == size {
+                return;
+            }
+            st.duplicate.page_size = size;
+            st.duplicate.page = 0;
+        }
+        self.rebuild_duplicate_rows();
+        self.reset_duplicate_scroll();
+    }
+
+    fn duplicate_sort_clicked(self: &Rc<Self>, key: String) {
+        let key_id = match key.as_str() {
+            "select" => 0u8,
+            "size" => 1,
+            "name" => 2,
+            "path" => 3,
+            "modified" => 4,
+            _ => return,
+        };
+        {
+            let mut st = self.st.borrow_mut();
+            if st.duplicate.scanning || st.duplicate.deleting || st.duplicate.moving {
+                return;
+            }
+            if st.duplicate.sort_key == key_id {
+                st.duplicate.sort_asc = !st.duplicate.sort_asc;
+            } else {
+                st.duplicate.sort_key = key_id;
+                st.duplicate.sort_asc = true;
+            }
+            st.duplicate.page = 0;
+        }
+        self.rebuild_duplicate_rows();
+        self.reset_duplicate_scroll();
+    }
+
+    fn duplicate_path_filter_open(self: &Rc<Self>) {
+        {
+            let mut st = self.st.borrow_mut();
+            if !st.duplicate.open
+                || st.duplicate.scanning
+                || st.duplicate.deleting
+                || st.duplicate.moving
+            {
+                return;
+            }
+            if st.duplicate.path_filter.is_empty() && st.duplicate.groups.is_empty() {
+                return;
+            }
+            st.duplicate.filter_open = true;
+        }
+        self.sync_duplicate_ui();
+    }
+
+    fn duplicate_path_filter_close(self: &Rc<Self>) {
+        {
+            let mut st = self.st.borrow_mut();
+            if !st.duplicate.filter_open {
+                return;
+            }
+            st.duplicate.filter_open = false;
+        }
+        self.sync_duplicate_ui();
+    }
+
+    fn duplicate_path_filter_pick(self: &Rc<Self>, index: i32, toggle: bool) {
+        if index < 0 {
+            return;
+        }
+        {
+            let mut st = self.st.borrow_mut();
+            if st.duplicate.scanning || st.duplicate.deleting || st.duplicate.moving {
+                return;
+            }
+            let Some(path) = st.duplicate.filter_paths.get(index as usize).cloned() else {
+                return;
+            };
+            let key = path_key(&path);
+            let was_active = !st.duplicate.path_filter.is_empty();
+            let selected = st.duplicate.path_filter.contains_key(&key);
+            if toggle {
+                if selected {
+                    st.duplicate.path_filter.remove(&key);
+                } else {
+                    st.duplicate.path_filter.insert(key, path);
+                }
+            } else {
+                if selected && st.duplicate.path_filter.len() == 1 {
+                    st.duplicate.path_filter.clear();
+                } else {
+                    st.duplicate.path_filter.clear();
+                    st.duplicate.path_filter.insert(key, path);
+                }
+                st.duplicate.filter_open = false;
+            }
+            let now_active = !st.duplicate.path_filter.is_empty();
+            if now_active {
+                if !was_active {
+                    st.duplicate.base_selection =
+                        std::mem::take(&mut st.duplicate.selection);
+                } else {
+                    st.duplicate.selection.clear();
+                }
+            } else if was_active {
+                st.duplicate.selection =
+                    std::mem::take(&mut st.duplicate.base_selection);
+            }
+        }
+        self.rebuild_duplicate_rows();
+        self.rebuild_duplicate_tree();
+        self.reset_duplicate_scroll();
+    }
+
+    fn rebuild_duplicate_tree(&self) {
+        let all_label = self.ui.global::<I18n>().get_all_libraries().to_string();
+        let st = self.st.borrow();
+        let d = &st.duplicate;
+        let selected_lib = if d.selected_dir.as_os_str().is_empty() {
+            None
+        } else {
+            d.selected_lib
+                .filter(|i| {
+                    st.libs
+                        .get(*i)
+                        .is_some_and(|lib| under(&d.selected_dir, &lib.path))
+                })
+                .or_else(|| library_index_for_path(&st.libs, &d.selected_dir))
+        };
+        let dupe_keys: HashSet<String> = d.duplicate_keys.clone();
+        let filtered_keys = (!d.path_filter.is_empty())
+            .then(|| duplicate_visible_key_set(d));
+        let count_keys = filtered_keys.as_ref().unwrap_or(&dupe_keys);
+        let ctx = TreeCtx {
+            all: &st.all,
+            expanded: &d.expanded,
+            selected: &d.selected_dir,
+            selected_lib,
+            select_within_lib: true,
+            selection: &d.selection,
+            allowed: Some(&dupe_keys),
+            count_allowed: filtered_keys.as_ref(),
+            hide_empty: true,
+        };
+        let mut rows = Vec::new();
+        let count = st
+            .all
+            .iter()
+            .filter(|p| {
+                d.duplicate_keys.contains(&path_key(&p.path))
+                    && count_keys.contains(&path_key(&p.path))
+            })
+            .count() as i32;
+        let selected_count = st
+            .all
+            .iter()
+            .filter(|p| {
+                d.duplicate_keys.contains(&path_key(&p.path))
+                    && count_keys.contains(&path_key(&p.path))
+                    && d.selection.contains(&p.path)
+            })
+            .count() as i32;
+        let check_state = if selected_count == 0 {
+            0
+        } else if count > 0 && selected_count >= count {
+            1
+        } else {
+            2
+        };
+        rows.push(TreeRow {
+            label: all_label.into(),
+            path: ALL_LIBS.into(),
+            depth: 0,
+            has_children: false,
+            expanded: false,
+            selected: d.selected_dir.as_os_str().is_empty(),
+            header: false,
+            preset: false,
+            rule: false,
+            rule_group: false,
+            ancestor: false,
+            check_disabled: false,
+            fresh: false,
+            count,
+            selected_count,
+            check_state,
+        });
+        for (i, lib) in st.libs.iter().enumerate() {
+            if lib.path.as_os_str().is_empty() {
+                continue;
+            }
+            flatten_tree(
+                &lib.path,
+                0,
+                &lib.name,
+                i,
+                RootMark {
+                    scanning: false,
+                    fresh: false,
+                },
+                &ctx,
+                &mut rows,
+            );
+        }
+        if !d.path_filter.is_empty() && !d.selected_dir.as_os_str().is_empty() {
+            for row in &mut rows {
+                let enabled = row.path != ALL_LIBS
+                    && under(Path::new(row.path.as_str()), &d.selected_dir);
+                row.check_disabled = !enabled;
+            }
+        }
+        st.duplicate_tree.set_vec(rows);
+    }
+
+    fn rebuild_duplicate_rows(&self) {
+        let mut jobs = Vec::new();
+        {
+            let mut st = self.st.borrow_mut();
+            st.duplicate_key_index.clear();
+            let search = st.duplicate.search.clone();
+            let terms = search_terms(&search);
+            let joined = terms.join(" ");
+            let dot_hit = search.contains('.');
+            let search_active = !terms.is_empty();
+            let dir = st.duplicate.selected_dir.clone();
+            let sort_key = st.duplicate.sort_key;
+            let sort_asc = st.duplicate.sort_asc;
+            let allowed = st.duplicate.duplicate_keys.clone();
+            let all = std::mem::take(&mut st.all);
+            let by_key: HashMap<String, usize> = all
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (path_key(&p.path), i))
+                .collect();
+            let groups = std::mem::take(&mut st.duplicate.groups);
+            let mut visible: Vec<usize> = if search_active {
+                groups
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(gi, g)| {
+                        let mut best: Option<u16> = None;
+                        for p in &g.paths {
+                            let Some(&pi) = by_key.get(&path_key(p)) else {
+                                continue;
+                            };
+                            if let Some(score) = package_search_score(&all[pi], &terms) {
+                                best = Some(best.map_or(score, |b| b.max(score)));
+                            }
+                        }
+                        best.map(|_| gi)
+                    })
+                    .collect()
+            } else {
+                groups
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(gi, g)| {
+                        if dir.as_os_str().is_empty()
+                            || g.paths.iter().any(|p| under(p, &dir))
+                        {
+                            Some(gi)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            };
+            let mut filter_counts: HashMap<String, (PathBuf, usize)> = HashMap::new();
+            for &gi in &visible {
+                let Some(g) = groups.get(gi) else { continue };
+                for p in &g.paths {
+                    if !allowed.contains(&path_key(p)) {
+                        continue;
+                    }
+                    if !dir.as_os_str().is_empty() && !under(p, &dir) {
+                        continue;
+                    }
+                    let Some(parent) = p.parent() else { continue };
+                    let key = path_key(parent);
+                    filter_counts
+                        .entry(key)
+                        .or_insert_with(|| (parent.to_path_buf(), 0))
+                        .1 += 1;
+                }
+            }
+            for (key, path) in &st.duplicate.path_filter {
+                filter_counts
+                    .entry(key.clone())
+                    .or_insert_with(|| (path.clone(), 0));
+            }
+            let libs_order = st.libs.clone();
+            let mut filter_entries: Vec<(String, PathBuf, usize)> = filter_counts
+                .into_iter()
+                .map(|(key, (path, count))| (key, path, count))
+                .collect();
+            filter_entries.sort_by(|a, b| {
+                duplicate_filter_order_key(&libs_order, &a.1)
+                    .cmp(&duplicate_filter_order_key(&libs_order, &b.1))
+            });
+            let filter_path_list: Vec<PathBuf> = filter_entries
+                .iter()
+                .map(|(_, path, _)| path.clone())
+                .collect();
+            let filter_labels = unique_path_labels(&filter_path_list);
+            let filter_items: Vec<DuplicateFilterItem> = filter_entries
+                .iter()
+                .zip(filter_labels.iter())
+                .map(|((key, _, count), label)| DuplicateFilterItem {
+                    label: label.clone().into(),
+                    count: *count as i32,
+                    checked: st.duplicate.path_filter.contains_key(key),
+                })
+                .collect();
+            let filter_paths = filter_path_list;
+            if !st.duplicate.path_filter.is_empty() {
+                visible.retain(|gi| {
+                    let Some(g) = groups.get(*gi) else {
+                        return false;
+                    };
+                    let mut dirs: HashSet<String> = HashSet::new();
+                    for p in &g.paths {
+                        if allowed.contains(&path_key(p))
+                            && let Some(parent) = p.parent()
+                        {
+                            dirs.insert(path_key(parent));
+                        }
+                    }
+                    st.duplicate
+                        .path_filter
+                        .keys()
+                        .all(|key| dirs.contains(key))
+                });
+            }
+            let compare_group = |a: &usize, b: &usize| -> std::cmp::Ordering {
+                let (a, b) = (*a, *b);
+                let ga = &groups[a];
+                let gb = &groups[b];
+                let ord = match sort_key {
+                    0 => {
+                        let sa = ga
+                            .paths
+                            .iter()
+                            .filter(|p| st.duplicate.selection.contains(*p))
+                            .count();
+                        let sb = gb
+                            .paths
+                            .iter()
+                            .filter(|p| st.duplicate.selection.contains(*p))
+                            .count();
+                        sb.cmp(&sa)
+                    }
+                    1 => ga.size.cmp(&gb.size),
+                    2 => crate::sort::natural_cmp(&ga.name, &gb.name),
+                    3 => crate::sort::natural_cmp(
+                        &path_key(ga.paths.first().unwrap_or(&PathBuf::new())),
+                        &path_key(gb.paths.first().unwrap_or(&PathBuf::new())),
+                    ),
+                    4 => {
+                        let ma = duplicate_group_modified(ga, &all, &by_key);
+                        let mb = duplicate_group_modified(gb, &all, &by_key);
+                        duplicate_modified_cmp(ma, mb)
+                    }
+                    _ => std::cmp::Ordering::Equal,
+                };
+                let ord = if sort_asc { ord } else { ord.reverse() };
+                ord.then_with(|| crate::sort::natural_cmp(&ga.name, &gb.name))
+                    .then_with(|| ga.paths.first().cmp(&gb.paths.first()))
+            };
+            visible.sort_by(compare_group);
+            let total = visible.len();
+            let page_size = st.duplicate.page_size.max(1);
+            let page_count = total.div_ceil(page_size).max(1);
+            if st.duplicate.page >= page_count {
+                st.duplicate.page = page_count - 1;
+            }
+            let start = st.duplicate.page * page_size;
+            let end = (start + page_size).min(total);
+            st.duplicate.visible_groups = visible.clone();
+            let mut rows = Vec::new();
+            let mut max_version = 100.0f32;
+            let mut max_path = 300.0f32;
+            let mut max_mod = 150.0f32;
+            for &gi in &visible {
+                let Some(g) = groups.get(gi) else { continue };
+                for p in &g.paths {
+                    let Some(&pi) = by_key.get(&path_key(p)) else { continue };
+                    let p = &all[pi];
+                    let dir_text = p
+                        .path
+                        .parent()
+                        .map(|d| d.display().to_string())
+                        .unwrap_or_default();
+                    max_version = max_version.max(
+                        est_text_width(&version_text(&p.version))
+                            + 56.0
+                            + kind_badge_est_width(p.kind),
+                    );
+                    max_path = max_path.max(est_text_width(&dir_text) + 20.0);
+                    max_mod = max_mod
+                        .max(est_text_width(&format_local_time(p.modified)) + 20.0);
+                }
+            }
+            for &gi in &visible[start..end] {
+                let Some(g) = groups.get(gi) else { continue };
+                let mut members: Vec<usize> = g
+                    .paths
+                    .iter()
+                    .filter_map(|p| by_key.get(&path_key(p)).copied())
+                    .filter(|&pi| allowed.contains(&path_key(&all[pi].path)))
+                    .collect();
+                members.sort_by(|&a, &b| {
+                    let pa = &all[a];
+                    let pb = &all[b];
+                    let ord = match sort_key {
+                        0 => st
+                            .duplicate
+                            .selection
+                            .contains(&pb.path)
+                            .cmp(&st.duplicate.selection.contains(&pa.path)),
+                        1 => pa.size.cmp(&pb.size),
+                        2 => crate::sort::natural_cmp(&pa.package, &pb.package),
+                        3 => crate::sort::natural_cmp(
+                            &path_key(&pa.path),
+                            &path_key(&pb.path),
+                        ),
+                        4 => duplicate_modified_cmp(pa.modified, pb.modified),
+                        _ => std::cmp::Ordering::Equal,
+                    };
+                    let ord = if sort_asc { ord } else { ord.reverse() };
+                    ord.then_with(|| pa.path.cmp(&pb.path))
+                });
+                if members.is_empty() {
+                    continue;
+                }
+                let rep = &all[members[0]];
+                let group_name_hl = mark_dot_hits(
+                    &crate::search::highlight_parts(&rep.package, &rep.pinyin, &joined),
+                    &search,
+                );
+                let group_creator_hl = mark_dot_hits(
+                    &crate::search::highlight_parts(
+                        &rep.creator,
+                        &rep.creator_pinyin,
+                        &joined,
+                    ),
+                    &search,
+                );
+                let mut group_creator_parts = group_creator_hl;
+                group_creator_parts.push((".".to_string(), dot_hit));
+                let group_creator_parts = text_parts(&group_creator_parts);
+                let group_name_parts = text_parts(&group_name_hl);
+                for (j, &pi) in members.iter().enumerate() {
+                    let p = &all[pi];
+                    let cached = cached_image(&mut st, p.key);
+                    let has = cached.is_some();
+                    let size_text = var_pkg::human_size(p.size);
+                    let dir_text = p
+                        .path
+                        .parent()
+                        .map(|d| d.display().to_string())
+                        .unwrap_or_default();
+                    let modified_text = format_local_time(p.modified);
+                    let is_first = j == 0;
+                    let is_last = j + 1 == members.len();
+                    let (br, bg, bb) = p.kind.rgb();
+                    rows.push(DuplicateRow {
+                        path: p.path.to_string_lossy().to_string().into(),
+                        selected: st.duplicate.selection.contains(&p.path),
+                        has_preview: has,
+                        image: cached.unwrap_or_default(),
+                        size_text: size_text.into(),
+                        dir_path: dir_text.into(),
+                        modified_text: modified_text.into(),
+                        version_text: version_text(&p.version).into(),
+                        kind: p.kind.index(),
+                        badge_color: slint::Color::from_rgb_u8(br, bg, bb),
+                        first_in_group: is_first,
+                        group_creator_parts: group_creator_parts.clone(),
+                        group_name_parts: group_name_parts.clone(),
+                        group_count: g.paths.len() as i32,
+                        last_in_group: is_last,
+                    });
+                    let key = p.key;
+                    st.duplicate_key_index.insert(key, rows.len() - 1);
+                    if !has
+                        && !st.failed.contains(&key)
+                        && let Some(preview) = &p.preview
+                    {
+                        jobs.push(Job {
+                            key,
+                            var: p.path.clone(),
+                            preview: preview.clone(),
+                        });
+                    }
+                }
+            }
+            st.duplicate_rows.set_vec(rows);
+            st.duplicate.groups = groups;
+            st.duplicate.filter_paths = filter_paths;
+            self.ui
+                .set_duplicate_path_filter_items(ModelRc::from(Rc::new(VecModel::from(
+                    filter_items,
+                ))));
+            st.all = all;
+            self.ui
+                .set_duplicate_col_version(max_version.clamp(120.0, 220.0).round() as i32);
+            self.ui
+                .set_duplicate_col_path(max_path.clamp(180.0, 560.0).round() as i32);
+            self.ui
+                .set_duplicate_col_modified(max_mod.clamp(130.0, 190.0).round() as i32);
+        }
+        self.schedule_thumbs(Scope::Duplicate, jobs);
+        self.sync_duplicate_ui();
+    }
+
+    fn refresh_duplicate_dialog(&self) {
+        {
+            let mut st = self.st.borrow_mut();
+            if !st.duplicate.open {
+                return;
+            }
+            if !st.duplicate.selected_dir.as_os_str().is_empty() {
+                let any = st.duplicate.groups.iter().any(|g| {
+                    g.paths
+                        .iter()
+                        .any(|p| under(p, &st.duplicate.selected_dir))
+                });
+                if !any {
+                    st.duplicate.selected_dir.clear();
+                    st.duplicate.selected_lib = None;
+                }
+            }
+        }
+        self.rebuild_duplicate_rows();
+        self.rebuild_duplicate_tree();
+        if self.st.borrow().duplicate.move_open {
+            self.sync_duplicate_move_tree();
+        }
+    }
+
+
+    fn sync_duplicate_move_tree(&self) {
+        let st = self.st.borrow();
+        let selected = if st.duplicate.move_target.as_os_str().is_empty() {
+            String::new()
+        } else {
+            st.duplicate.move_target.to_string_lossy().to_string()
+        };
+        let rows = library_path_rows(&st, &selected, &st.duplicate.move_expanded);
+        self.ui
+            .set_duplicate_move_tree(ModelRc::from(Rc::new(VecModel::from(rows))));
+    }
+
+    fn duplicate_open_move_dialog(self: &Rc<Self>) {
+        {
+            let mut st = self.st.borrow_mut();
+            if !st.duplicate.open
+                || st.duplicate.scanning
+                || st.duplicate.deleting
+                || st.duplicate.moving
+            {
+                return;
+            }
+            let selected = st
+                .duplicate
+                .selection
+                .iter()
+                .filter(|p| st.duplicate.duplicate_keys.contains(&path_key(p)))
+                .count();
+            if selected == 0 {
+                return;
+            }
+            st.duplicate.move_open = true;
+            st.duplicate.move_target.clear();
+            st.duplicate.move_expanded.clear();
+        }
+        self.sync_duplicate_ui();
+        self.sync_duplicate_move_tree();
+    }
+
+    fn duplicate_close_move_dialog(self: &Rc<Self>) {
+        {
+            let mut st = self.st.borrow_mut();
+            if st.duplicate.moving {
+                return;
+            }
+            st.duplicate.move_open = false;
+        }
+        self.sync_duplicate_ui();
+    }
+
+    fn duplicate_move_toggle_path(self: &Rc<Self>, path: String) {
+        {
+            let mut st = self.st.borrow_mut();
+            if !st.duplicate.move_open || st.duplicate.moving {
+                return;
+            }
+            let dir = PathBuf::from(path);
+            if !st.duplicate.move_expanded.remove(&dir) {
+                st.duplicate.move_expanded.insert(dir);
+            }
+        }
+        self.sync_duplicate_move_tree();
+    }
+
+    fn duplicate_move_pick_path(self: &Rc<Self>, path: String) {
+        {
+            let mut st = self.st.borrow_mut();
+            if !st.duplicate.move_open || st.duplicate.moving {
+                return;
+            }
+            st.duplicate.move_target = PathBuf::from(path);
+        }
+        self.sync_duplicate_ui();
+        self.sync_duplicate_move_tree();
+    }
+
+    fn duplicate_confirm_move(self: &Rc<Self>) {
+        let (paths, target, tx) = {
+            let mut st = self.st.borrow_mut();
+            if !st.duplicate.open
+                || st.duplicate.moving
+                || st.duplicate.deleting
+                || st.duplicate.scanning
+                || !st.duplicate.move_open
+            {
+                return;
+            }
+            let target = st.duplicate.move_target.clone();
+            if target.as_os_str().is_empty() {
+                return;
+            }
+            let mut paths: Vec<PathBuf> = st
+                .duplicate
+                .selection
+                .iter()
+                .filter(|p| st.duplicate.duplicate_keys.contains(&path_key(p)))
+                .cloned()
+                .collect();
+            if paths.is_empty() {
+                return;
+            }
+            paths.sort();
+            let (tx, rx) = channel();
+            st.duplicate.move_open = false;
+            st.duplicate.moving = true;
+            st.duplicate.move_rx = Some(rx);
+            st.duplicate.move_failed_count = 0;
+            (paths, target, tx)
+        };
+        self.sync_duplicate_ui();
+        std::thread::spawn(move || {
+            let mut moved = Vec::new();
+            let mut failed = Vec::new();
+            for path in paths {
+                match move_orphan_file(&path, &target) {
+                    Ok(dest) => moved.push((path, dest)),
+                    Err(err) => failed.push((path, err)),
+                }
+            }
+            let _ = tx.send(OrphanMoveResult { moved, failed });
+        });
+    }
+
+    fn duplicate_confirm_delete(self: &Rc<Self>) {
+        let (paths, tx) = {
+            let mut st = self.st.borrow_mut();
+            if !st.duplicate.open
+                || st.duplicate.deleting
+                || st.duplicate.scanning
+                || st.duplicate.moving
+            {
+                return;
+            }
+            let mut paths: Vec<PathBuf> = st
+                .duplicate
+                .selection
+                .iter()
+                .filter(|p| st.duplicate.duplicate_keys.contains(&path_key(p)))
+                .cloned()
+                .collect();
+            if paths.is_empty() {
+                return;
+            }
+            paths.sort();
+            let (tx, rx) = channel();
+            st.duplicate.deleting = true;
+            st.duplicate.delete_rx = Some(rx);
+            st.duplicate.delete_failed_count = 0;
+            (paths, tx)
+        };
+        self.sync_duplicate_ui();
+        std::thread::spawn(move || {
+            let mut deleted = Vec::new();
+            let mut failed = Vec::new();
+            for path in paths {
+                match recycle::send_to_recycle_bin(&path) {
+                    Ok(()) => deleted.push(path),
+                    Err(err) => failed.push((path, err)),
+                }
+            }
+            let _ = tx.send(OrphanDeleteResult { deleted, failed });
+        });
+    }
+
+    fn remove_moved_duplicate_packages(self: &Rc<Self>, moved: &[(PathBuf, PathBuf)]) {
+        if moved.is_empty() {
+            return;
+        }
+        let actual_removed: Vec<PathBuf> = moved
+            .iter()
+            .filter(|(from, to)| path_key(from) != path_key(to))
+            .map(|(from, _)| from.clone())
+            .collect();
+        if !actual_removed.is_empty() {
+            self.remove_deleted_packages(&actual_removed);
+        }
+        let moved_keys: HashSet<String> =
+            moved.iter().map(|(from, _)| path_key(from)).collect();
+        let preview_changed = {
+            let mut st = self.st.borrow_mut();
+            let before = st.duplicate_selection.len();
+            st.duplicate_selection
+                .retain(|p| !moved_keys.contains(&path_key(p)));
+            let changed = st.duplicate_selection.len() != before;
+            st.duplicate
+                .selection
+                .retain(|p| !moved_keys.contains(&path_key(p)));
+            st.duplicate
+                .base_selection
+                .retain(|p| !moved_keys.contains(&path_key(p)));
+            st.duplicate
+                .scan_scope
+                .retain(|p| !moved_keys.contains(&path_key(p)));
+            for g in &mut st.duplicate.groups {
+                g.paths.retain(|p| !moved_keys.contains(&path_key(p)));
+            }
+            st.duplicate.groups.retain(|g| g.paths.len() > 1);
+            st.duplicate.duplicate_keys.retain(|k| !moved_keys.contains(k));
+            if changed {
+                if st.preview_mode == 3 {
+                    self.selection_changed(&mut st);
+                } else {
+                    refresh_tree_checks(&mut st);
+                }
+                write_vars_for_mode(&mut st, 3);
+                crate::settings::save(&st.settings);
+                st.cards_dirty = true;
+            }
+            changed
+        };
+        if preview_changed {
+            self.sync_selection_counts(&self.st.borrow());
+            self.rebuild_tree();
+            if self.st.borrow().page == 1 {
+                self.rebuild_cards();
+            }
+        }
+    }
+
+    fn poll_duplicate(self: &Rc<Self>) {
+        let mut scan_result = None;
+        let mut scan_dead = false;
+        {
+            let mut st = self.st.borrow_mut();
+            if let Some(rx) = st.duplicate.scan_rx.as_ref() {
+                match rx.try_recv() {
+                    Ok(groups) => scan_result = Some(groups),
+                    Err(TryRecvError::Empty) => {}
+                    Err(TryRecvError::Disconnected) => scan_dead = true,
+                }
+                if scan_result.is_some() || scan_dead {
+                    st.duplicate.scan_rx = None;
+                }
+            }
+        }
+        if let Some(groups) = scan_result {
+            {
+                let mut st = self.st.borrow_mut();
+                let known: HashSet<String> =
+                    st.all.iter().map(|p| path_key(&p.path)).collect();
+                let groups: Vec<duplicate::DuplicateGroup> = groups
+                    .into_iter()
+                    .filter_map(|mut g| {
+                        g.paths.retain(|p| known.contains(&path_key(p)));
+                        (g.paths.len() > 1).then_some(g)
+                    })
+                    .collect();
+                let keys: HashSet<String> = groups
+                    .iter()
+                    .flat_map(|g| g.paths.iter())
+                    .map(|p| path_key(p))
+                    .collect();
+                st.duplicate.groups = groups;
+                st.duplicate.duplicate_keys = keys.clone();
+                st.duplicate.selection.retain(|p| keys.contains(&path_key(p)));
+                st.duplicate.base_selection.retain(|p| keys.contains(&path_key(p)));
+                st.duplicate.scanning = false;
+                st.duplicate.scan_failed = false;
+                if !st.duplicate.selected_dir.as_os_str().is_empty() {
+                    let any = st.duplicate.groups.iter().any(|g| {
+                        g.paths
+                            .iter()
+                            .any(|p| under(p, &st.duplicate.selected_dir))
+                    });
+                    if !any {
+                        st.duplicate.selected_dir.clear();
+                        st.duplicate.selected_lib = None;
+                    }
+                }
+            }
+            self.rebuild_duplicate_rows();
+            self.rebuild_duplicate_tree();
+            return;
+        }
+        if scan_dead {
+            let mut st = self.st.borrow_mut();
+            st.duplicate.scanning = false;
+            st.duplicate.scan_failed = true;
+            drop(st);
+            self.sync_duplicate_ui();
+        }
+
+        let mut move_result = None;
+        {
+            let mut st = self.st.borrow_mut();
+            if let Some(rx) = st.duplicate.move_rx.as_ref() {
+                match rx.try_recv() {
+                    Ok(result) => {
+                        move_result = Some(result);
+                        st.duplicate.move_rx = None;
+                    }
+                    Err(TryRecvError::Empty) => {}
+                    Err(TryRecvError::Disconnected) => {
+                        st.duplicate.move_rx = None;
+                        move_result = Some(OrphanMoveResult {
+                            moved: Vec::new(),
+                            failed: Vec::new(),
+                        });
+                    }
+                }
+            }
+        }
+        if let Some(result) = move_result {
+            for (path, err) in &result.failed {
+                eprintln!("[duplicate] 移动失败：{}：{err}", path.display());
+            }
+            {
+                let mut st = self.st.borrow_mut();
+                st.duplicate.moving = false;
+                st.duplicate.move_failed_count = result.failed.len();
+            }
+            if !result.moved.is_empty() {
+                self.remove_moved_duplicate_packages(&result.moved);
+                let scope = self.st.borrow().duplicate.scan_scope.clone();
+                if scope.is_empty() {
+                    {
+                        let mut st = self.st.borrow_mut();
+                        st.duplicate.scanning = false;
+                        st.duplicate.scan_rx = None;
+                    }
+                    self.refresh_duplicate_dialog();
+                } else {
+                    self.rebuild_duplicate_tree();
+                    self.rebuild_duplicate_rows();
+                    self.start_duplicate_scan(scope);
+                }
+            }
+            self.sync_duplicate_ui();
+            return;
+        }
+
+        let mut delete_result = None;
+        {
+            let mut st = self.st.borrow_mut();
+            if let Some(rx) = st.duplicate.delete_rx.as_ref() {
+                match rx.try_recv() {
+                    Ok(result) => {
+                        delete_result = Some(result);
+                        st.duplicate.delete_rx = None;
+                    }
+                    Err(TryRecvError::Empty) => {}
+                    Err(TryRecvError::Disconnected) => {
+                        st.duplicate.delete_rx = None;
+                        delete_result = Some(OrphanDeleteResult {
+                            deleted: Vec::new(),
+                            failed: Vec::new(),
+                        });
+                    }
+                }
+            }
+        }
+        let Some(result) = delete_result else {
+            return;
+        };
+        for (path, err) in &result.failed {
+            eprintln!("[duplicate] 删除到回收站失败：{}：{err}", path.display());
+        }
+        let had_deleted = !result.deleted.is_empty();
+        {
+            let mut st = self.st.borrow_mut();
+            st.duplicate.deleting = false;
+            st.duplicate.delete_failed_count = result.failed.len();
+        }
+        if had_deleted {
+            self.remove_deleted_packages(&result.deleted);
+            let scope = self.st.borrow().duplicate.scan_scope.clone();
+            if scope.is_empty() {
+                {
+                    let mut st = self.st.borrow_mut();
+                    st.duplicate.scanning = false;
+                    st.duplicate.scan_rx = None;
+                }
+                self.refresh_duplicate_dialog();
+            } else {
+                self.rebuild_duplicate_tree();
+                self.rebuild_duplicate_rows();
+                self.start_duplicate_scan(scope);
+            }
+        }
+        self.sync_duplicate_ui();
+    }
+
     fn sync_links(self: &Rc<Self>) {
         if SYNCING.swap(true, Ordering::SeqCst) {
             return;
@@ -4621,9 +6374,20 @@ impl App {
         self.ui.set_dep_extra_count(dep_extra);
         self.ui.set_preset_selected_count(preset_count);
         self.ui.set_selected_count(var_count + preset_count);
-        let (page_check, search_check) = preview_check_states(st);
+        let (
+            page_check,
+            search_check,
+            page_selected,
+            page_total,
+            search_selected,
+            search_total,
+        ) = preview_check_states(st);
         self.ui.set_preview_page_check(page_check);
         self.ui.set_preview_search_check(search_check);
+        self.ui.set_preview_page_checked(page_selected as i32);
+        self.ui.set_preview_page_total(page_total as i32);
+        self.ui.set_preview_search_selected(search_selected as i32);
+        self.ui.set_preview_search_total(search_total as i32);
     }
 
     fn save_sidebar_width(self: &Rc<Self>, width: f32) {
@@ -4829,6 +6593,7 @@ impl App {
                 rule: false,
                 rule_group: false,
                 ancestor: false,
+                check_disabled: false,
                 fresh: false,
                 count: st
                     .all
@@ -5380,10 +7145,12 @@ impl App {
         st.all.sort_by(|a, b| a.path.cmp(&b.path));
 
         let known: HashSet<String> = st.all.iter().map(|p| path_key(&p.path)).collect();
-        let (dropped_selection, dropped_complete, dropped_orphan) =
+        let (dropped_selection, dropped_complete, dropped_orphan, dropped_duplicate) =
             prune_selection_sets(&mut st, &known);
-        let dropped_any = dropped_selection || dropped_complete || dropped_orphan;
+        let dropped_any =
+            dropped_selection || dropped_complete || dropped_orphan || dropped_duplicate;
         prune_orphan_dialog_paths(&mut st, &known);
+        prune_duplicate_dialog_paths(&mut st, &known);
         // 包被删掉后，上次同步记下的粉框也要跟着失效。
         let deps_before = st.dep_paths.len();
         st.dep_paths.retain(|k| known.contains(k));
@@ -5393,6 +7160,7 @@ impl App {
             if (dropped_selection && st.preview_mode == 0)
                 || (dropped_complete && st.preview_mode == 1)
                 || (dropped_orphan && st.preview_mode == 2)
+                || (dropped_duplicate && st.preview_mode == 3)
             {
                 self.selection_changed(&mut st);
             } else {
@@ -5410,6 +7178,9 @@ impl App {
             }
             if dropped_orphan {
                 write_vars_for_mode(&mut st, 2);
+            }
+            if dropped_duplicate {
+                write_vars_for_mode(&mut st, 3);
             }
             crate::settings::save(&st.settings);
         }
@@ -5439,6 +7210,7 @@ impl App {
         }
         self.refresh_var_picker();
         self.refresh_orphan_dialog();
+        self.refresh_duplicate_dialog();
     }
 
     // ── 扫描 ─────────────────────────────────────────────────
@@ -5575,6 +7347,7 @@ impl App {
         self.poll_watch();
         self.poll_complete();
         self.poll_orphan();
+        self.poll_duplicate();
 
         let mut thumb_usage = None;
         let mut thumb_cleared = None;
@@ -5889,6 +7662,15 @@ impl App {
                 card.has_preview = true;
                 st.orphan_cards.set_row_data(idx, card);
             }
+
+            // 重复包结果
+            if let (Some(img), Some(&idx)) = (&decoded, st.duplicate_key_index.get(&r.key))
+                && let Some(mut row) = st.duplicate_rows.row_data(idx)
+            {
+                row.image = img.clone();
+                row.has_preview = true;
+                st.duplicate_rows.set_row_data(idx, row);
+            }
         }
         drop(st);
 
@@ -5925,9 +7707,10 @@ impl App {
 
             // 全量扫描会丢掉已删除的包，勾选也要跟着失效，否则同步会一直带着幽灵路径。
             let known: HashSet<String> = st.all.iter().map(|p| path_key(&p.path)).collect();
-            let (dropped_sync, dropped_complete, dropped_orphan) =
+            let (dropped_sync, dropped_complete, dropped_orphan, dropped_duplicate) =
                 prune_selection_sets(&mut st, &known);
             prune_orphan_dialog_paths(&mut st, &known);
+            prune_duplicate_dialog_paths(&mut st, &known);
             // 包被删掉后，上次同步记下的粉框也要跟着失效。
             let deps_before = st.dep_paths.len();
             st.dep_paths.retain(|k| known.contains(k));
@@ -5944,19 +7727,26 @@ impl App {
             let mut dropped = dropped_sync;
             let mut dropped_any_complete = dropped_complete;
             let mut dropped_any_orphan = dropped_orphan;
+            let mut dropped_any_duplicate = dropped_duplicate;
             if cleared_dir {
                 st.selection.clear();
                 st.complete_selection.clear();
                 st.orphan_selection.clear();
+                st.duplicate_selection.clear();
                 dropped = true;
                 dropped_any_complete = true;
                 dropped_any_orphan = true;
+                dropped_any_duplicate = true;
             }
-            let dropped_any = dropped || dropped_any_complete || dropped_any_orphan;
+            let dropped_any = dropped
+                || dropped_any_complete
+                || dropped_any_orphan
+                || dropped_any_duplicate;
             if dropped_any {
                 if (dropped && st.preview_mode == 0)
                     || (dropped_any_complete && st.preview_mode == 1)
                     || (dropped_any_orphan && st.preview_mode == 2)
+                    || (dropped_any_duplicate && st.preview_mode == 3)
                 {
                     self.selection_changed(&mut st);
                 } else {
@@ -5974,6 +7764,9 @@ impl App {
                 }
                 if dropped_any_orphan {
                     write_vars_for_mode(&mut st, 2);
+                }
+                if dropped_any_duplicate {
+                    write_vars_for_mode(&mut st, 3);
                 }
                 crate::settings::save(&st.settings);
             }
@@ -6010,6 +7803,7 @@ impl App {
         }
         self.refresh_var_picker();
         self.refresh_orphan_dialog();
+        self.refresh_duplicate_dialog();
     }
 
     /// 应用“只扫新库”的结果：合并进现有包列表，保留其他库和 USN 检查点。
@@ -6039,9 +7833,10 @@ impl App {
             st.scan_scope = None;
 
             let known: HashSet<String> = st.all.iter().map(|p| path_key(&p.path)).collect();
-            let (dropped_sync, dropped_complete, dropped_orphan) =
+            let (dropped_sync, dropped_complete, dropped_orphan, dropped_duplicate) =
                 prune_selection_sets(&mut st, &known);
             prune_orphan_dialog_paths(&mut st, &known);
+            prune_duplicate_dialog_paths(&mut st, &known);
             let deps_before = st.dep_paths.len();
             st.dep_paths.retain(|k| known.contains(k));
             let dropped_deps = st.dep_paths.len() != deps_before;
@@ -6057,19 +7852,26 @@ impl App {
             let mut dropped = dropped_sync;
             let mut dropped_any_complete = dropped_complete;
             let mut dropped_any_orphan = dropped_orphan;
+            let mut dropped_any_duplicate = dropped_duplicate;
             if cleared_dir {
                 st.selection.clear();
                 st.complete_selection.clear();
                 st.orphan_selection.clear();
+                st.duplicate_selection.clear();
                 dropped = true;
                 dropped_any_complete = true;
                 dropped_any_orphan = true;
+                dropped_any_duplicate = true;
             }
-            let dropped_any = dropped || dropped_any_complete || dropped_any_orphan;
+            let dropped_any = dropped
+                || dropped_any_complete
+                || dropped_any_orphan
+                || dropped_any_duplicate;
             if dropped_any {
                 if (dropped && st.preview_mode == 0)
                     || (dropped_any_complete && st.preview_mode == 1)
                     || (dropped_any_orphan && st.preview_mode == 2)
+                    || (dropped_any_duplicate && st.preview_mode == 3)
                 {
                     self.selection_changed(&mut st);
                 } else {
@@ -6087,6 +7889,9 @@ impl App {
                 }
                 if dropped_any_orphan {
                     write_vars_for_mode(&mut st, 2);
+                }
+                if dropped_any_duplicate {
+                    write_vars_for_mode(&mut st, 3);
                 }
                 crate::settings::save(&st.settings);
             }
@@ -6120,6 +7925,7 @@ impl App {
         }
         self.refresh_var_picker();
         self.refresh_orphan_dialog();
+        self.refresh_duplicate_dialog();
         if let Some((key, page)) = scroll_restore {
             self.schedule_cards_scroll(key, page);
         }
@@ -6420,6 +8226,7 @@ impl App {
             select_within_lib: true,
             selection: mode_vars(&st),
             allowed: None,
+            count_allowed: None,
             hide_empty: false,
         };
         for key in &st.settings.preview_sections {
@@ -6440,6 +8247,7 @@ impl App {
                 rule: false,
                 rule_group: false,
                 ancestor: false,
+                check_disabled: false,
                 fresh: false,
                 count: 0,
                 selected_count: 0,
@@ -6477,6 +8285,7 @@ impl App {
                     rule: false,
                     rule_group: false,
                     ancestor: false,
+                    check_disabled: false,
                     fresh: false,
                     count,
                     selected_count,
@@ -6525,6 +8334,7 @@ impl App {
                     rule: false,
                     rule_group: false,
                     ancestor: false,
+                    check_disabled: false,
                     fresh: false,
                     count,
                     selected_count,
@@ -6558,6 +8368,7 @@ impl App {
                         rule: false,
                         rule_group: false,
                         ancestor: false,
+                        check_disabled: false,
                         fresh: false,
                         count,
                         selected_count,
@@ -6609,6 +8420,7 @@ impl App {
                     rule: false,
                     rule_group: false,
                     ancestor: false,
+                    check_disabled: false,
                     fresh: false,
                     count,
                     selected_count,
@@ -6648,6 +8460,7 @@ impl App {
                         rule: false,
                         rule_group: true,
                         ancestor: active_rule_parent.as_deref() == Some(group.as_str()),
+                        check_disabled: false,
                         fresh: false,
                         count,
                         selected_count,
@@ -7782,7 +9595,7 @@ impl App {
             .map(|card| card.preset)
             .unwrap_or_else(|| st.preset_cat.is_some());
         let mode = st.preview_mode;
-        if preset && mode == 2 {
+        if preset && mode >= 2 {
             return;
         }
         let selected = if preset {
@@ -7901,7 +9714,7 @@ impl App {
             let count = {
                 let mut st = self.st.borrow_mut();
                 let mode = st.preview_mode;
-                if mode == 2 {
+                if mode >= 2 {
                     return;
                 }
                 let ready = if key == ALL_PRESETS {
@@ -7988,20 +9801,17 @@ impl App {
             if paths.is_empty() {
                 return;
             }
-            let all_selected = {
-                let set = mode_vars_mut(&mut st);
-                paths.iter().all(|p| set.contains(p))
-            };
             {
                 let set = mode_vars_mut(&mut st);
-                if all_selected {
-                    for p in paths {
-                        set.remove(&p);
-                    }
+                if all {
+                    toggle_all_paths(set, &paths);
                 } else {
-                    for p in paths {
-                        set.insert(p);
-                    }
+                    let direct: Vec<PathBuf> = paths
+                        .iter()
+                        .filter(|p| is_direct_child(p, &dir))
+                        .cloned()
+                        .collect();
+                    toggle_dir_selection(set, &paths, &direct);
                 }
             }
             self.selection_changed(&mut st);
@@ -8560,20 +10370,30 @@ impl App {
         let search_active = !search_terms(&st.var_picker.search).is_empty();
         let page_size = st.var_picker.page_size.max(1);
         let start = st.var_picker.page.saturating_mul(page_size);
-        let page_check = if start < st.var_picker.paths.len() {
+        let (page_selected, page_total) = if start < st.var_picker.paths.len() {
             let end = (start + page_size).min(st.var_picker.paths.len());
-            var_picker_check_state(st, &st.var_picker.paths[start..end])
+            var_picker_check_counts(st, &st.var_picker.paths[start..end])
         } else {
-            0
+            (0, 0)
         };
+        let (search_selected, search_total) = if search_active {
+            var_picker_check_counts(st, &st.var_picker.paths)
+        } else {
+            (0, 0)
+        };
+        let page_check = check_state_from_counts(page_selected, page_total);
         let search_check = if search_active {
-            var_picker_check_state(st, &st.var_picker.paths)
+            check_state_from_counts(search_selected, search_total)
         } else {
             0
         };
         self.ui.set_var_picker_search_active(search_active);
         self.ui.set_var_picker_page_check(page_check);
         self.ui.set_var_picker_search_check(search_check);
+        self.ui.set_var_picker_page_checked(page_selected as i32);
+        self.ui.set_var_picker_page_total(page_total as i32);
+        self.ui.set_var_picker_search_selected(search_selected as i32);
+        self.ui.set_var_picker_search_total(search_total as i32);
     }
 
     fn open_var_picker(self: &Rc<Self>) {
@@ -8832,13 +10652,15 @@ impl App {
             if paths.is_empty() {
                 return;
             }
-            let all_selected = paths.iter().all(|p| st.var_picker.selection.contains(p));
-            for p in paths {
-                if all_selected {
-                    st.var_picker.selection.remove(&p);
-                } else {
-                    st.var_picker.selection.insert(p);
-                }
+            if all {
+                toggle_all_paths(&mut st.var_picker.selection, &paths);
+            } else {
+                let direct: Vec<PathBuf> = paths
+                    .iter()
+                    .filter(|p| is_direct_child(p, &dir))
+                    .cloned()
+                    .collect();
+                toggle_dir_selection(&mut st.var_picker.selection, &paths, &direct);
             }
             let offset = st.var_picker.page * st.var_picker.page_size.max(1);
             for i in 0..st.var_picker_cards.row_count() {
@@ -9042,6 +10864,7 @@ impl App {
             select_within_lib: true,
             selection: &st.var_picker.selection,
             allowed: None,
+            count_allowed: None,
             hide_empty: false,
         };
         let mut rows = Vec::new();
@@ -9070,6 +10893,7 @@ impl App {
             rule: false,
             rule_group: false,
             ancestor: false,
+            check_disabled: false,
             fresh: false,
             count,
             selected_count,
@@ -9779,8 +11603,11 @@ impl App {
                 st.complete_selection.clear();
                 st.complete_preset_selection.clear();
             }
-            _ => {
+            2 => {
                 st.orphan_selection.clear();
+            }
+            _ => {
+                st.duplicate_selection.clear();
             }
         }
         st.pending_preset_toggle = None;
@@ -9795,7 +11622,7 @@ impl App {
         }
         self.ui.set_selected_count(0);
         remember_selection(&mut st);
-        if mode != 2 {
+        if mode < 2 {
             remember_preset_selection(&mut st);
         }
     }
@@ -10200,6 +12027,7 @@ impl App {
             st.complete_selection = load_complete_selection(&st.settings);
             st.complete_preset_selection = load_complete_preset_selection(&st.settings);
             st.orphan_selection = load_orphan_selection(&st.settings);
+            st.duplicate_selection = load_duplicate_selection(&st.settings);
             st.selection_gen = st.selection_gen.wrapping_add(1);
             self.selection_changed(&mut st);
             st.dep_paths = load_dep_paths(&st.settings);
@@ -10263,6 +12091,7 @@ impl App {
                         st.complete_preset_selection =
                             load_complete_preset_selection(&st.settings);
                         st.orphan_selection = load_orphan_selection(&st.settings);
+                        st.duplicate_selection = load_duplicate_selection(&st.settings);
                         st.selection_gen = st.selection_gen.wrapping_add(1);
                         self.selection_changed(&mut st);
                         st.dep_paths = load_dep_paths(&st.settings);
@@ -10303,6 +12132,11 @@ impl App {
                                     .orphan_selections
                                     .insert(path_text.clone(), list);
                             }
+                            if let Some(list) = st.settings.duplicate_selections.remove(&old) {
+                                st.settings
+                                    .duplicate_selections
+                                    .insert(path_text.clone(), list);
+                            }
                             if let Some(list) = st.settings.sync_deps.remove(&old) {
                                 st.settings.sync_deps.insert(path_text.clone(), list);
                             }
@@ -10314,6 +12148,7 @@ impl App {
                         st.complete_preset_selection =
                             load_complete_preset_selection(&st.settings);
                         st.orphan_selection = load_orphan_selection(&st.settings);
+                        st.duplicate_selection = load_duplicate_selection(&st.settings);
                         st.selection_gen = st.selection_gen.wrapping_add(1);
                         self.selection_changed(&mut st);
                         st.dep_paths = load_dep_paths(&st.settings);
@@ -10510,6 +12345,7 @@ impl App {
                     st.settings.complete_selections.remove(&removed.path);
                     st.settings.complete_preset_selections.remove(&removed.path);
                     st.settings.orphan_selections.remove(&removed.path);
+                    st.settings.duplicate_selections.remove(&removed.path);
                     st.settings.sync_deps.remove(&removed.path);
                     if st.settings.game_index > i {
                         st.settings.game_index -= 1;
@@ -10524,6 +12360,7 @@ impl App {
                     st.complete_preset_selection =
                         load_complete_preset_selection(&st.settings);
                     st.orphan_selection = load_orphan_selection(&st.settings);
+                    st.duplicate_selection = load_duplicate_selection(&st.settings);
                     st.selection_gen = st.selection_gen.wrapping_add(1);
                     self.selection_changed(&mut st);
                     st.dep_paths = load_dep_paths(&st.settings);
@@ -10562,6 +12399,7 @@ impl App {
                     st.selection.clear();
                     st.complete_selection.clear();
                     st.orphan_selection.clear();
+                    st.duplicate_selection.clear();
                     st.selection_gen = st.selection_gen.wrapping_add(1);
                     forget_sync_dep_paths(&mut st);
                 }
@@ -11100,6 +12938,248 @@ fn compute_delta(pending: Vec<(PathBuf, bool)>, roots: Vec<PathBuf>) -> DeltaRes
     })
 }
 
+
+fn prune_duplicate_dialog_paths(st: &mut State, known: &HashSet<String>) {
+    for g in &mut st.duplicate.groups {
+        g.paths.retain(|p| known.contains(&path_key(p)));
+    }
+    st.duplicate.groups.retain(|g| g.paths.len() > 1);
+    st.duplicate.duplicate_keys.retain(|k| known.contains(k));
+    st.duplicate.selection.retain(|p| known.contains(&path_key(p)));
+    st.duplicate.base_selection.retain(|p| known.contains(&path_key(p)));
+    st.duplicate.scan_scope.retain(|p| known.contains(&path_key(p)));
+    st.duplicate.visible_groups.clear();
+}
+
+fn duplicate_visible_key_set(d: &DuplicateState) -> HashSet<String> {
+    let mut keys = HashSet::new();
+    for &gi in &d.visible_groups {
+        let Some(g) = d.groups.get(gi) else { continue };
+        for p in &g.paths {
+            let key = path_key(p);
+            if d.duplicate_keys.contains(&key) {
+                keys.insert(key);
+            }
+        }
+    }
+    keys
+}
+
+fn duplicate_tree_library_root(st: &State, mut index: usize) -> Option<usize> {
+    loop {
+        let row = st.duplicate_tree.row_data(index)?;
+        if row.depth == 0 {
+            let path = Path::new(row.path.as_str());
+            return st
+                .libs
+                .iter()
+                .position(|lib| path_key(&lib.path) == path_key(path));
+        }
+        index = index.checked_sub(1)?;
+    }
+}
+
+fn path_display_parts(path: &Path) -> Vec<String> {
+    let mut parts = Vec::new();
+    for c in path.components() {
+        let text = c.as_os_str().to_string_lossy().to_string();
+        if matches!(c, std::path::Component::RootDir) || text.is_empty() {
+            continue;
+        }
+        parts.push(text);
+    }
+    if parts.is_empty() {
+        parts.push(path.display().to_string());
+    }
+    parts
+}
+
+fn unique_path_labels(paths: &[PathBuf]) -> Vec<String> {
+    let all_parts: Vec<Vec<String>> = paths
+        .iter()
+        .map(|p| path_display_parts(p))
+        .collect();
+    let mut depth: Vec<usize> = vec![1; paths.len()];
+    let labels_for = |parts: &[String], depth: usize| -> String {
+        let start = parts.len().saturating_sub(depth);
+        parts[start..].join("/")
+    };
+    loop {
+        let labels: Vec<String> = all_parts
+            .iter()
+            .enumerate()
+            .map(|(i, parts)| labels_for(parts, depth[i]))
+            .collect();
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for label in &labels {
+            *counts.entry(label.clone()).or_default() += 1;
+        }
+        let mut changed = false;
+        for i in 0..paths.len() {
+            if counts[&labels[i]] > 1 && depth[i] < all_parts[i].len() {
+                depth[i] += 1;
+                changed = true;
+            }
+        }
+        if !changed {
+            return labels;
+        }
+    }
+}
+
+fn duplicate_filter_order_key(libs: &[Library], path: &Path) -> (usize, Vec<String>) {
+    let lib_idx = libs
+        .iter()
+        .position(|lib| !lib.path.as_os_str().is_empty() && under(path, &lib.path))
+        .unwrap_or(usize::MAX);
+    let rel = libs
+        .get(lib_idx)
+        .and_then(|lib| strip_prefix_ci(path, &lib.path))
+        .unwrap_or_else(|| path.to_path_buf());
+    let mut parts: Vec<String> = path_display_parts(&rel)
+        .into_iter()
+        .map(|part| part.to_lowercase())
+        .collect();
+    if lib_idx == usize::MAX {
+        parts = path_display_parts(path)
+            .into_iter()
+            .map(|part| part.to_lowercase())
+            .collect();
+    }
+    (lib_idx, parts)
+}
+
+fn duplicate_group_modified(
+    g: &duplicate::DuplicateGroup,
+    all: &[VarPackage],
+    by_key: &HashMap<String, usize>,
+) -> Option<std::time::SystemTime> {
+    g.paths
+        .iter()
+        .filter_map(|p| by_key.get(&path_key(p)).and_then(|&i| all[i].modified))
+        .max()
+}
+
+fn duplicate_modified_cmp(
+    a: Option<std::time::SystemTime>,
+    b: Option<std::time::SystemTime>,
+) -> std::cmp::Ordering {
+    match (a, b) {
+        (Some(a), Some(b)) => a.cmp(&b),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
+}
+
+
+fn kind_badge_est_width(kind: var_pkg::VarKind) -> f32 {
+    match kind {
+        var_pkg::VarKind::Scene => 40.0,
+        var_pkg::VarKind::Look => 39.0,
+        var_pkg::VarKind::Hair => 40.0,
+        var_pkg::VarKind::Clothing => 59.0,
+        var_pkg::VarKind::Appearance => 71.0,
+        var_pkg::VarKind::Asset => 40.0,
+        var_pkg::VarKind::Plugin => 46.0,
+        var_pkg::VarKind::Other => 40.0,
+        var_pkg::VarKind::Broken => 53.0,
+    }
+}
+
+fn est_text_width(s: &str) -> f32 {
+    s.chars()
+        .map(|c| if (c as u32) < 0x2e80 { 6.1 } else { 12.2 })
+        .sum()
+}
+
+fn format_local_time(time: Option<std::time::SystemTime>) -> String {
+    let Some(time) = time else {
+        return String::new();
+    };
+    let Ok(duration) = time.duration_since(std::time::UNIX_EPOCH) else {
+        return String::new();
+    };
+    let total = duration.as_secs();
+    let days = (total / 86_400) as i64;
+    let secs_of_day = total % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    let (year, month, day, hour, minute) = {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::SYSTEMTIME;
+            use windows_sys::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
+            let utc = SYSTEMTIME {
+                wYear: year as u16,
+                wMonth: month as u16,
+                wDayOfWeek: 0,
+                wDay: day as u16,
+                wHour: (secs_of_day / 3600) as u16,
+                wMinute: ((secs_of_day % 3600) / 60) as u16,
+                wSecond: (secs_of_day % 60) as u16,
+                wMilliseconds: 0,
+            };
+            let mut local = SYSTEMTIME {
+                wYear: 0,
+                wMonth: 0,
+                wDayOfWeek: 0,
+                wDay: 0,
+                wHour: 0,
+                wMinute: 0,
+                wSecond: 0,
+                wMilliseconds: 0,
+            };
+            let ok = unsafe {
+                SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local)
+            };
+            if ok != 0 {
+                (
+                    local.wYear as i64,
+                    local.wMonth as u32,
+                    local.wDay as u32,
+                    local.wHour as u64,
+                    local.wMinute as u64,
+                )
+            } else {
+                (
+                    year,
+                    month,
+                    day,
+                    secs_of_day / 3600,
+                    (secs_of_day % 3600) / 60,
+                )
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            (
+                year,
+                month,
+                day,
+                secs_of_day / 3600,
+                (secs_of_day % 3600) / 60,
+            )
+        }
+    };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        year, month, day, hour, minute
+    )
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
 fn version_text(version: &str) -> String {
     if version.is_empty() {
         String::new()
@@ -11361,6 +13441,7 @@ fn rule_tree_row(st: &State, rule: &settings::PackageRule, depth: i32) -> TreeRo
         rule: true,
         rule_group: false,
         ancestor: false,
+        check_disabled: false,
         fresh: false,
         count,
         selected_count,
@@ -11889,12 +13970,18 @@ struct TreeCtx<'a> {
     select_within_lib: bool,
     selection: &'a HashSet<PathBuf>,
     allowed: Option<&'a HashSet<String>>,
+    count_allowed: Option<&'a HashSet<String>>,
     hide_empty: bool,
 }
 
 impl TreeCtx<'_> {
     fn allows(&self, p: &VarPackage) -> bool {
         self.allowed
+            .is_none_or(|allowed| allowed.contains(&path_key(&p.path)))
+    }
+
+    fn counts(&self, p: &VarPackage) -> bool {
+        self.count_allowed
             .is_none_or(|allowed| allowed.contains(&path_key(&p.path)))
     }
 }
@@ -11908,20 +13995,28 @@ fn flatten_tree(
     ctx: &TreeCtx<'_>,
     rows: &mut Vec<TreeRow>,
 ) {
-    let total = ctx
+    let base_total = ctx
         .all
         .iter()
         .filter(|p| ctx.allows(p) && under(&p.path, dir))
         .count();
-    if ctx.hide_empty && total == 0 {
+    if ctx.hide_empty && base_total == 0 {
         return;
     }
     let children = child_dirs_filtered(ctx.all, dir, ctx.allowed);
+    let total = ctx
+        .all
+        .iter()
+        .filter(|p| ctx.allows(p) && ctx.counts(p) && under(&p.path, dir))
+        .count();
     let selected_count = ctx
         .all
         .iter()
         .filter(|p| {
-            ctx.allows(p) && under(&p.path, dir) && ctx.selection.contains(&p.path)
+            ctx.allows(p)
+                && ctx.counts(p)
+                && under(&p.path, dir)
+                && ctx.selection.contains(&p.path)
         })
         .count();
     let check_state = if selected_count == 0 {
@@ -11950,6 +14045,7 @@ fn flatten_tree(
             && dir != ctx.selected
             && !ctx.selected.as_os_str().is_empty()
             && under(ctx.selected, dir),
+        check_disabled: false,
         count: if mark.scanning && total == 0 { -1 } else { total as i32 },
         fresh: depth == 0 && mark.fresh,
         selected_count: selected_count as i32,
@@ -12137,6 +14233,7 @@ fn push_rule_path_rows(
         rule: false,
         rule_group: false,
         ancestor: false,
+        check_disabled: false,
         fresh: false,
         count: 0,
         selected_count: 0,
@@ -12254,6 +14351,10 @@ fn load_orphan_selection(cfg: &Settings) -> HashSet<PathBuf> {
     load_selection_map(cfg, &cfg.orphan_selections)
 }
 
+fn load_duplicate_selection(cfg: &Settings) -> HashSet<PathBuf> {
+    load_selection_map(cfg, &cfg.duplicate_selections)
+}
+
 /// 当前游戏上次同步算出的依赖包路径键（用于重建粉框）。
 fn load_dep_paths(cfg: &Settings) -> HashSet<String> {
     cfg.selected_game()
@@ -12297,17 +14398,23 @@ fn complete_row(item: &MissingDep) -> MissingDepRow {
     }
 }
 
-fn prune_selection_sets(st: &mut State, known: &HashSet<String>) -> (bool, bool, bool) {
+fn prune_selection_sets(
+    st: &mut State,
+    known: &HashSet<String>,
+) -> (bool, bool, bool, bool) {
     let sync_before = st.selection.len();
     st.selection.retain(|p| known.contains(&path_key(p)));
     let complete_before = st.complete_selection.len();
     st.complete_selection.retain(|p| known.contains(&path_key(p)));
     let orphan_before = st.orphan_selection.len();
     st.orphan_selection.retain(|p| known.contains(&path_key(p)));
+    let duplicate_before = st.duplicate_selection.len();
+    st.duplicate_selection.retain(|p| known.contains(&path_key(p)));
     (
         st.selection.len() != sync_before,
         st.complete_selection.len() != complete_before,
         st.orphan_selection.len() != orphan_before,
+        st.duplicate_selection.len() != duplicate_before,
     )
 }
 
@@ -12570,6 +14677,38 @@ fn preview_view_from_settings(cfg: &Settings) -> (Option<String>, Option<u64>, O
     (None, None, None)
 }
 
+fn is_direct_child(path: &Path, dir: &Path) -> bool {
+    path.parent()
+        .is_some_and(|parent| path_key(parent).trim_end_matches('\\') == path_key(dir).trim_end_matches('\\'))
+}
+
+fn toggle_dir_selection(
+    set: &mut HashSet<PathBuf>,
+    paths: &[PathBuf],
+    direct: &[PathBuf],
+) {
+    if paths.is_empty() {
+        return;
+    }
+    if paths.iter().all(|p| set.contains(p)) {
+        for p in paths {
+            set.remove(p);
+        }
+        return;
+    }
+    let any_selected = paths.iter().any(|p| set.contains(p));
+    let has_nested = direct.len() < paths.len();
+    if !any_selected && has_nested && !direct.is_empty() {
+        for p in direct {
+            set.insert(p.clone());
+        }
+    } else {
+        for p in paths {
+            set.insert(p.clone());
+        }
+    }
+}
+
 /// 已全选则全部取消，否则全部选中。
 fn toggle_all_paths(set: &mut HashSet<PathBuf>, paths: &[PathBuf]) {
     let all_selected = paths.iter().all(|p| set.contains(p));
@@ -12595,7 +14734,8 @@ fn mode_vars_mut(st: &mut State) -> &mut HashSet<PathBuf> {
     match st.preview_mode {
         0 => &mut st.selection,
         1 => &mut st.complete_selection,
-        _ => &mut st.orphan_selection,
+        2 => &mut st.orphan_selection,
+        _ => &mut st.duplicate_selection,
     }
 }
 
@@ -12607,7 +14747,8 @@ fn vars_for_mode(st: &State, mode: u8) -> &HashSet<PathBuf> {
     match mode {
         0 => &st.selection,
         1 => &st.complete_selection,
-        _ => &st.orphan_selection,
+        2 => &st.orphan_selection,
+        _ => &st.duplicate_selection,
     }
 }
 
@@ -12649,8 +14790,11 @@ fn write_vars_for_mode(st: &mut State, mode: u8) {
         1 => {
             st.settings.complete_selections.insert(key, list);
         }
-        _ => {
+        2 => {
             st.settings.orphan_selections.insert(key, list);
+        }
+        _ => {
+            st.settings.duplicate_selections.insert(key, list);
         }
     }
 }
@@ -12685,7 +14829,7 @@ fn remember_selection(st: &mut State) {
 
 /// 预设勾选同样按游戏分别记住。
 fn remember_preset_selection(st: &mut State) {
-    if st.preview_mode == 2 {
+    if st.preview_mode >= 2 {
         return;
     }
     write_presets_for_mode(st, st.preview_mode);
@@ -12698,6 +14842,7 @@ fn remember_all_selections(st: &mut State) {
     write_vars_for_mode(st, 1);
     write_presets_for_mode(st, 1);
     write_vars_for_mode(st, 2);
+    write_vars_for_mode(st, 3);
     crate::settings::save(&st.settings);
 }
 
@@ -13322,6 +15467,7 @@ mod tests {
             rule: false,
             rule_group: false,
             ancestor: false,
+            check_disabled: false,
             fresh: false,
             count: 3,
             selected_count: 0,
@@ -13386,6 +15532,7 @@ mod tests {
                 rule: false,
                 rule_group: false,
                 ancestor: false,
+                check_disabled: false,
                 fresh: false,
                 count: 0,
                 selected_count: 0,
@@ -13403,6 +15550,7 @@ mod tests {
                 rule: false,
                 rule_group: true,
                 ancestor: false,
+                check_disabled: false,
                 fresh: false,
                 count: 0,
                 selected_count: 0,
@@ -13420,6 +15568,7 @@ mod tests {
                 rule: true,
                 rule_group: false,
                 ancestor: false,
+                check_disabled: false,
                 fresh: false,
                 count: 0,
                 selected_count: 0,
@@ -13460,6 +15609,7 @@ mod tests {
             rule: false,
             rule_group: false,
             ancestor: false,
+            check_disabled: false,
             fresh: false,
             count: 0,
             selected_count: 0,
@@ -13486,4 +15636,6 @@ mod tests {
         .unwrap();
         assert_eq!(rel, PathBuf::from("Sub").join("A.var"));
     }
+
+
 }

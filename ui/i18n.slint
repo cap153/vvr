@@ -13,6 +13,18 @@ export global I18n {
     out property <string> preview_mode_sync: zh ? "按需启动" : "On-demand";
     out property <string> preview_mode_complete: zh ? "依赖补全" : "Dependencies";
     out property <string> preview_mode_orphan: zh ? "孤儿包" : "Orphans";
+    out property <string> preview_mode_duplicate: zh ? "重复包" : "Duplicates";
+    out property <string> duplicate_title: zh ? "重复包" : "Duplicate packages";
+    out property <string> duplicate_scanning: zh ? "正在扫描重复包…" : "Scanning duplicate packages…";
+    out property <string> duplicate_empty: zh ? "没有找到重复包" : "No duplicate packages found";
+    out property <string> duplicate_scan_failed: zh ? "扫描重复包失败" : "Failed to scan duplicate packages";
+    out property <string> duplicate_move_title: zh ? "移动重复包" : "Move duplicate packages";
+    out property <string> duplicate_delete_title: zh ? "删除重复包" : "Delete duplicate packages";
+    out property <string> invert: zh ? "反选" : "Invert selection";
+    out property <string> duplicate_col_select: zh ? "选择" : "Select";
+    out property <string> duplicate_col_version: zh ? "版本" : "Version";
+    out property <string> duplicate_col_path: zh ? "路径" : "Path";
+    out property <string> duplicate_col_modified: zh ? "修改日期" : "Modified";
     out property <string> complete: zh ? "补全" : "Complete";
     out property <string> scan: zh ? "扫描" : "Scan";
     out property <string> orphan_title: zh ? "孤儿包" : "Orphan packages";
@@ -369,6 +381,34 @@ export global I18n {
         return zh
             ? "将移动选中的 " + count + " 个孤儿包，请选择目标文件夹（不会覆盖同名文件）："
             : "Move the " + count + " selected orphan packages to a destination folder (existing files are not overwritten):";
+    }
+
+    public pure function duplicate_group_count(count: int) -> string {
+        return zh ? count + " 个副本" : (count == 1 ? "1 copy" : count + " copies");
+    }
+
+    public pure function duplicate_delete_message(count: int) -> string {
+        return zh
+            ? "将把选中的 " + count + " 个重复包移到回收站："
+            : "The " + count + " selected duplicate packages will be moved to the Recycle Bin:";
+    }
+
+    public pure function duplicate_delete_failed(count: int) -> string {
+        return zh
+            ? "有 " + count + " 个重复包未能移到回收站，请检查文件是否被占用。"
+            : count + " duplicate packages could not be moved to the Recycle Bin. Check whether the files are in use.";
+    }
+
+    public pure function duplicate_move_message(count: int) -> string {
+        return zh
+            ? "将移动选中的 " + count + " 个重复包，请选择目标文件夹（不会覆盖同名文件）："
+            : "Move the " + count + " selected duplicate packages to a destination folder (existing files are not overwritten):";
+    }
+
+    public pure function duplicate_move_failed_count(count: int) -> string {
+        return zh
+            ? "有 " + count + " 个重复包未能移动（目标位置可能已有同名文件，或文件被占用）。"
+            : count + " duplicate packages could not be moved (a file with the same name may already exist at the destination, or the file is in use).";
     }
 
     public pure function orphan_move_failed_count(count: int) -> string {

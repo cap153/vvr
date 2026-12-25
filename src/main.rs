@@ -6,6 +6,7 @@ mod cache;
 mod complete;
 mod daemon;
 mod deps;
+mod duplicate;
 mod hub;
 mod i18n;
 mod link_sync;

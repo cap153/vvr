@@ -1,5 +1,5 @@
 import { ScrollView } from "std-widgets.slint";
-import { Theme, VarCard, TreeRow, LibraryRow, CoverOption, TipLine, RuleConditionRow, TabButton, AboutItem, AboutNote, AboutComponent, MissingDepRow } from "theme.slint";
+import { Theme, VarCard, TreeRow, DuplicateRow, DuplicateFilterItem, LibraryRow, CoverOption, TipLine, RuleConditionRow, TabButton, AboutItem, AboutNote, AboutComponent, MissingDepRow } from "theme.slint";
 import { VarCardView } from "var_card.slint";
 import { CheckToggle, TreeRowView } from "tree_row.slint";
 import { LibDialog, DeleteDialog, GroupDialog, ProxyDialog } from "dialog.slint";
@@ -15,6 +15,7 @@ import { VarPicker } from "var_picker.slint";
 import { AboutDialog } from "about_dialog.slint";
 import { CompleteDialog } from "complete_dialog.slint";
 import { OrphanDialog } from "orphan_dialog.slint";
+import { DuplicateDialog } from "duplicate_dialog.slint";
 
 export component MainWindow inherits Window {
     title: I18n.app_title;
@@ -29,6 +30,10 @@ export component MainWindow inherits Window {
     in property <int> preset-selected-count: 0;
     in property <int> preview-page-check: 0;
     in property <int> preview-search-check: 0;
+    in property <int> preview-page-checked: 0;
+    in property <int> preview-page-total: 0;
+    in property <int> preview-search-selected: 0;
+    in property <int> preview-search-total: 0;
     in property <[VarCard]> cards: [];
     in property <[TreeRow]> tree: [];
     in property <[LibraryRow]> libraries: [];
@@ -127,12 +132,60 @@ export component MainWindow inherits Window {
     in property <bool> orphan-search-active: false;
     in property <int> orphan-page-check: 0;
     in property <int> orphan-search-check: 0;
+    in property <int> orphan-page-checked: 0;
+    in property <int> orphan-page-total: 0;
+    in property <int> orphan-search-selected: 0;
+    in property <int> orphan-search-total: 0;
+    /// 重复包扫描弹窗状态。
+    in property <bool> duplicate-open: false;
+    in property <bool> duplicate-scanning: false;
+    in property <bool> duplicate-deleting: false;
+    in property <[TreeRow]> duplicate-tree: [];
+    in property <[DuplicateRow]> duplicate-rows: [];
+    in property <int> duplicate-page-index: 1;
+    in property <int> duplicate-page-count: 1;
+    in property <int> duplicate-page-items: 0;
+    in property <[int]> duplicate-page-tokens: [];
+    in property <int> duplicate-page-size: 50;
+    in-out property <string> duplicate-search-text: "";
+    in-out property <int> duplicate-scroll-token: 0;
+    in-out property <length> duplicate-scroll-target: 0px;
+    in-out property <length> duplicate-scroll-pos: 0px;
+    in property <int> duplicate-selected-count: 0;
+    in property <[string]> duplicate-selected-names: [];
+    in property <int> duplicate-delete-failed-count: 0;
+    in property <int> duplicate-move-failed-count: 0;
+    in property <bool> duplicate-moving: false;
+    in property <bool> duplicate-move-open: false;
+    in property <string> duplicate-move-path: "";
+    in property <[TreeRow]> duplicate-move-tree: [];
+    in property <bool> duplicate-scan-failed: false;
+    in property <bool> duplicate-search-active: false;
+    in property <int> duplicate-page-check: 0;
+    in property <int> duplicate-search-check: 0;
+    in property <int> duplicate-page-checked: 0;
+    in property <int> duplicate-page-total: 0;
+    in property <int> duplicate-search-selected: 0;
+    in property <int> duplicate-search-total: 0;
+    in property <int> duplicate-col-version: 120;
+    in property <int> duplicate-col-path: 420;
+    in property <int> duplicate-col-modified: 160;
+    in property <string> duplicate-sort-key: "name";
+    in property <bool> duplicate-sort-asc: true;
+    in property <[DuplicateFilterItem]> duplicate-path-filter-items: [];
+    in property <bool> duplicate-path-filter-open: false;
+    in property <bool> duplicate-path-filter-active: false;
+    in property <int> duplicate-path-filter-reveal-index: -1;
     /// 预览页名称搜索：输入内容和是否有有效结果条件。
     in-out property <string> search-text: "";
     in property <bool> search-active: false;
     in property <bool> var-picker-search-active: false;
     in property <int> var-picker-page-check: 0;
     in property <int> var-picker-search-check: 0;
+    in property <int> var-picker-page-checked: 0;
+    in property <int> var-picker-page-total: 0;
+    in property <int> var-picker-search-selected: 0;
+    in property <int> var-picker-search-total: 0;
     /// 鼠标左键按下状态（Rust 从 winit 回填），供单行输入框做拖选贴边滚动。
     in-out property <bool> mouse-left-pressed: false;
     /// 名称条完整名称浮层（窗口层绘制，避免被卡片裁切）。
@@ -354,6 +407,28 @@ export component MainWindow inherits Window {
     callback orphan-move-toggle(path: string);
     callback orphan-move-picked(path: string);
     callback orphan-move-confirm();
+    callback duplicate-scan();
+    callback duplicate-close();
+    callback duplicate-confirm-delete();
+    callback duplicate-tree-select(path: string, index: int);
+    callback duplicate-tree-toggle(path: string);
+    callback duplicate-tree-toggle-all(path: string);
+    callback duplicate-row-toggle(index: int);
+    callback duplicate-search-edited(text: string);
+    callback duplicate-page-selected(page: int);
+    callback duplicate-page-size-changed(size: int);
+    callback duplicate-page-toggle();
+    callback duplicate-search-toggle();
+    callback duplicate-invert();
+    callback duplicate-sort-clicked(key: string);
+    callback duplicate-path-filter-open-request();
+    callback duplicate-path-filter-pick(index: int, toggle: bool);
+    callback duplicate-path-filter-close();
+    callback duplicate-move-requested();
+    callback duplicate-move-closed();
+    callback duplicate-move-toggle(path: string);
+    callback duplicate-move-picked(path: string);
+    callback duplicate-move-confirm();
     callback preview-page-toggle();
     callback preview-search-toggle();
 
@@ -561,6 +636,12 @@ export component MainWindow inherits Window {
                             active: root.preview-mode == 2;
                             clicked => { root.preview-mode-changed(2); }
                         }
+
+                        TabButton {
+                            text: I18n.preview_mode_duplicate;
+                            active: root.preview-mode == 3;
+                            clicked => { root.preview-mode-changed(3); }
+                        }
                     }
                 }
 
@@ -702,7 +783,7 @@ export component MainWindow inherits Window {
                                     guide-gap: root.tree-row-gap;
                                     item: root.tree[i];
                                     row-index: i;
-                                    check-disabled: root.preview-mode == 2 && root.tree[i].preset;
+                                    check-disabled: root.tree[i].check-disabled || (root.preview-mode >= 2 && root.tree[i].preset);
                                     tree-drag-row: root.tree-drag-row;
                                     tree-drag-dy: root.tree-drag-dy;
                                     tree-row-follow: root.tree-row-follow;
@@ -792,7 +873,7 @@ export component MainWindow inherits Window {
                                     height: preview.card-w + 48px;
                                     card: root.cards[i];
                                     card-index: i;
-                                    check-disabled: root.preview-mode == 2 && root.cards[i].preset;
+                                    check-disabled: root.preview-mode >= 2 && root.cards[i].preset;
                                     clicked => { root.card-click(i); }
                                     toggled => { root.card-toggle(i); }
                                     name-hover(idx, x, y, w, h, show) => {
@@ -946,8 +1027,10 @@ export component MainWindow inherits Window {
                                         root.sync-links();
                                     } else if (root.preview-mode == 1) {
                                         root.complete-deps();
-                                    } else {
+                                    } else if (root.preview-mode == 2) {
                                         root.orphan-scan();
+                                    } else {
+                                        root.duplicate-scan();
                                     }
                                 }
                             }
@@ -1056,12 +1139,16 @@ export component MainWindow inherits Window {
                         if (root.search-active) : CheckToggle {
                             state: root.preview-search-check;
                             text: I18n.search_results;
+                            selected: root.preview-search-selected;
+                            total: root.preview-search-total;
                             toggled => { root.preview-search-toggle(); }
                         }
 
                         CheckToggle {
                             state: root.preview-page-check;
                             text: I18n.current_page;
+                            selected: root.preview-page-checked;
+                            total: root.preview-page-total;
                             toggled => { root.preview-page-toggle(); }
                         }
 
@@ -1254,6 +1341,10 @@ export component MainWindow inherits Window {
         search-active: root.var-picker-search-active;
         page-check: root.var-picker-page-check;
         search-check: root.var-picker-search-check;
+        page-checked: root.var-picker-page-checked;
+        page-total: root.var-picker-page-total;
+        search-checked: root.var-picker-search-selected;
+        search-total: root.var-picker-search-total;
         closed => { root.var-picker-close(); }
         confirmed => { root.var-picker-confirm(); }
         tree-select(path, index) => { root.var-picker-tree-select(path, index); }
@@ -1352,6 +1443,10 @@ export component MainWindow inherits Window {
         search-active: root.orphan-search-active;
         page-check: root.orphan-page-check;
         search-check: root.orphan-search-check;
+        page-checked: root.orphan-page-checked;
+        page-total: root.orphan-page-total;
+        search-checked: root.orphan-search-selected;
+        search-total: root.orphan-search-total;
         closed => { root.orphan-close(); }
         confirm-delete => { root.orphan-confirm-delete(); }
         tree-select(path, index) => { root.orphan-tree-select(path, index); }
@@ -1369,6 +1464,70 @@ export component MainWindow inherits Window {
         move-picked(path) => { root.orphan-move-picked(path); }
         move-confirm => { root.orphan-move-confirm(); }
         scroll-changed(y) => { root.orphan-scroll-pos = y; }
+    }
+
+    if (root.duplicate-open) : DuplicateDialog {
+        open: true;
+        scanning: root.duplicate-scanning;
+        deleting: root.duplicate-deleting;
+        tree: root.duplicate-tree;
+        rows: root.duplicate-rows;
+        page-index: root.duplicate-page-index;
+        page-count: root.duplicate-page-count;
+        page-items: root.duplicate-page-items;
+        page-tokens: root.duplicate-page-tokens;
+        page-size: root.duplicate-page-size;
+        search-text <=> root.duplicate-search-text;
+        scroll-token <=> root.duplicate-scroll-token;
+        scroll-target: root.duplicate-scroll-target;
+        mouse-pressed: root.mouse-left-pressed;
+        selected-count: root.duplicate-selected-count;
+        selected-names: root.duplicate-selected-names;
+        delete-failed-count: root.duplicate-delete-failed-count;
+        move-failed-count: root.duplicate-move-failed-count;
+        moving: root.duplicate-moving;
+        move-open: root.duplicate-move-open;
+        move-path: root.duplicate-move-path;
+        move-tree: root.duplicate-move-tree;
+        scan-failed: root.duplicate-scan-failed;
+        search-active: root.duplicate-search-active;
+        page-check: root.duplicate-page-check;
+        search-check: root.duplicate-search-check;
+        page-checked: root.duplicate-page-checked;
+        page-total: root.duplicate-page-total;
+        search-checked: root.duplicate-search-selected;
+        search-total: root.duplicate-search-total;
+        col-version-w: root.duplicate-col-version;
+        col-path-w: root.duplicate-col-path;
+        col-modified-w: root.duplicate-col-modified;
+        sort-key: root.duplicate-sort-key;
+        sort-asc: root.duplicate-sort-asc;
+        path-filter-items: root.duplicate-path-filter-items;
+        path-filter-open: root.duplicate-path-filter-open;
+        path-filter-active: root.duplicate-path-filter-active;
+        path-filter-reveal-index: root.duplicate-path-filter-reveal-index;
+        closed => { root.duplicate-close(); }
+        confirm-delete => { root.duplicate-confirm-delete(); }
+        tree-select(path, index) => { root.duplicate-tree-select(path, index); }
+        tree-toggle(path) => { root.duplicate-tree-toggle(path); }
+        tree-toggle-all(path) => { root.duplicate-tree-toggle-all(path); }
+        row-toggle(index) => { root.duplicate-row-toggle(index); }
+        search-edited(text) => { root.duplicate-search-edited(text); }
+        page-selected(page) => { root.duplicate-page-selected(page); }
+        page-size-changed(size) => { root.duplicate-page-size-changed(size); }
+        page-toggle => { root.duplicate-page-toggle(); }
+        search-toggle => { root.duplicate-search-toggle(); }
+        invert => { root.duplicate-invert(); }
+        sort-clicked(key) => { root.duplicate-sort-clicked(key); }
+        path-filter-open-request => { root.duplicate-path-filter-open-request(); }
+        path-filter-pick(index, toggle) => { root.duplicate-path-filter-pick(index, toggle); }
+        path-filter-close => { root.duplicate-path-filter-close(); }
+        move-requested => { root.duplicate-move-requested(); }
+        move-closed => { root.duplicate-move-closed(); }
+        move-toggle(path) => { root.duplicate-move-toggle(path); }
+        move-picked(path) => { root.duplicate-move-picked(path); }
+        move-confirm => { root.duplicate-move-confirm(); }
+        scroll-changed(y) => { root.duplicate-scroll-pos = y; }
     }
 
     if (root.cover-open) : CoverPicker {

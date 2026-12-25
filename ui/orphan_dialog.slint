@@ -61,6 +61,10 @@ export component OrphanDialog inherits Rectangle {
     in property <bool> search-active: false;
     in property <int> page-check: 0;
     in property <int> search-check: 0;
+    in property <int> page-checked: 0;
+    in property <int> page-total: 0;
+    in property <int> search-checked: 0;
+    in property <int> search-total: 0;
 
     callback closed();
     callback confirm-delete();
@@ -288,7 +292,7 @@ export component OrphanDialog inherits Rectangle {
                                 guide-gap: 2px;
                                 show-checkbox: true;
                                 show-zero-count: true;
-                                check-disabled: root.scanning || root.deleting || root.moving;
+                                check-disabled: root.tree[i].check-disabled || root.scanning || root.deleting || root.moving;
                                 selected => { root.tree-select(root.tree[i].path, i); }
                                 toggled => { root.tree-toggle(root.tree[i].path); }
                                 toggled_all => { root.tree-toggle-all(root.tree[i].path); }
@@ -379,6 +383,8 @@ export component OrphanDialog inherits Rectangle {
                     if (root.search-active) : CheckToggle {
                         state: root.search-check;
                         text: I18n.search_results;
+                        selected: root.search-checked;
+                        total: root.search-total;
                         disabled: root.scanning || root.deleting || root.moving;
                         toggled => { root.search-toggle(); }
                     }
@@ -386,6 +392,8 @@ export component OrphanDialog inherits Rectangle {
                     CheckToggle {
                         state: root.page-check;
                         text: I18n.current_page;
+                        selected: root.page-checked;
+                        total: root.page-total;
                         disabled: root.scanning || root.deleting || root.moving;
                         toggled => { root.page-toggle(); }
                     }

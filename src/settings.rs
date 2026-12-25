@@ -102,6 +102,9 @@ pub struct Settings {
     /// 孤儿包模式各自记住的 .var 勾选：游戏路径 -> .var 路径列表。
     #[serde(default)]
     pub orphan_selections: HashMap<String, Vec<String>>,
+    /// 重复包模式各自记住的 .var 勾选：游戏路径 -> .var 路径列表。
+    #[serde(default)]
+    pub duplicate_selections: HashMap<String, Vec<String>>,
     /// 依赖补全上次使用的下载目录。
     #[serde(default)]
     pub complete_download_path: String,
@@ -219,6 +222,7 @@ impl Default for Settings {
             complete_selections: HashMap::new(),
             complete_preset_selections: HashMap::new(),
             orphan_selections: HashMap::new(),
+            duplicate_selections: HashMap::new(),
             complete_download_path: String::new(),
             sync_deps: HashMap::new(),
             sync_root: String::new(),

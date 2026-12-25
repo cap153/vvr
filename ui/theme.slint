@@ -103,6 +103,30 @@ export struct AboutComponent {
     license: string,
 }
 
+export struct DuplicateFilterItem {
+    label: string,
+    count: int,
+    checked: bool,
+}
+
+export struct DuplicateRow {
+    path: string,
+    selected: bool,
+    has-preview: bool,
+    image: image,
+    size-text: string,
+    dir-path: string,
+    modified-text: string,
+    version-text: string,
+    kind: int,
+    badge-color: color,
+    first-in-group: bool,
+    group-creator-parts: [TextPart],
+    group-name-parts: [TextPart],
+    group-count: int,
+    last-in-group: bool,
+}
+
 export struct TreeRow {
     label: string,
     path: string,
@@ -127,6 +151,8 @@ export struct TreeRow {
     selected-count: int,
     /// 0 未选 / 1 全选 / 2 部分选择
     check-state: int,
+    /// 该行的勾选框是否禁用（不影响行选中/展开）。
+    check-disabled: bool,
 }
 
 /// 规则编辑弹窗里的一条条件。

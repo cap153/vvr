@@ -25,6 +25,10 @@ export component VarPicker inherits Rectangle {
     in property <bool> search-active: false;
     in property <int> page-check: 0;
     in property <int> search-check: 0;
+    in property <int> page-checked: 0;
+    in property <int> page-total: 0;
+    in property <int> search-checked: 0;
+    in property <int> search-total: 0;
 
     callback closed();
     callback confirmed();
@@ -196,6 +200,7 @@ export component VarPicker inherits Rectangle {
                                 guide-gap: 2px;
                                 show-checkbox: true;
                                 show-zero-count: true;
+                                check-disabled: root.tree[i].check-disabled;
                                 selected => { root.tree-select(root.tree[i].path, i); }
                                 toggled => { root.tree-toggle(root.tree[i].path); }
                                 toggled_all => { root.tree-toggle-all(root.tree[i].path); }
@@ -282,12 +287,16 @@ export component VarPicker inherits Rectangle {
                     if (root.search-active) : CheckToggle {
                         state: root.search-check;
                         text: I18n.search_results;
+                        selected: root.search-checked;
+                        total: root.search-total;
                         toggled => { root.search-toggle(); }
                     }
 
                     CheckToggle {
                         state: root.page-check;
                         text: I18n.current_page;
+                        selected: root.page-checked;
+                        total: root.page-total;
                         toggled => { root.page-toggle(); }
                     }
 

@@ -1,0 +1,1198 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme, TreeRow, DuplicateRow, DuplicateFilterItem } from "theme.slint";
+import { DialogButton } from "dialog.slint";
+import { I18n } from "i18n.slint";
+import { CheckBox, CheckToggle, TreeRowView } from "tree_row.slint";
+import { Pagination } from "pagination.slint";
+import { SearchBox } from "search_box.slint";
+
+component CloseButton inherits Rectangle {
+    callback clicked();
+    width: 24px;
+    height: 24px;
+    border-radius: 4px;
+    background: ta.has-hover ? Theme.close-hover : transparent;
+    Path {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 9px;
+        height: 9px;
+        viewbox-width: 10;
+        viewbox-height: 10;
+        stroke: ta.has-hover ? #ffffff : Theme.text-dim;
+        stroke-width: 1.1px;
+        stroke-line-cap: round;
+        commands: "M 1.2 1.2 L 8.8 8.8 M 8.8 1.2 L 1.2 8.8";
+    }
+    ta := TouchArea {
+        width: 100%;
+        height: 100%;
+        clicked => { root.clicked(); }
+    }
+}
+
+component SortCell inherits Rectangle {
+    in property <string> key;
+    in property <string> label;
+    in property <string> active-key;
+    in property <bool> ascending;
+    in property <bool> show-filter: false;
+    in property <bool> filter-active: false;
+    callback clicked(string);
+    callback filter-clicked();
+
+    height: 100%;
+    Text {
+        x: 10px;
+        width: parent.width - 22px;
+        height: parent.height;
+        text: root.label;
+        color: root.active_key == root.key ? Theme.accent : Theme.text-dim;
+        font-size: 12px;
+        font-weight: root.active_key == root.key ? 600 : 400;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    if (root.active_key == root.key || root.show-filter) : Text {
+        x: root.width - 15px;
+        width: 11px;
+        height: parent.height;
+        text: (root.active_key == root.key && root.ascending) ? "▲" : "▼";
+        color: (root.active_key == root.key || root.filter-active)
+            ? Theme.accent
+            : Theme.text-dim;
+        font-size: 8px;
+        vertical-alignment: center;
+        horizontal-alignment: center;
+    }
+    TouchArea {
+        width: 100%;
+        height: 100%;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(root.key); }
+    }
+    if (root.show-filter) : TouchArea {
+        x: root.width - 18px;
+        width: 16px;
+        height: 100%;
+        mouse-cursor: pointer;
+        clicked => { root.filter-clicked(); }
+    }
+}
+
+component ColHandle inherits Rectangle {
+    in property <length> boundary: 0px;
+    in property <length> cur-w: 0px;
+    callback resized(length);
+    callback reset();
+
+    x: root.boundary - 3px;
+    y: 0px;
+    width: 6px;
+    height: 100%;
+    background: transparent;
+
+    private property <bool> dragging: false;
+    private property <length> start-x: 0px;
+    private property <length> start-w: 0px;
+
+    Rectangle {
+        x: 2.5px;
+        y: 7px;
+        width: 1px;
+        height: parent.height - 14px;
+        background: ta.has-hover || root.dragging ? Theme.accent : Theme.divider;
+    }
+
+    ta := TouchArea {
+        width: 100%;
+        height: 100%;
+        mouse-cursor: col-resize;
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down) {
+                root.dragging = true;
+                root.start-x = self.absolute-position.x + self.mouse-x;
+                root.start-w = root.cur-w;
+            }
+            if (e.kind == PointerEventKind.up) {
+                root.dragging = false;
+            }
+        }
+        moved => {
+            if (self.pressed && root.dragging) {
+                let d = self.absolute-position.x + self.mouse-x - root.start-x;
+                if (abs(d) > 1px) {
+                    root.resized(root.start-w + d);
+                }
+            }
+        }
+        double-clicked => { root.reset(); }
+    }
+}
+
+export component DuplicateDialog inherits Rectangle {
+    in property <bool> open: false;
+    in property <bool> scanning: false;
+    in property <bool> deleting: false;
+    in property <[TreeRow]> tree: [];
+    in property <[DuplicateRow]> rows: [];
+    in property <int> page-index: 1;
+    in property <int> page-count: 1;
+    in property <int> page-items: 0;
+    in property <[int]> page-tokens: [];
+    in property <int> page-size: 50;
+    in-out property <string> search-text: "";
+    in-out property <int> scroll-token: 0;
+    in property <length> scroll-target: 0px;
+    in property <bool> mouse-pressed: false;
+    in property <int> selected-count: 0;
+    in property <[string]> selected-names: [];
+    in property <int> delete-failed-count: 0;
+    in property <int> move-failed-count: 0;
+    in property <bool> moving: false;
+    in property <bool> move-open: false;
+    in property <string> move-path: "";
+    in property <[TreeRow]> move-tree: [];
+    in property <bool> scan-failed: false;
+    in property <bool> search-active: false;
+    in property <int> page-check: 0;
+    in property <int> search-check: 0;
+    in property <int> page-checked: 0;
+    in property <int> page-total: 0;
+    in property <int> search-checked: 0;
+    in property <int> search-total: 0;
+    in property <int> col-version-w: 120;
+    in property <int> col-path-w: 420;
+    in property <int> col-modified-w: 160;
+    in property <string> sort-key: "name";
+    in property <bool> sort-asc: true;
+    in property <[DuplicateFilterItem]> path-filter-items: [];
+    in property <bool> path-filter-open: false;
+    in property <bool> path-filter-active: false;
+    in property <int> path-filter-reveal-index: -1;
+
+    callback closed();
+    callback confirm-delete();
+    callback tree-select(path: string, index: int);
+    callback tree-toggle(path: string);
+    callback tree-toggle-all(path: string);
+    callback row-toggle(index: int);
+    callback search-edited(text: string);
+    callback page-selected(page: int);
+    callback page-size-changed(size: int);
+    callback page-toggle();
+    callback search-toggle();
+    callback invert();
+    callback sort-clicked(key: string);
+    callback path-filter-open-request();
+    callback path-filter-pick(index: int, toggle: bool);
+    callback path-filter-close();
+    callback move-requested();
+    callback move-closed();
+    callback move-toggle(path: string);
+    callback move-picked(path: string);
+    callback move-confirm();
+    callback scroll-changed(y: length);
+
+    private property <bool> confirm-open: false;
+    private property <length> scroll-pos: -table-scroll.content-y;
+    private property <bool> scroll-pending: false;
+    private property <int> scroll-ticks: 0;
+    private property <length> confirm-list-height:
+        max(44px, min(220px, root.selected-names.length * 28px + 12px));
+    private property <bool> busy: root.deleting || root.moving || root.scanning;
+    private property <length> filter-menu-w: min(280px, max(180px, root.width - 16px));
+    private property <length> filter-menu-y:
+        h-path.absolute-position.y - root.absolute-position.y + h-path.height - 2px;
+    private property <length> filter-menu-h: min(
+        max(40px, root.path-filter-items.length * 28px + 12px),
+        max(80px, root.height - root.filter-menu-y - 8px)
+    );
+    private property <length> filter-menu-x: max(
+        8px,
+        min(
+            h-path.absolute-position.x - root.absolute-position.x
+                + h-path.width - root.filter-menu-w + 8px,
+            root.width - root.filter-menu-w - 8px
+        )
+    );
+
+    private property <bool> auto-version: true;
+    private property <bool> auto-path: true;
+    private property <bool> auto-mod: true;
+    private property <length> manual-version: root.col-version-w * 1px;
+    private property <length> manual-path: root.col-path-w * 1px;
+    private property <length> manual-mod: root.col-modified-w * 1px;
+    private property <length> c-select-w: 46px;
+    private property <length> c-version-w: root.auto-version
+        ? root.col-version-w * 1px
+        : root.manual-version;
+    private property <length> c-path-w: root.auto-path
+        ? max(180px, min(
+            root.col-path-w * 1px,
+            max(180px, table-scroll.width - root.c-select-w
+                - root.c-version-w - root.c-mod-w)
+        ))
+        : root.manual-path;
+    private property <length> c-mod-w: root.auto-mod
+        ? root.col-modified-w * 1px
+        : root.manual-mod;
+    private property <length> table-w:
+        c-select-w + c-version-w + c-path-w + c-mod-w;
+    private property <length> x-version: c-select-w;
+    private property <length> x-path: x-version + c-version-w;
+    private property <length> x-mod: x-path + c-path-w;
+
+    changed rows => {
+        root.confirm-open = false;
+    }
+    changed open => {
+        if (!root.open) {
+            root.confirm-open = false;
+        } else {
+            root.scroll-ticks = 0;
+            root.scroll-pending = true;
+        }
+    }
+    changed selected-count => {
+        if (root.selected-count == 0) {
+            root.confirm-open = false;
+        }
+    }
+
+    visible: root.open;
+    background: rgba(0, 0, 0, 0.55);
+    init => {
+        root.scroll-ticks = 0;
+        root.scroll-pending = true;
+    }
+    changed scroll-token => {
+        root.scroll-ticks = 0;
+        root.scroll-pending = true;
+    }
+    changed scroll-pos => { root.scroll-changed(root.scroll-pos); }
+
+    Timer {
+        interval: 30ms;
+        running: root.scroll-pending;
+        triggered => {
+            table-scroll.content-y = -root.scroll-target;
+            root.scroll-ticks += 1;
+            if (root.scroll-ticks >= 2) {
+                root.scroll-pending = false;
+            }
+        }
+    }
+
+    TouchArea {
+        width: 100%;
+        height: 100%;
+        clicked => { }
+    }
+
+    Rectangle {
+        x: 60px;
+        y: 40px;
+        width: parent.width - 120px;
+        height: parent.height - 80px;
+        border-radius: 10px;
+        border-width: 1px;
+        border-color: Theme.card-border;
+        background: Theme.bg;
+        clip: true;
+
+        TouchArea {
+            width: 100%;
+            height: 100%;
+            clicked => { }
+        }
+
+        VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+
+            Rectangle {
+                height: 34px;
+                background: transparent;
+
+                Text {
+                    x: 0px;
+                    y: 0px;
+                    height: 100%;
+                    text: I18n.duplicate_title;
+                    color: Theme.text;
+                    font-size: 16px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+
+                SearchBox {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    width: Math.max(120px, Math.min(320px, parent.width - 470px));
+                    text <=> root.search-text;
+                    mouse-pressed: root.mouse-pressed;
+                    edited(t) => { root.search-edited(t); }
+                }
+
+                HorizontalLayout {
+                    x: 0px;
+                    width: 100%;
+                    height: 100%;
+                    alignment: end;
+                    spacing: 8px;
+
+                    DialogButton {
+                        text: I18n.invert;
+                        enabled: !root.busy;
+                        clicked => { root.invert(); }
+                    }
+
+                    DialogButton {
+                        text: I18n.cancel;
+                        enabled: !root.deleting && !root.moving;
+                        clicked => { root.closed(); }
+                    }
+
+                    DialogButton {
+                        text: root.moving ? I18n.orphan_moving : I18n.move;
+                        tone: 3;
+                        enabled: root.selected-count > 0 && !root.busy;
+                        clicked => {
+                            if (root.selected-count > 0) {
+                                root.move-requested();
+                            }
+                        }
+                    }
+
+                    DialogButton {
+                        text: root.deleting ? I18n.orphan_deleting : I18n.delete;
+                        danger: true;
+                        enabled: root.selected-count > 0 && !root.busy;
+                        clicked => {
+                            if (root.selected-count > 0) {
+                                root.confirm-open = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (root.scan-failed) : Text {
+                text: I18n.duplicate_scan_failed;
+                color: Theme.danger;
+                font-size: 12px;
+                overflow: elide;
+            }
+
+            if (root.delete-failed-count > 0) : Text {
+                text: I18n.duplicate_delete_failed(root.delete-failed-count);
+                color: Theme.danger;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+
+            if (root.move-failed-count > 0) : Text {
+                text: I18n.duplicate_move_failed_count(root.move-failed-count);
+                color: Theme.danger;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+
+            HorizontalLayout {
+                vertical-stretch: 1;
+                min-height: 0px;
+                spacing: 12px;
+
+                Rectangle {
+                    width: 220px;
+                    border-radius: 8px;
+                    background: Theme.sidebar-bg;
+                    clip: true;
+
+                    ScrollView {
+                        width: 100%;
+                        height: 100%;
+                        content-width: self.visible-width;
+
+                        VerticalLayout {
+                            padding: 6px;
+                            spacing: 2px;
+
+                            for row[i] in root.tree : TreeRowView {
+                                item: root.tree[i];
+                                row-index: i;
+                                guide-gap: 2px;
+                                show-checkbox: true;
+                                show-zero-count: true;
+                                check-disabled: root.tree[i].check-disabled || root.busy;
+                                selected => { root.tree-select(root.tree[i].path, i); }
+                                toggled => { root.tree-toggle(root.tree[i].path); }
+                                toggled_all => { root.tree-toggle-all(root.tree[i].path); }
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    background: Theme.bg;
+
+                    VerticalLayout {
+                        spacing: 0px;
+
+                        Rectangle {
+                            height: 30px;
+                            background: Theme.input-bg;
+                            clip: true;
+
+                            Rectangle {
+                                x: table-scroll.content-x;
+                                y: 0px;
+                                width: max(table-scroll.width, root.table-w);
+                                height: parent.height;
+
+                                h-select := SortCell {
+                                    x: 0px;
+                                    width: root.c-select-w;
+                                    key: "select";
+                                    label: I18n.duplicate_col_select;
+                                    active-key: root.sort-key;
+                                    ascending: root.sort-asc;
+                                    clicked(k) => { root.sort-clicked(k); }
+                                }
+                                h-version := SortCell {
+                                    x: root.x-version;
+                                    width: root.c-version-w;
+                                    key: "name";
+                                    label: I18n.duplicate_col_version;
+                                    active-key: root.sort-key;
+                                    ascending: root.sort-asc;
+                                    clicked(k) => { root.sort-clicked(k); }
+                                }
+                                h-path := SortCell {
+                                    x: root.x-path;
+                                    width: root.c-path-w;
+                                    key: "path";
+                                    label: I18n.duplicate_col_path;
+                                    active-key: root.sort-key;
+                                    ascending: root.sort-asc;
+                                    show-filter: true;
+                                    filter-active: root.path-filter-active;
+                                    clicked(k) => { root.sort-clicked(k); }
+                                    filter-clicked => { root.path-filter-open-request(); }
+                                }
+                                h-mod := SortCell {
+                                    x: root.x-mod;
+                                    width: root.c-mod-w;
+                                    key: "modified";
+                                    label: I18n.duplicate_col_modified;
+                                    active-key: root.sort-key;
+                                    ascending: root.sort-asc;
+                                    clicked(k) => { root.sort-clicked(k); }
+                                }
+
+                                ColHandle {
+                                    boundary: root.x-path;
+                                    cur-w: root.c-version-w;
+                                    resized(w) => {
+                                        root.auto-version = false;
+                                        root.manual-version = max(90px, min(260px, w));
+                                    }
+                                    reset() => { root.auto-version = true; }
+                                }
+                                ColHandle {
+                                    boundary: root.x-mod;
+                                    cur-w: root.c-path-w;
+                                    resized(w) => {
+                                        root.auto-path = false;
+                                        root.manual-path = max(180px, min(1200px, w));
+                                    }
+                                    reset() => { root.auto-path = true; }
+                                }
+                                ColHandle {
+                                    boundary: root.x-mod + root.c-mod-w;
+                                    cur-w: root.c-mod-w;
+                                    resized(w) => {
+                                        root.auto-mod = false;
+                                        root.manual-mod = max(120px, min(260px, w));
+                                    }
+                                    reset() => { root.auto-mod = true; }
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            vertical-stretch: 1;
+                            min-height: 0px;
+                            background: Theme.bg;
+
+                            if (root.rows.length == 0) : Text {
+                                width: 100%;
+                                height: 100%;
+                                text: root.scan-failed
+                                    ? ""
+                                    : (root.scanning
+                                        ? I18n.duplicate_scanning
+                                        : (root.search-text == ""
+                                            ? I18n.duplicate_empty
+                                            : I18n.search_empty));
+                                color: Theme.text-dim;
+                                font-size: 14px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+
+                            table-scroll := ScrollView {
+                                width: 100%;
+                                height: 100%;
+                                content-width: max(self.width, root.table-w);
+                                content-height: rows-layout.preferred-height;
+
+                                rows-layout := VerticalLayout {
+                                    width: max(table-scroll.width, root.table-w);
+                                    spacing: 0px;
+
+                                    for row[i] in root.rows : Rectangle {
+                                        width: parent.width;
+                                        height: (row.first-in-group ? 34px : 0px)
+                                            + 42px
+                                            + (row.last-in-group ? 10px : 0px);
+                                        background: transparent;
+
+                                        item-touch := TouchArea {
+                                            y: row.first-in-group ? 34px : 0px;
+                                            width: 100%;
+                                            height: 42px;
+                                            mouse-cursor: pointer;
+                                            clicked => { root.row-toggle(i); }
+                                        }
+
+                                        Rectangle {
+                                            y: item-touch.y;
+                                            width: 100%;
+                                            height: 42px;
+                                            background: row.selected
+                                                ? Theme.accent.transparentize(0.9)
+                                                : (item-touch.has-hover ? Theme.hover-bg : transparent);
+                                        }
+
+                                        if (row.first-in-group) : Rectangle {
+                                            width: 100%;
+                                            height: 30px;
+                                            y: 0px;
+                                            border-radius: 5px;
+                                            background: Theme.input-bg;
+                                            clip: true;
+
+                                            HorizontalLayout {
+                                                x: 12px;
+                                                y: 0px;
+                                                width: parent.width - 24px;
+                                                height: 100%;
+                                                spacing: 0px;
+
+                                                title-layout := HorizontalLayout {
+                                                    width: min(
+                                                        self.preferred-width,
+                                                        max(0px, parent.width - size-text.preferred-width
+                                                            - count-text.preferred-width - 32px)
+                                                    );
+                                                    spacing: 0px;
+
+                                                    for part in row.group-creator-parts : Text {
+                                                        min-width: self.preferred-width;
+                                                        max-width: self.preferred-width;
+                                                        height: 100%;
+                                                        text: part.text;
+                                                        color: part.hl == 1 ? Theme.dependency : Theme.creator;
+                                                        font-size: 12px;
+                                                        font-weight: 600;
+                                                        vertical-alignment: center;
+                                                    }
+
+                                                    for part[j] in row.group-name-parts : Text {
+                                                        min-width: j == row.group-name-parts.length - 1 ? 0px : self.preferred-width;
+                                                        max-width: self.preferred-width;
+                                                        height: 100%;
+                                                        text: part.text;
+                                                        color: part.hl == 1 ? Theme.dependency : Theme.text;
+                                                        font-size: 12px;
+                                                        font-weight: 600;
+                                                        overflow: elide;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+
+                                                Rectangle {
+                                                    width: 20px;
+                                                    background: transparent;
+                                                }
+
+                                                size-text := Text {
+                                                    width: self.preferred-width;
+                                                    height: 100%;
+                                                    text: row.size-text;
+                                                    color: Theme.text-dim;
+                                                    font-size: 11px;
+                                                    vertical-alignment: center;
+                                                }
+
+                                                Rectangle {
+                                                    horizontal-stretch: 1;
+                                                    background: transparent;
+                                                }
+                                            }
+
+                                            count-text := Text {
+                                                x: table-scroll.width - table-scroll.content-x
+                                                    - self.preferred-width - 12px;
+                                                width: self.preferred-width;
+                                                height: 100%;
+                                                text: I18n.duplicate_group_count(row.group-count);
+                                                color: Theme.text-dim;
+                                                font-size: 11px;
+                                                vertical-alignment: center;
+                                                horizontal-alignment: right;
+                                            }
+                                        }
+
+                                        // 选择列
+                                        row-select := CheckBox {
+                                            x: (root.c-select-w - self.width) / 2;
+                                            y: item-touch.y;
+                                            width: 20px;
+                                            height: 42px;
+                                            state: row.selected ? 1 : 0;
+                                            disabled: root.busy;
+                                            toggled => { root.row-toggle(i); }
+                                        }
+
+                                        // 版本列：缩略图 + 版本号
+                                        row-version := Rectangle {
+                                            x: root.x-version;
+                                            y: item-touch.y;
+                                            width: root.c-version-w;
+                                            height: 42px;
+                                            clip: true;
+
+                                            Rectangle {
+                                                x: 8px;
+                                                y: 7px;
+                                                width: 28px;
+                                                height: 28px;
+                                                border-radius: 4px;
+                                                background: Theme.input-bg;
+                                                clip: true;
+                                                Image {
+                                                    width: 100%;
+                                                    height: 100%;
+                                                    source: row.image;
+                                                    image-fit: cover;
+                                                }
+                                                if (!row.has-preview) : Rectangle {
+                                                    width: 100%;
+                                                    height: 100%;
+                                                    background: #ffffff08;
+                                                    Path {
+                                                        x: (parent.width - self.width) / 2;
+                                                        y: (parent.height - self.height) / 2;
+                                                        width: 13px;
+                                                        height: 13px;
+                                                        viewbox-width: 16;
+                                                        viewbox-height: 16;
+                                                        commands: "M 2 3.2 L 14 3.2 L 14 12.8 L 2 12.8 Z M 3.5 11.2 L 6.5 7.8 L 9.2 10.4 L 11.2 8.4 L 13.5 11.2";
+                                                        stroke: Theme.text-disabled;
+                                                        stroke-width: 1.3px;
+                                                        stroke-line-cap: round;
+                                                        stroke-line-join: round;
+                                                        fill: transparent;
+                                                    }
+                                                }
+                                            }
+
+                                            Rectangle {
+                                                x: 42px;
+                                                y: 13px;
+                                                width: badge-text.preferred-width + 10px;
+                                                height: 16px;
+                                                border-radius: 4px;
+                                                background: row.badge-color.transparentize(0.74);
+                                                border-width: 1px;
+                                                border-color: row.badge-color.transparentize(0.42);
+                                                clip: true;
+
+                                                badge-text := Text {
+                                                    width: 100%;
+                                                    height: 100%;
+                                                    text: I18n.package_kinds[row.kind];
+                                                    color: #f0eff6;
+                                                    font-size: 9.5px;
+                                                    font-weight: 500;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+
+                                            Text {
+                                                x: 42px + badge-text.preferred-width + 16px;
+                                                width: parent.width - 42px - badge-text.preferred-width - 20px;
+                                                height: 100%;
+                                                text: row.version-text;
+                                                color: Theme.text-dim;
+                                                font-size: 12px;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                        }
+
+                                        // 路径列
+                                        row-path := Rectangle {
+                                            x: root.x-path;
+                                            y: item-touch.y;
+                                            width: root.c-path-w;
+                                            height: 42px;
+                                            clip: true;
+                                            Text {
+                                                x: 10px;
+                                                width: parent.width - 16px;
+                                                height: 100%;
+                                                text: row.dir-path;
+                                                color: Theme.text-dim;
+                                                font-size: 12px;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                        }
+
+                                        // 修改日期列
+                                        row-mod := Rectangle {
+                                            x: root.x-mod;
+                                            y: item-touch.y;
+                                            width: root.c-mod-w;
+                                            height: 42px;
+                                            clip: true;
+                                            Text {
+                                                x: 10px;
+                                                width: parent.width - 16px;
+                                                height: 100%;
+                                                text: row.modified-text;
+                                                color: Theme.text-dim;
+                                                font-size: 12px;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                height: 34px;
+                background: transparent;
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    cross-axis-alignment: center;
+
+                    Rectangle { horizontal-stretch: 1; background: transparent; }
+
+                    if (root.search-active) : CheckToggle {
+                        state: root.search-check;
+                        text: I18n.search_results;
+                        selected: root.search-checked;
+                        total: root.search-total;
+                        disabled: root.busy;
+                        toggled => { root.search-toggle(); }
+                    }
+
+                    CheckToggle {
+                        state: root.page-check;
+                        text: I18n.current_page;
+                        selected: root.page-checked;
+                        total: root.page-total;
+                        disabled: root.busy;
+                        toggled => { root.page-toggle(); }
+                    }
+
+                    Pagination {
+                        current: root.page-index;
+                        page-count: root.page-count;
+                        tokens: root.page-tokens;
+                        page-size: root.page-size;
+                        page-items: root.page-items;
+                        page-selected(page) => { root.page-selected(page); }
+                        page-size-changed(size) => { root.page-size-changed(size); }
+                    }
+                }
+            }
+        }
+    }
+
+    if (root.path-filter-open && root.open && !root.busy) : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        background: transparent;
+        z: 140;
+
+        Timer {
+            interval: 30ms;
+            running: true;
+            triggered => {
+                self.running = false;
+                if (root.path-filter-reveal-index >= 0) {
+                    let top = 6px + root.path-filter-reveal-index * 28px;
+                    let bottom = top + 28px;
+                    let view-h = filter-scroll.height;
+                    let cur = -filter-scroll.content-y;
+                    let target = bottom > cur + view-h
+                        ? bottom - view-h
+                        : (top < cur ? top : cur);
+                    filter-scroll.content-y = -Math.max(0px, target);
+                }
+            }
+        }
+
+        TouchArea {
+            width: 100%;
+            height: 100%;
+            clicked => { root.path-filter-close(); }
+        }
+
+        filter-menu := Rectangle {
+            x: root.filter-menu-x;
+            y: root.filter-menu-y;
+            width: root.filter-menu-w;
+            height: root.filter-menu-h;
+            background: Theme.input-bg;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.accent.transparentize(0.45);
+            drop-shadow-blur: 18px;
+            drop-shadow-color: #00000038;
+            drop-shadow-offset-y: 4px;
+            clip: true;
+
+            TouchArea {
+                width: 100%;
+                height: 100%;
+            }
+
+            filter-scroll := ScrollView {
+                x: 0px;
+                y: 6px;
+                width: 100%;
+                height: parent.height - 12px;
+                content-width: self.visible-width;
+                content-height: root.path-filter-items.length * 28px;
+
+                VerticalLayout {
+                    width: 100%;
+                    padding-left: 6px;
+                    padding-right: 6px;
+                    spacing: 0px;
+
+                    for item[i] in root.path-filter-items : Rectangle {
+                        width: 100%;
+                        height: 28px;
+                        background: row-ta.has-hover ? Theme.hover-bg : transparent;
+
+                        row-ta := TouchArea {
+                            x: 28px;
+                            width: parent.width - 28px;
+                            height: 100%;
+                            clicked => { root.path-filter-pick(i, false); }
+                        }
+
+                        CheckBox {
+                            x: 2px;
+                            width: 22px;
+                            height: 100%;
+                            state: item.checked ? 1 : 0;
+                            toggled => { root.path-filter-pick(i, true); }
+                        }
+
+                        Text {
+                            x: 34px;
+                            width: parent.width - 34px - 44px;
+                            height: 100%;
+                            text: item.label;
+                            color: Theme.text;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+
+                        Text {
+                            x: parent.width - 44px;
+                            width: 32px;
+                            height: 100%;
+                            text: "\{item.count}";
+                            color: Theme.text-dim;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                            horizontal-alignment: right;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (root.confirm-open && root.open) : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        background: transparent;
+        z: 150;
+
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            background: #000000;
+            opacity: 0.45;
+            TouchArea {
+                width: 100%;
+                height: 100%;
+                clicked => { }
+            }
+        }
+
+        confirm-card := Rectangle {
+            width: min(parent.width - 80px, 440px);
+            height: confirm-layout.preferred-height;
+            x: (parent.width - self.width) / 2;
+            y: max(16px, (parent.height - self.height) / 2);
+            background: Theme.input-bg;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.card-border;
+
+            confirm-layout := VerticalLayout {
+                padding-left: 24px;
+                padding-right: 24px;
+                padding-top: 20px;
+                padding-bottom: 20px;
+                spacing: 14px;
+                alignment: start;
+
+                HorizontalLayout {
+                    height: 24px;
+                    Text {
+                        text: I18n.duplicate_delete_title;
+                        color: Theme.text;
+                        font-size: 16px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    CloseButton { clicked => { root.confirm-open = false; } }
+                }
+
+                Text {
+                    text: I18n.duplicate_delete_message(root.selected-count);
+                    color: Theme.text-dim;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                }
+
+                if (root.selected-names.length > 0) : Rectangle {
+                    width: 100%;
+                    height: root.confirm-list-height;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: Theme.card-border;
+                    background: Theme.bg;
+                    clip: true;
+
+                    ScrollView {
+                        width: 100%;
+                        height: 100%;
+                        content-width: self.visible-width;
+
+                        VerticalLayout {
+                            width: 100%;
+                            padding: 6px;
+                            spacing: 2px;
+
+                            for name in root.selected-names : Rectangle {
+                                width: 100%;
+                                height: 26px;
+                                background: transparent;
+                                Text {
+                                    x: 6px;
+                                    width: parent.width - 12px;
+                                    height: 100%;
+                                    text: name;
+                                    color: Theme.text;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    height: 34px;
+                    spacing: 12px;
+                    alignment: end;
+
+                    DialogButton {
+                        text: I18n.cancel;
+                        clicked => { root.confirm-open = false; }
+                    }
+
+                    DialogButton {
+                        text: I18n.orphan_delete_confirm;
+                        danger: true;
+                        clicked => {
+                            root.confirm-open = false;
+                            root.confirm-delete();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (root.move-open && root.open) : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        background: transparent;
+        z: 160;
+
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            background: #000000;
+            opacity: 0.45;
+            TouchArea {
+                width: 100%;
+                height: 100%;
+                clicked => { }
+            }
+        }
+
+        move-card := Rectangle {
+            width: min(parent.width - 80px, 460px);
+            height: min(parent.height - 80px, 560px);
+            x: (parent.width - self.width) / 2;
+            y: max(16px, (parent.height - self.height) / 2);
+            background: Theme.input-bg;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.card-border;
+
+            move-layout := VerticalLayout {
+                width: 100%;
+                height: 100%;
+                padding-left: 24px;
+                padding-right: 24px;
+                padding-top: 20px;
+                padding-bottom: 20px;
+                spacing: 14px;
+
+                HorizontalLayout {
+                    height: 24px;
+                    Text {
+                        text: I18n.duplicate_move_title;
+                        color: Theme.text;
+                        font-size: 16px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    CloseButton { clicked => { root.move-closed(); } }
+                }
+
+                Text {
+                    text: I18n.duplicate_move_message(root.selected-count);
+                    color: Theme.text-dim;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                }
+
+                move-tree-box := Rectangle {
+                    width: 100%;
+                    vertical-stretch: 1;
+                    min-height: 200px;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: Theme.card-border;
+                    background: Theme.bg;
+                    clip: true;
+
+                    ScrollView {
+                        width: 100%;
+                        height: 100%;
+                        content-width: self.visible-width;
+
+                        VerticalLayout {
+                            padding: 6px;
+                            spacing: 2px;
+
+                            for row[j] in root.move-tree : TreeRowView {
+                                item: root.move-tree[j];
+                                row-index: j;
+                                guide-gap: 2px;
+                                show-checkbox: false;
+                                show-zero-count: false;
+                                selected => { root.move-picked(root.move-tree[j].path); }
+                                toggled => { root.move-toggle(root.move-tree[j].path); }
+                            }
+                        }
+                    }
+                }
+
+                move-path-box := Rectangle {
+                    width: 100%;
+                    height: 32px;
+                    border-radius: 6px;
+                    background: Theme.bg;
+                    border-width: 1px;
+                    border-color: Theme.card-border;
+
+                    Text {
+                        x: 10px;
+                        width: parent.width - 20px;
+                        height: 100%;
+                        text: root.move-path == "" ? I18n.orphan_move_pick : root.move-path;
+                        color: root.move-path == "" ? Theme.text-disabled : Theme.text;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+
+                HorizontalLayout {
+                    height: 34px;
+                    spacing: 12px;
+                    alignment: end;
+
+                    DialogButton {
+                        text: I18n.cancel;
+                        clicked => { root.move-closed(); }
+                    }
+
+                    DialogButton {
+                        text: I18n.move;
+                        tone: 3;
+                        enabled: root.move-path != "";
+                        clicked => { root.move-confirm(); }
+                    }
+                }
+            }
+        }
+    }
+}

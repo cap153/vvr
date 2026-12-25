@@ -38,6 +38,7 @@ pub enum Scope {
     Cover = 2,
     VarPicker = 3,
     Orphan = 4,
+    Duplicate = 5,
 }
 
 impl Scope {
@@ -54,7 +55,7 @@ struct Task {
 struct SchedState {
     queue: VecDeque<Arc<Task>>,
     tasks: HashMap<u64, Arc<Task>>,
-    desired: [HashSet<u64>; 5],
+    desired: [HashSet<u64>; 6],
 }
 
 impl SchedState {

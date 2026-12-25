@@ -30,6 +30,60 @@ component CloseButton inherits Rectangle {
     }
 }
 
+export component ClearSelectionButton inherits Rectangle {
+    in property <string> text: I18n.clear_selection;
+    callback clicked();
+
+    width: clear-txt.preferred-width + 34px;
+    height: 30px;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: clear-touch.has-hover ? #ffffff24 : Theme.card-border;
+    background: clear-touch.has-hover
+        ? rgba(255, 255, 255, 0.12)
+        : rgba(255, 255, 255, 0.05);
+    animate background, border-color { duration: 120ms; easing: ease-out; }
+
+    HorizontalLayout {
+        alignment: center;
+        spacing: 5px;
+
+        Rectangle {
+            width: 11px;
+            height: 100%;
+            background: transparent;
+
+            Path {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                width: 10px;
+                height: 10px;
+                viewbox-width: 16;
+                viewbox-height: 16;
+                commands: "M 4 4 L 12 12 M 12 4 L 4 12";
+                stroke: clear-touch.has-hover ? #ffffff : Theme.text-dim;
+                stroke-width: 1.5px;
+                stroke-line-cap: round;
+                fill: transparent;
+            }
+        }
+
+        clear-txt := Text {
+            text: root.text;
+            color: clear-touch.has-hover ? #ffffff : Theme.text;
+            font-size: 11.5px;
+            vertical-alignment: center;
+        }
+    }
+
+    clear-touch := TouchArea {
+        width: 100%;
+        height: 100%;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
 export component DialogButton inherits Rectangle {
     in property <string> text: "";
     in property <bool> primary: false;

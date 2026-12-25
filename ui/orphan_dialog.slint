@@ -1,6 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme, TreeRow, VarCard, TipLine } from "theme.slint";
-import { DialogButton } from "dialog.slint";
+import { ClearSelectionButton, DialogButton } from "dialog.slint";
 import { I18n } from "i18n.slint";
 import { CheckToggle, TreeRowView } from "tree_row.slint";
 import { VarCardView } from "var_card.slint";
@@ -50,6 +50,7 @@ export component OrphanDialog inherits Rectangle {
     in property <length> scroll-target: 0px;
     in property <bool> mouse-pressed: false;
     in property <int> selected-count: 0;
+    in property <string> selected-size: "";
     in property <[string]> selected-names: [];
     in property <int> delete-failed-count: 0;
     in property <int> move-failed-count: 0;
@@ -77,6 +78,7 @@ export component OrphanDialog inherits Rectangle {
     callback page-size-changed(size: int);
     callback page-toggle();
     callback search-toggle();
+    callback clear-selection();
     callback move-requested();
     callback move-closed();
     callback move-toggle(path: string);
@@ -188,7 +190,7 @@ export component OrphanDialog inherits Rectangle {
                 height: 34px;
                 background: transparent;
 
-                Text {
+                title-text := Text {
                     x: 0px;
                     y: 0px;
                     height: 100%;
@@ -196,6 +198,16 @@ export component OrphanDialog inherits Rectangle {
                     color: Theme.text;
                     font-size: 16px;
                     font-weight: 700;
+                    vertical-alignment: center;
+                }
+
+                if (root.selected-size != "") : Text {
+                    x: title-text.preferred-width + 12px;
+                    y: 0px;
+                    height: 100%;
+                    text: I18n.selected_size(root.selected-size);
+                    color: Theme.text-dim;
+                    font-size: 12px;
                     vertical-alignment: center;
                 }
 
@@ -214,12 +226,6 @@ export component OrphanDialog inherits Rectangle {
                     height: 100%;
                     alignment: end;
                     spacing: 8px;
-
-                    DialogButton {
-                        text: I18n.cancel;
-                        enabled: !root.deleting && !root.moving;
-                        clicked => { root.closed(); }
-                    }
 
                     DialogButton {
                         text: root.moving ? I18n.orphan_moving : I18n.move;
@@ -241,6 +247,12 @@ export component OrphanDialog inherits Rectangle {
                                 root.confirm-open = true;
                             }
                         }
+                    }
+
+                    DialogButton {
+                        text: I18n.cancel;
+                        enabled: !root.deleting && !root.moving;
+                        clicked => { root.closed(); }
                     }
                 }
             }
@@ -377,6 +389,10 @@ export component OrphanDialog inherits Rectangle {
                 HorizontalLayout {
                     spacing: 10px;
                     cross-axis-alignment: center;
+
+                    if (root.selected-count > 0) : ClearSelectionButton {
+                        clicked => { root.clear-selection(); }
+                    }
 
                     Rectangle { horizontal-stretch: 1; background: transparent; }
 

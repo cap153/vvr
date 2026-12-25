@@ -1682,6 +1682,10 @@ impl App {
 
         let a = self.clone();
         self.ui
+            .on_var_picker_clear_selection(move || a.var_picker_clear_selection());
+
+        let a = self.clone();
+        self.ui
             .on_group_edit_name_changed(move |text| a.set_group_edit_name(text.to_string()));
 
         let a = self.clone();
@@ -1851,6 +1855,10 @@ impl App {
         self.ui.on_orphan_search_toggle(move || a.orphan_search_toggle());
 
         let a = self.clone();
+        self.ui
+            .on_orphan_clear_selection(move || a.orphan_clear_selection());
+
+        let a = self.clone();
         self.ui.on_orphan_move_requested(move || a.orphan_open_move_dialog());
 
         let a = self.clone();
@@ -1916,6 +1924,14 @@ impl App {
 
         let a = self.clone();
         self.ui.on_duplicate_search_toggle(move || a.duplicate_search_toggle());
+
+        let a = self.clone();
+        self.ui
+            .on_duplicate_clear_selection(move || a.duplicate_clear_selection());
+
+        let a = self.clone();
+        self.ui
+            .on_duplicate_clear_path_filter(move || a.duplicate_clear_path_filter());
 
         let a = self.clone();
         self.ui.on_duplicate_invert(move || a.duplicate_invert());
@@ -3585,6 +3601,7 @@ impl App {
             page_total,
             search_selected,
             search_total,
+            selected_size,
         ) = {
             let st = self.st.borrow();
             let d = &st.orphan;
@@ -3623,11 +3640,13 @@ impl App {
             let selected_keys: HashSet<String> =
                 d.selection.iter().map(|p| path_key(p)).collect();
             let mut texts: Vec<String> = Vec::new();
+            let mut selected_size_sum = 0u64;
             if !selected_keys.is_empty() {
                 for p in &st.all {
                     if !selected_keys.contains(&path_key(&p.path)) {
                         continue;
                     }
+                    selected_size_sum += p.size;
                     let text = if p.creator.is_empty() && p.package.is_empty() {
                         p.path
                             .file_name()
@@ -3640,6 +3659,11 @@ impl App {
                 }
                 texts.sort_by(|a, b| crate::sort::natural_cmp(a, b));
             }
+            let selected_size = if texts.is_empty() {
+                String::new()
+            } else {
+                var_pkg::human_size_gb(selected_size_sum)
+            };
             let names: Vec<slint::SharedString> =
                 texts.into_iter().map(Into::into).collect();
             (
@@ -3663,6 +3687,7 @@ impl App {
                 page_total as i32,
                 search_selected as i32,
                 search_total as i32,
+                selected_size,
             )
         };
         self.ui.set_orphan_open(open);
@@ -3691,6 +3716,7 @@ impl App {
         self.ui.set_orphan_page_total(page_total);
         self.ui.set_orphan_search_selected(search_selected);
         self.ui.set_orphan_search_total(search_total);
+        self.ui.set_orphan_selected_size(selected_size.into());
     }
 
     fn orphan_tree_toggle_expand(self: &Rc<Self>, path: String) {
@@ -3732,6 +3758,26 @@ impl App {
         self.rebuild_orphan_tree();
         self.rebuild_orphan_cards();
         self.reset_orphan_scroll();
+    }
+
+    fn orphan_clear_selection(self: &Rc<Self>) {
+        {
+            let mut st = self.st.borrow_mut();
+            if st.orphan.scanning || st.orphan.deleting || st.orphan.moving {
+                return;
+            }
+            st.orphan.selection.clear();
+            for i in 0..st.orphan_cards.row_count() {
+                if let Some(mut card) = st.orphan_cards.row_data(i)
+                    && card.selected
+                {
+                    card.selected = false;
+                    st.orphan_cards.set_row_data(i, card);
+                }
+            }
+        }
+        self.rebuild_orphan_tree();
+        self.sync_orphan_ui();
     }
 
     fn orphan_tree_toggle_all(self: &Rc<Self>, path: String) {
@@ -4823,6 +4869,7 @@ impl App {
             page_total,
             search_selected,
             search_total,
+            selected_size,
             sort_key_text,
             sort_asc,
             path_filter_open,
@@ -4869,15 +4916,22 @@ impl App {
             };
             let selected_keys: HashSet<String> =
                 d.selection.iter().map(|p| path_key(p)).collect();
-            let mut selected_paths: Vec<PathBuf> = st
-                .all
-                .iter()
-                .filter(|pkg| selected_keys.contains(&path_key(&pkg.path)))
-                .map(|pkg| pkg.path.clone())
-                .collect();
+            let mut selected_paths: Vec<PathBuf> = Vec::new();
+            let mut selected_size_sum = 0u64;
+            for pkg in &st.all {
+                if selected_keys.contains(&path_key(&pkg.path)) {
+                    selected_size_sum += pkg.size;
+                    selected_paths.push(pkg.path.clone());
+                }
+            }
             selected_paths.sort_by_key(|a| path_key(a));
             let mut texts = unique_path_labels(&selected_paths);
             texts.sort_by(|a, b| crate::sort::natural_cmp(a, b));
+            let selected_size = if selected_paths.is_empty() {
+                String::new()
+            } else {
+                var_pkg::human_size_gb(selected_size_sum)
+            };
             let names: Vec<slint::SharedString> =
                 texts.into_iter().map(Into::into).collect();
             (
@@ -4902,6 +4956,7 @@ impl App {
                 page_total as i32,
                 search_selected as i32,
                 search_total as i32,
+                selected_size,
                 sort_key_text,
                 d.sort_asc,
                 d.filter_open,
@@ -4940,6 +4995,7 @@ impl App {
         self.ui.set_duplicate_page_total(page_total);
         self.ui.set_duplicate_search_selected(search_selected);
         self.ui.set_duplicate_search_total(search_total);
+        self.ui.set_duplicate_selected_size(selected_size.into());
         self.ui.set_duplicate_sort_key(sort_key_text.into());
         self.ui.set_duplicate_sort_asc(sort_asc);
         self.ui.set_duplicate_path_filter_open(path_filter_open);
@@ -4993,6 +5049,62 @@ impl App {
             st.duplicate.page = 0;
         }
         self.ui.set_duplicate_search_text("".into());
+        self.rebuild_duplicate_rows();
+        self.rebuild_duplicate_tree();
+        self.reset_duplicate_scroll();
+    }
+
+    fn duplicate_clear_selection(self: &Rc<Self>) {
+        {
+            let mut st = self.st.borrow_mut();
+            if st.duplicate.scanning || st.duplicate.deleting || st.duplicate.moving {
+                return;
+            }
+            if st.duplicate.path_filter.is_empty() {
+                st.duplicate.selection.clear();
+            } else {
+                let filtered = duplicate_visible_key_set(&st.duplicate);
+                st.duplicate
+                    .selection
+                    .retain(|p| !filtered.contains(&path_key(p)));
+            }
+            for i in 0..st.duplicate_rows.row_count() {
+                let selected = st
+                    .duplicate_rows
+                    .row_data(i)
+                    .map(|r| {
+                        st.duplicate
+                            .selection
+                            .contains(&PathBuf::from(r.path.as_str()))
+                    })
+                    .unwrap_or(false);
+                if let Some(mut row) = st.duplicate_rows.row_data(i)
+                    && row.selected != selected
+                {
+                    row.selected = selected;
+                    st.duplicate_rows.set_row_data(i, row);
+                }
+            }
+        }
+        self.rebuild_duplicate_tree();
+        self.sync_duplicate_ui();
+    }
+
+    fn duplicate_clear_path_filter(self: &Rc<Self>) {
+        {
+            let mut st = self.st.borrow_mut();
+            if st.duplicate.scanning || st.duplicate.deleting || st.duplicate.moving {
+                return;
+            }
+            if st.duplicate.path_filter.is_empty() {
+                return;
+            }
+            st.duplicate.selection =
+                std::mem::take(&mut st.duplicate.base_selection);
+            st.duplicate.path_filter.clear();
+            st.duplicate.filter_open = false;
+            st.duplicate.filter_paths.clear();
+        }
         self.rebuild_duplicate_rows();
         self.rebuild_duplicate_tree();
         self.reset_duplicate_scroll();
@@ -5566,6 +5678,13 @@ impl App {
                 })
                 .collect();
             let filter_paths = filter_path_list;
+            let mut filter_color_indices: HashMap<String, usize> = HashMap::new();
+            for (key, _, _) in &filter_entries {
+                if st.duplicate.path_filter.contains_key(key) {
+                    let next = filter_color_indices.len();
+                    filter_color_indices.insert(key.clone(), next);
+                }
+            }
             if !st.duplicate.path_filter.is_empty() {
                 visible.retain(|gi| {
                     let Some(g) = groups.get(*gi) else {
@@ -5717,6 +5836,20 @@ impl App {
                     let is_first = j == 0;
                     let is_last = j + 1 == members.len();
                     let (br, bg, bb) = p.kind.rgb();
+                    let parent_key = p
+                        .path
+                        .parent()
+                        .map(path_key)
+                        .unwrap_or_default();
+                    let path_color = if let Some(&ci) =
+                        filter_color_indices.get(&parent_key)
+                    {
+                        duplicate_filter_color(ci)
+                    } else if !dir.as_os_str().is_empty() && under(&p.path, &dir) {
+                        duplicate_sidebar_path_color()
+                    } else {
+                        duplicate_default_path_color()
+                    };
                     rows.push(DuplicateRow {
                         path: p.path.to_string_lossy().to_string().into(),
                         selected: st.duplicate.selection.contains(&p.path),
@@ -5726,6 +5859,7 @@ impl App {
                         dir_path: dir_text.into(),
                         modified_text: modified_text.into(),
                         version_text: version_text(&p.version).into(),
+                        path_color,
                         kind: p.kind.index(),
                         badge_color: slint::Color::from_rgb_u8(br, bg, bb),
                         first_in_group: is_first,
@@ -10394,6 +10528,8 @@ impl App {
         self.ui.set_var_picker_page_total(page_total as i32);
         self.ui.set_var_picker_search_selected(search_selected as i32);
         self.ui.set_var_picker_search_total(search_total as i32);
+        self.ui
+            .set_var_picker_selected_count(st.var_picker.selection.len() as i32);
     }
 
     fn open_var_picker(self: &Rc<Self>) {
@@ -10636,6 +10772,26 @@ impl App {
         self.rebuild_var_picker_tree();
         self.rebuild_var_picker_cards();
         self.restore_var_picker_scroll();
+    }
+
+    fn var_picker_clear_selection(self: &Rc<Self>) {
+        {
+            let mut st = self.st.borrow_mut();
+            if !st.var_picker.open {
+                return;
+            }
+            st.var_picker.selection.clear();
+            for i in 0..st.var_picker_cards.row_count() {
+                if let Some(mut card) = st.var_picker_cards.row_data(i)
+                    && card.selected
+                {
+                    card.selected = false;
+                    st.var_picker_cards.set_row_data(i, card);
+                }
+            }
+        }
+        self.rebuild_var_picker_tree();
+        self.sync_var_picker_checks(&self.st.borrow());
     }
 
     fn var_picker_tree_toggle_all(self: &Rc<Self>, path: String) {
@@ -13072,6 +13228,26 @@ fn duplicate_modified_cmp(
     }
 }
 
+
+fn duplicate_sidebar_path_color() -> slint::Color {
+    slint::Color::from_rgb_u8(0x9b, 0x7b, 0xff)
+}
+
+fn duplicate_default_path_color() -> slint::Color {
+    slint::Color::from_rgb_u8(0x9a, 0x9a, 0xa6)
+}
+
+fn duplicate_filter_color(index: usize) -> slint::Color {
+    const COLORS: [(u8, u8, u8); 5] = [
+        (0x79, 0xc7, 0x8d),
+        (0x79, 0xb8, 0xe8),
+        (0x4c, 0xc9, 0xf0),
+        (0x64, 0xd8, 0xcb),
+        (0xa3, 0xd9, 0x77),
+    ];
+    let (r, g, b) = COLORS[index % COLORS.len()];
+    slint::Color::from_rgb_u8(r, g, b)
+}
 
 fn kind_badge_est_width(kind: var_pkg::VarKind) -> f32 {
     match kind {

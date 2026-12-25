@@ -125,6 +125,7 @@ export global I18n {
         : "No AddonPackages under the selected game path — check the game path";
 
     out property <string> clear_selection: zh ? "清除选择" : "Clear selection";
+    out property <string> clear_filter: zh ? "清除筛选" : "Clear filter";
     out property <string> current_page: zh ? "当前页" : "Current page";
     out property <string> search_results: zh ? "搜索结果" : "Search results";
     out property <string> no_preview: zh ? "无预览" : "No preview";
@@ -381,6 +382,10 @@ export global I18n {
         return zh
             ? "将移动选中的 " + count + " 个孤儿包，请选择目标文件夹（不会覆盖同名文件）："
             : "Move the " + count + " selected orphan packages to a destination folder (existing files are not overwritten):";
+    }
+
+    public pure function selected_size(size: string) -> string {
+        return zh ? "已选 " + size : "Selected " + size;
     }
 
     public pure function duplicate_group_count(count: int) -> string {

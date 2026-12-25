@@ -121,6 +121,7 @@ export component MainWindow inherits Window {
     in-out property <length> orphan-scroll-target: 0px;
     in-out property <length> orphan-scroll-pos: 0px;
     in property <int> orphan-selected-count: 0;
+    in property <string> orphan-selected-size: "";
     in property <[string]> orphan-selected-names: [];
     in property <int> orphan-delete-failed-count: 0;
     in property <int> orphan-move-failed-count: 0;
@@ -152,6 +153,7 @@ export component MainWindow inherits Window {
     in-out property <length> duplicate-scroll-target: 0px;
     in-out property <length> duplicate-scroll-pos: 0px;
     in property <int> duplicate-selected-count: 0;
+    in property <string> duplicate-selected-size: "";
     in property <[string]> duplicate-selected-names: [];
     in property <int> duplicate-delete-failed-count: 0;
     in property <int> duplicate-move-failed-count: 0;
@@ -186,6 +188,7 @@ export component MainWindow inherits Window {
     in property <int> var-picker-page-total: 0;
     in property <int> var-picker-search-selected: 0;
     in property <int> var-picker-search-total: 0;
+    in property <int> var-picker-selected-count: 0;
     /// 鼠标左键按下状态（Rust 从 winit 回填），供单行输入框做拖选贴边滚动。
     in-out property <bool> mouse-left-pressed: false;
     /// 名称条完整名称浮层（窗口层绘制，避免被卡片裁切）。
@@ -402,6 +405,7 @@ export component MainWindow inherits Window {
     callback orphan-page-size-changed(size: int);
     callback orphan-page-toggle();
     callback orphan-search-toggle();
+    callback orphan-clear-selection();
     callback orphan-move-requested();
     callback orphan-move-closed();
     callback orphan-move-toggle(path: string);
@@ -419,6 +423,8 @@ export component MainWindow inherits Window {
     callback duplicate-page-size-changed(size: int);
     callback duplicate-page-toggle();
     callback duplicate-search-toggle();
+    callback duplicate-clear-selection();
+    callback duplicate-clear-path-filter();
     callback duplicate-invert();
     callback duplicate-sort-clicked(key: string);
     callback duplicate-path-filter-open-request();
@@ -492,6 +498,7 @@ export component MainWindow inherits Window {
     callback var-picker-page-size-changed(size: int);
     callback var-picker-page-toggle();
     callback var-picker-search-toggle();
+    callback var-picker-clear-selection();
 
     VerticalLayout {
         spacing: 0px;
@@ -1345,6 +1352,7 @@ export component MainWindow inherits Window {
         page-total: root.var-picker-page-total;
         search-checked: root.var-picker-search-selected;
         search-total: root.var-picker-search-total;
+        selected-count: root.var-picker-selected-count;
         closed => { root.var-picker-close(); }
         confirmed => { root.var-picker-confirm(); }
         tree-select(path, index) => { root.var-picker-tree-select(path, index); }
@@ -1356,6 +1364,7 @@ export component MainWindow inherits Window {
         page-size-changed(size) => { root.var-picker-page-size-changed(size); }
         page-toggle => { root.var-picker-page-toggle(); }
         search-toggle => { root.var-picker-search-toggle(); }
+        clear-selection => { root.var-picker-clear-selection(); }
         scroll-changed(y) => { root.var-picker-scroll-pos = y; }
     }
 
@@ -1432,6 +1441,7 @@ export component MainWindow inherits Window {
         scroll-target: root.orphan-scroll-target;
         mouse-pressed: root.mouse-left-pressed;
         selected-count: root.orphan-selected-count;
+        selected-size: root.orphan-selected-size;
         selected-names: root.orphan-selected-names;
         delete-failed-count: root.orphan-delete-failed-count;
         move-failed-count: root.orphan-move-failed-count;
@@ -1458,6 +1468,7 @@ export component MainWindow inherits Window {
         page-size-changed(size) => { root.orphan-page-size-changed(size); }
         page-toggle => { root.orphan-page-toggle(); }
         search-toggle => { root.orphan-search-toggle(); }
+        clear-selection => { root.orphan-clear-selection(); }
         move-requested => { root.orphan-move-requested(); }
         move-closed => { root.orphan-move-closed(); }
         move-toggle(path) => { root.orphan-move-toggle(path); }
@@ -1482,6 +1493,7 @@ export component MainWindow inherits Window {
         scroll-target: root.duplicate-scroll-target;
         mouse-pressed: root.mouse-left-pressed;
         selected-count: root.duplicate-selected-count;
+        selected-size: root.duplicate-selected-size;
         selected-names: root.duplicate-selected-names;
         delete-failed-count: root.duplicate-delete-failed-count;
         move-failed-count: root.duplicate-move-failed-count;
@@ -1517,6 +1529,8 @@ export component MainWindow inherits Window {
         page-size-changed(size) => { root.duplicate-page-size-changed(size); }
         page-toggle => { root.duplicate-page-toggle(); }
         search-toggle => { root.duplicate-search-toggle(); }
+        clear-selection => { root.duplicate-clear-selection(); }
+        clear-path-filter => { root.duplicate-clear-path-filter(); }
         invert => { root.duplicate-invert(); }
         sort-clicked(key) => { root.duplicate-sort-clicked(key); }
         path-filter-open-request => { root.duplicate-path-filter-open-request(); }

@@ -87,10 +87,20 @@ export component CheckToggle inherits Rectangle {
         alignment: start;
         cross-axis-alignment: center;
 
-        CheckBox {
-            state: root.state;
-            disabled: root.disabled;
-            toggled => { root.toggled(); }
+        Rectangle {
+            width: 15px;
+            height: 100%;
+            background: transparent;
+
+            CheckBox {
+                x: 0px;
+                y: 3px;
+                width: 15px;
+                height: 16px;
+                state: root.state;
+                disabled: root.disabled;
+                toggled => { root.toggled(); }
+            }
         }
 
         label := Text {

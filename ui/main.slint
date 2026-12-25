@@ -200,6 +200,31 @@ export component MainWindow inherits Window {
     private property <length> name-tip-aw: 0px;
     private property <length> name-tip-ah: 0px;
     private property <bool> name-tip-compact: false;
+    private property <string> path-tip-owner: "";
+    private property <string> path-tip-text: "";
+    private property <length> path-tip-ax: 0px;
+    private property <length> path-tip-ay: 0px;
+    private property <length> path-tip-aw: 0px;
+    private property <length> path-tip-ah: 0px;
+    private property <length> path-tip-anchor-scroll: 0px;
+    private property <length> path-tip-ay-now:
+        root.path-tip-ay + root.path-tip-anchor-scroll - root.cards-scroll-pos;
+    private property <length> path-tip-w: Math.min(
+        root.width - 16px,
+        path-tip-measure.preferred-width + 20px
+    );
+    private property <length> path-tip-h: path-tip-height-measure.preferred-height + 10px;
+    private property <length> path-tip-x: Math.max(
+        8px,
+        Math.min(
+            root.width - root.path-tip-w - 8px,
+            root.path-tip-ax + root.path-tip-aw / 2 - root.path-tip-w / 2
+        )
+    );
+    private property <length> path-tip-y:
+        root.path-tip-ay-now + root.path-tip-ah + 4px + root.path-tip-h <= root.height - 8px
+            ? root.path-tip-ay-now + root.path-tip-ah + 4px
+            : Math.max(56px, root.path-tip-ay-now - root.path-tip-h - 4px);
     private property <length> name-tip-w: Math.min(
         Math.max(
             name-tip-measure-text.preferred-width + 18px,
@@ -224,15 +249,27 @@ export component MainWindow inherits Window {
         if (root.page != 1) {
             root.name-tip-lines = [];
             root.name-tip-owner = "";
+            root.path-tip-text = "";
+            root.path-tip-owner = "";
         }
     }
     changed cards => {
         root.name-tip-lines = [];
         root.name-tip-owner = "";
+        root.path-tip-text = "";
+        root.path-tip-owner = "";
     }
     changed libraries => {
         root.name-tip-lines = [];
         root.name-tip-owner = "";
+        root.path-tip-text = "";
+        root.path-tip-owner = "";
+    }
+    changed search-active => {
+        if (!root.search-active) {
+            root.path-tip-text = "";
+            root.path-tip-owner = "";
+        }
     }
     /// 卡片列表当前纵向滚动偏移（正数向下），Rust 切换视图时读取。
     out property <length> cards-scroll-pos: 0px;
@@ -477,6 +514,8 @@ export component MainWindow inherits Window {
     public function clear-name-tip() {
         root.name-tip-lines = [];
         root.name-tip-owner = "";
+        root.path-tip-text = "";
+        root.path-tip-owner = "";
     }
 
     callback cover-click(index: int);
@@ -883,6 +922,26 @@ export component MainWindow inherits Window {
                                     check-disabled: root.preview-mode >= 2 && root.cards[i].preset;
                                     clicked => { root.card-click(i); }
                                     toggled => { root.card-toggle(i); }
+                                    path-hover(idx, x, y, w, h, show) => {
+                                        if (root.search-active && idx >= 0 && idx < root.cards.length) {
+                                            if (show && !root.cards[idx].preset && root.cards[idx].dir-path != "") {
+                                                root.path-tip-owner = root.cards[idx].key;
+                                                root.path-tip-text = root.cards[idx].dir-path;
+                                                root.path-tip-ax = x;
+                                                root.path-tip-ay = y;
+                                                root.path-tip-aw = w;
+                                                root.path-tip-ah = h;
+                                                root.path-tip-anchor-scroll = root.cards-scroll-pos;
+                                            } else if (root.path-tip-owner == root.cards[idx].key) {
+                                                root.path-tip-text = "";
+                                                root.path-tip-owner = "";
+                                            }
+                                        } else if (idx >= 0 && idx < root.cards.length
+                                            && root.path-tip-owner == root.cards[idx].key) {
+                                            root.path-tip-text = "";
+                                            root.path-tip-owner = "";
+                                        }
+                                    }
                                     name-hover(idx, x, y, w, h, show) => {
                                         if (idx >= 0 && idx < root.cards.length) {
                                             if (show) {
@@ -1262,6 +1321,48 @@ export component MainWindow inherits Window {
                 font-size: 12px;
                 vertical-alignment: center;
             }
+        }
+    }
+
+    // 搜索结果卡片悬停：显示所在库目录浮层。
+    path-tip-measure := Text {
+        visible: false;
+        text: root.path-tip-text;
+        font-size: 11px;
+        wrap: no-wrap;
+    }
+
+    path-tip-height-measure := Text {
+        visible: false;
+        width: root.path-tip-w - 20px;
+        text: root.path-tip-text;
+        font-size: 11px;
+        wrap: char-wrap;
+    }
+
+    if (root.page == 1 && root.search-active && root.path-tip-text != "") : Rectangle {
+        x: root.path-tip-x;
+        y: root.path-tip-y;
+        width: root.path-tip-w;
+        height: root.path-tip-h;
+        border-radius: 4px;
+        border-width: 1px;
+        border-color: Theme.card-border;
+        background: Theme.card-bg;
+        drop-shadow-blur: 12px;
+        drop-shadow-color: #00000066;
+        drop-shadow-offset-y: 3px;
+        z: 119;
+
+        path-tip-body := Text {
+            x: 10px;
+            y: 5px;
+            width: parent.width - 20px;
+            text: root.path-tip-text;
+            color: Theme.text-dim;
+            font-size: 11px;
+            wrap: char-wrap;
+            height: self.preferred-height;
         }
     }
 

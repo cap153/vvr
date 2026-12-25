@@ -68,12 +68,46 @@ export component VarPicker inherits Rectangle {
         Math.min(root.tip-ay, root.height - root.tip-h - 8px)
     );
 
+    private property <string> path-tip-owner: "";
+    private property <string> path-tip-text: "";
+    private property <length> path-tip-ax: 0px;
+    private property <length> path-tip-ay: 0px;
+    private property <length> path-tip-aw: 0px;
+    private property <length> path-tip-ah: 0px;
+    private property <length> path-tip-anchor-scroll: 0px;
+    private property <length> path-tip-ay-now:
+        root.path-tip-ay + root.path-tip-anchor-scroll + picker-scroll.content-y;
+    private property <length> path-tip-w: Math.min(
+        root.width - 16px,
+        path-tip-measure.preferred-width + 20px
+    );
+    private property <length> path-tip-h: path-tip-height-measure.preferred-height + 10px;
+    private property <length> path-tip-x: Math.max(
+        8px,
+        Math.min(
+            root.width - root.path-tip-w - 8px,
+            root.path-tip-ax + root.path-tip-aw / 2 - root.path-tip-w / 2
+        )
+    );
+    private property <length> path-tip-y:
+        root.path-tip-ay-now + root.path-tip-ah + 4px + root.path-tip-h <= root.height - 8px
+            ? root.path-tip-ay-now + root.path-tip-ah + 4px
+            : Math.max(56px, root.path-tip-ay-now - root.path-tip-h - 4px);
+
     function clear-tip() {
         root.tip-lines = [];
         root.tip-owner = "";
+        root.path-tip-text = "";
+        root.path-tip-owner = "";
     }
 
     changed cards => { root.clear-tip(); }
+    changed search-active => {
+        if (!root.search-active) {
+            root.path-tip-text = "";
+            root.path-tip-owner = "";
+        }
+    }
 
     visible: root.open;
     background: rgba(0, 0, 0, 0.55);
@@ -256,6 +290,22 @@ export component VarPicker inherits Rectangle {
                                 show-meta: true;
                                 clicked => { root.card-toggle(i); }
                                 toggled => { root.card-toggle(i); }
+                                path-hover(idx, x, y, w, h, show) => {
+                                    if (root.search-active && idx >= 0 && idx < root.cards.length) {
+                                        if (show && !root.cards[idx].preset && root.cards[idx].dir-path != "") {
+                                            root.path-tip-owner = root.cards[idx].key;
+                                            root.path-tip-text = root.cards[idx].dir-path;
+                                            root.path-tip-ax = x;
+                                            root.path-tip-ay = y;
+                                            root.path-tip-aw = w;
+                                            root.path-tip-ah = h;
+                                            root.path-tip-anchor-scroll = -picker-scroll.content-y;
+                                        } else if (root.path-tip-owner == root.cards[idx].key) {
+                                            root.path-tip-text = "";
+                                            root.path-tip-owner = "";
+                                        }
+                                    }
+                                }
                                 name-hover(idx, x, y, w, h, show) => {
                                     if (idx >= 0 && idx < root.cards.length) {
                                         if (show) {
@@ -358,6 +408,47 @@ export component VarPicker inherits Rectangle {
                 font-size: 12px;
                 vertical-alignment: center;
             }
+        }
+    }
+
+    path-tip-measure := Text {
+        visible: false;
+        text: root.path-tip-text;
+        font-size: 11px;
+        wrap: no-wrap;
+    }
+
+    path-tip-height-measure := Text {
+        visible: false;
+        width: root.path-tip-w - 20px;
+        text: root.path-tip-text;
+        font-size: 11px;
+        wrap: char-wrap;
+    }
+
+    if (root.open && root.search-active && root.path-tip-text != "") : Rectangle {
+        x: root.path-tip-x;
+        y: root.path-tip-y;
+        width: root.path-tip-w;
+        height: root.path-tip-h;
+        border-radius: 4px;
+        border-width: 1px;
+        border-color: Theme.card-border;
+        background: Theme.card-bg;
+        drop-shadow-blur: 12px;
+        drop-shadow-color: #00000066;
+        drop-shadow-offset-y: 3px;
+        z: 119;
+
+        path-tip-body := Text {
+            x: 10px;
+            y: 5px;
+            width: parent.width - 20px;
+            text: root.path-tip-text;
+            color: Theme.text-dim;
+            font-size: 11px;
+            wrap: char-wrap;
+            height: self.preferred-height;
         }
     }
 }

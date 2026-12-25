@@ -4328,6 +4328,7 @@ impl App {
                     creator: p.creator.clone().into(),
                     name: p.package.clone().into(),
                     version: version_text(&p.version).into(),
+                    dir_path: card_dir_display(&st.libs, &p.path).into(),
                     kind: p.kind.index(),
                     badge_color: slint::Color::from_rgb_u8(r, g, b),
                     selected: st.orphan.selection.contains(&p.path),
@@ -8860,6 +8861,7 @@ impl App {
                 creator: p.creator.clone().into(),
                 name: p.package.clone().into(),
                 version: version_text(&p.version).into(),
+                dir_path: card_dir_display(&st.libs, &p.path).into(),
                 kind: p.kind.index(),
                 badge_color: slint::Color::from_rgb_u8(r, g, b),
                 selected: vars_for_mode(&st, mode).contains(&p.path),
@@ -8996,6 +8998,7 @@ impl App {
                 creator: "".into(),
                 name: p.name.clone().into(),
                 version: "".into(),
+                dir_path: "".into(),
                 kind: 0,
                 badge_color: slint::Color::from_rgb_u8(r, g, b),
                 selected: presets_for_mode(&st, mode).contains(&p.vap),
@@ -9241,6 +9244,7 @@ impl App {
                         creator: "".into(),
                         name: item.name.clone().into(),
                         version: "".into(),
+                        dir_path: "".into(),
                         kind: 0,
                         badge_color: slint::Color::from_rgb_u8(r, g, b),
                         selected: presets_for_mode(&st, mode).contains(&item.vap),
@@ -9311,6 +9315,7 @@ impl App {
                         creator: p.creator.clone().into(),
                         name: p.package.clone().into(),
                         version: version_text(&p.version).into(),
+                        dir_path: card_dir_display(&st.libs, &p.path).into(),
                         kind: p.kind.index(),
                         badge_color: slint::Color::from_rgb_u8(r, g, b),
                         selected: vars_for_mode(&st, mode).contains(&p.path),
@@ -11261,6 +11266,7 @@ impl App {
                     creator: p.creator.clone().into(),
                     name: p.package.clone().into(),
                     version: version_text(&p.version).into(),
+                    dir_path: card_dir_display(&st.libs, &p.path).into(),
                     kind: p.kind.index(),
                     badge_color: slint::Color::from_rgb_u8(r, g, b),
                     selected: st.var_picker.selection.contains(&p.path),
@@ -14486,6 +14492,34 @@ fn orphan_tree_library_root(st: &State, mut index: usize) -> Option<usize> {
     }
 }
 
+fn card_dir_display(libs: &[Library], path: &Path) -> String {
+    let parent = path.parent().unwrap_or(Path::new(""));
+    let best = libs
+        .iter()
+        .filter(|lib| !lib.path.as_os_str().is_empty() && under(parent, &lib.path))
+        .max_by_key(|lib| lib.path.components().count());
+    match best {
+        Some(lib) => {
+            let rel = strip_prefix_ci(parent, &lib.path)
+                .map(|rel| {
+                    rel.components()
+                        .map(|c| c.as_os_str().to_string_lossy().to_string())
+                        .collect::<Vec<_>>()
+                        .join("/")
+                })
+                .unwrap_or_default();
+            if rel.is_empty() {
+                lib.name.clone()
+            } else {
+                format!("{}/{}", lib.name, rel)
+            }
+        }
+        None => parent
+            .to_string_lossy()
+            .replace('\\', "/"),
+    }
+}
+
 fn library_index_for_path(libs: &[Library], path: &Path) -> Option<usize> {
     let key = path_key(path);
     libs.iter()
@@ -15766,6 +15800,7 @@ mod tests {
                 creator: "C".into(),
                 name: format!("Pack{i}").into(),
                 version: "v1".into(),
+                dir_path: "".into(),
                 kind: 5,
                 badge_color: slint::Color::from_rgb_u8(0, 0, 0),
                 selected: false,
@@ -15836,6 +15871,7 @@ mod tests {
             creator: "FRK".into(),
             name: "Snow".into(),
             version: "v1".into(),
+            dir_path: "".into(),
             kind: 5,
             badge_color: slint::Color::from_rgb_u8(0, 0, 0),
             selected: false,

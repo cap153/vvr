@@ -22,6 +22,7 @@ export component VarCardView inherits Rectangle {
     callback toggled();
     /// 悬停名称条：index 用于窗口层取该卡片的浮层内容。
     callback name-hover(index: int, x: length, y: length, w: length, h: length, show: bool);
+    callback path-hover(index: int, x: length, y: length, w: length, h: length, show: bool);
 
     border-radius: 6px;
     background: root.hover ? Theme.card-bg-hover : Theme.card-bg;
@@ -34,6 +35,17 @@ export component VarCardView inherits Rectangle {
         ? Theme.accent.transparentize(0.68)
         : (root.hover ? #00000080 : #00000030);
     drop-shadow-offset-y: root.hover ? 4px : 2px;
+
+    changed hover => {
+        root.path-hover(
+            root.card-index,
+            root.absolute-position.x,
+            root.absolute-position.y,
+            root.width,
+            root.height,
+            root.hover && !root.card.preset && root.card.dir-path != ""
+        );
+    }
 
     // 内部裁切容器：隔离图片与圆角边框，保证外层投影和圆角边缘都干净利落。
     Rectangle {

@@ -348,6 +348,8 @@ struct State {
     rule_drag: Option<RuleDrag>,
     /// 规则分组标题拖动（只在拖动期间有值）。
     rule_group_drag: Option<RuleGroupDrag>,
+    /// 库根节点拖动（只在拖动期间有值）。
+    library_drag: Option<RuleGroupDrag>,
     /// 拖完松手后的那次 clicked 要丢掉，否则会顺带切换展开状态。
     suppress_tree_click: Option<Instant>,
     /// 拖动期间模型被要求重建时先记下来，拖完再补一次。
@@ -1065,6 +1067,7 @@ pub fn run() {
             tree_drag: None,
             rule_drag: None,
             rule_group_drag: None,
+            library_drag: None,
             suppress_tree_click: None,
             tree_dirty: false,
             settings: cfg,
@@ -8427,6 +8430,7 @@ impl App {
         if st_ref.tree_drag.is_some()
             || st_ref.rule_drag.is_some()
             || st_ref.rule_group_drag.is_some()
+            || st_ref.library_drag.is_some()
         {
             drop(st_ref);
             self.st.borrow_mut().tree_dirty = true;
@@ -11323,18 +11327,30 @@ impl App {
             return;
         };
         let pointer_y = row_top + y_in_row;
-        let (is_rule, is_rule_group) = self
+        let (is_rule, is_rule_group, is_library_root) = self
             .st
             .borrow()
             .tree
             .row_data(index)
-            .map_or((false, false), |row| (row.rule, row.rule_group));
+            .map_or((false, false, false), |row| {
+                let is_root = row.depth == 0
+                    && row.path != ALL_LIBS
+                    && !row.header
+                    && !row.preset
+                    && !row.rule
+                    && !row.rule_group;
+                (row.rule, row.rule_group, is_root)
+            });
         if is_rule {
             self.tree_rule_pointer(index, phase, pointer_y, &metrics, gap);
             return;
         }
         if is_rule_group {
             self.tree_rule_group_pointer(index, phase, pointer_y, &metrics, gap);
+            return;
+        }
+        if is_library_root {
+            self.tree_library_pointer(index, phase, pointer_y, &metrics, gap);
             return;
         }
 
@@ -11536,6 +11552,196 @@ impl App {
         }
     }
 
+    fn tree_library_pointer(
+        self: &Rc<Self>,
+        index: usize,
+        phase: i32,
+        pointer_y: f32,
+        metrics: &[(f32, f32)],
+        gap: f32,
+    ) {
+        match phase {
+            0 => {
+                let follow;
+                {
+                    let mut st = self.st.borrow_mut();
+                    let Some(row) = st.tree.row_data(index) else {
+                        return;
+                    };
+                    if row.depth != 0
+                        || row.path == ALL_LIBS
+                        || row.header
+                        || row.preset
+                        || row.rule
+                        || row.rule_group
+                    {
+                        return;
+                    }
+                    let n = st.tree.row_count();
+                    let Some(header) = (0..n).find(|i| {
+                        st.tree
+                            .row_data(*i)
+                            .is_some_and(|row| row.header && row.path == "header:libs")
+                    }) else {
+                        return;
+                    };
+                    let section_end = (header + 1..n)
+                        .find(|i| st.tree.row_data(*i).is_some_and(|row| row.header))
+                        .unwrap_or(n);
+                    let members: Vec<usize> = (header + 1..section_end)
+                        .filter(|i| {
+                            st.tree.row_data(*i).is_some_and(|row| {
+                                row.depth == 0
+                                    && row.path != ALL_LIBS
+                                    && !row.header
+                                    && !row.preset
+                                    && !row.rule
+                                    && !row.rule_group
+                            })
+                        })
+                        .collect();
+                    if members.len() < 2 || !members.contains(&index) {
+                        return;
+                    }
+                    let tops = members.iter().map(|i| metrics[*i].0).collect();
+                    let mut marks = vec![false; n];
+                    for (j, mark) in marks.iter_mut().enumerate().take(section_end).skip(index + 1) {
+                        let Some(r) = st.tree.row_data(j) else {
+                            break;
+                        };
+                        if r.depth == 0 && r.path != ALL_LIBS {
+                            break;
+                        }
+                        *mark = true;
+                    }
+                    st.tree_drag = None;
+                    st.rule_drag = None;
+                    st.rule_group_drag = None;
+                    st.library_drag = Some(RuleGroupDrag {
+                        from: index,
+                        members,
+                        tops,
+                        section_end,
+                        start_y: pointer_y,
+                        moved: false,
+                    });
+                    follow = marks;
+                }
+                self.ui
+                    .set_tree_row_follow(ModelRc::from(Rc::new(VecModel::from(follow))));
+            }
+            1 => {
+                let visual;
+                {
+                    let mut st = self.st.borrow_mut();
+                    let Some(mut drag) = st.library_drag.take() else {
+                        return;
+                    };
+                    drag.moved = drag.moved || (pointer_y - drag.start_y).abs() > DRAG_THRESHOLD;
+                    visual = drag.moved.then(|| {
+                        st.suppress_tree_click = Some(Instant::now());
+                        let from_pos = drag
+                            .members
+                            .iter()
+                            .position(|i| *i == drag.from)
+                            .unwrap_or(0);
+                        let slot = rule_group_drop_slot(
+                            metrics,
+                            &drag.members,
+                            drag.from,
+                            pointer_y,
+                            drag.section_end,
+                            gap,
+                        );
+                        let mut slides = tree_group_slides(
+                            metrics,
+                            &drag.members,
+                            &drag.tops,
+                            from_pos,
+                            slot,
+                            drag.section_end,
+                            gap,
+                        );
+                        slides.resize(metrics.len(), 0.0);
+                        (drag.from as i32, pointer_y - drag.start_y, slides)
+                    });
+                    st.library_drag = Some(drag);
+                }
+                if let Some((row, dy, slides)) = visual {
+                    self.ui.set_tree_drag_row(row);
+                    self.ui.set_tree_drag_dy(dy);
+                    self.ui
+                        .set_tree_row_slides(ModelRc::from(Rc::new(VecModel::from(slides))));
+                }
+            }
+            2 => {
+                let finish;
+                {
+                    let mut st = self.st.borrow_mut();
+                    let drag = st.library_drag.take();
+                    finish = drag.and_then(|drag| {
+                        if !drag.moved {
+                            return None;
+                        }
+                        st.suppress_tree_click = Some(Instant::now());
+                        let slot = rule_group_drop_slot(
+                            metrics,
+                            &drag.members,
+                            drag.from,
+                            pointer_y,
+                            drag.section_end,
+                            gap,
+                        );
+                        Some((drag.from, slot))
+                    });
+                }
+                self.clear_tree_drag_visuals();
+                if let Some((from, slot)) = finish {
+                    self.apply_library_order(from, slot);
+                }
+                self.rebuild_tree_if_dirty();
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_library_order(self: &Rc<Self>, from_row: usize, slot: usize) {
+        let changed;
+        {
+            let mut st = self.st.borrow_mut();
+            let Some(row) = st.tree.row_data(from_row) else {
+                return;
+            };
+            let key = path_key(Path::new(row.path.as_str()));
+            let Some(from_pos) = st
+                .libs
+                .iter()
+                .position(|lib| path_key(&lib.path) == key)
+            else {
+                return;
+            };
+            let mut order: Vec<usize> = (0..st.libs.len()).collect();
+            order.remove(from_pos);
+            let slot = slot.min(order.len());
+            order.insert(slot, from_pos);
+            changed = order.iter().enumerate().any(|(i, &p)| i != p);
+            if changed {
+                let old_libs = st.libs.clone();
+                st.libs = order.iter().map(|&i| old_libs[i].clone()).collect();
+                library::save(&st.libs);
+                st.selected_lib = if st.selected_dir.as_os_str().is_empty() {
+                    None
+                } else {
+                    library_index_for_path(&st.libs, &st.selected_dir)
+                };
+            }
+        }
+        if changed {
+            self.rebuild_tree();
+            self.rebuild_libraries();
+        }
+    }
+
     fn tree_rule_group_pointer(
         self: &Rc<Self>,
         index: usize,
@@ -11699,6 +11905,7 @@ impl App {
             st.tree_drag = None;
             st.rule_drag = None;
             st.rule_group_drag = None;
+            st.library_drag = None;
         }
         self.clear_tree_drag_visuals();
         self.rebuild_tree_if_dirty();

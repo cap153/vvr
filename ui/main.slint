@@ -15,6 +15,7 @@ import { VarPicker } from "var_picker.slint";
 import { AboutDialog } from "about_dialog.slint";
 import { CompleteDialog } from "complete_dialog.slint";
 import { OrphanDialog } from "orphan_dialog.slint";
+import { PathTip } from "path_tip.slint";
 import { DuplicateDialog } from "duplicate_dialog.slint";
 
 export component MainWindow inherits Window {
@@ -209,22 +210,6 @@ export component MainWindow inherits Window {
     private property <length> path-tip-anchor-scroll: 0px;
     private property <length> path-tip-ay-now:
         root.path-tip-ay + root.path-tip-anchor-scroll - root.cards-scroll-pos;
-    private property <length> path-tip-w: Math.min(
-        root.width - 16px,
-        path-tip-measure.preferred-width + 20px
-    );
-    private property <length> path-tip-h: path-tip-height-measure.preferred-height + 10px;
-    private property <length> path-tip-x: Math.max(
-        8px,
-        Math.min(
-            root.width - root.path-tip-w - 8px,
-            root.path-tip-ax + root.path-tip-aw / 2 - root.path-tip-w / 2
-        )
-    );
-    private property <length> path-tip-y:
-        root.path-tip-ay-now + root.path-tip-ah + 4px + root.path-tip-h <= root.height - 8px
-            ? root.path-tip-ay-now + root.path-tip-ah + 4px
-            : Math.max(56px, root.path-tip-ay-now - root.path-tip-h - 4px);
     private property <length> name-tip-w: Math.min(
         Math.max(
             name-tip-measure-text.preferred-width + 18px,
@@ -509,6 +494,7 @@ export component MainWindow inherits Window {
     callback group-edit-name-changed(text: string);
     callback group-edit-save();
     callback group-edit-cancel();
+    callback group-edit-delete();
 
     /// 卡片模型要重建时由 Rust 调用，避免悬停浮层停在旧内容上。
     public function clear-name-tip() {
@@ -1325,45 +1311,15 @@ export component MainWindow inherits Window {
     }
 
     // 搜索结果卡片悬停：显示所在库目录浮层。
-    path-tip-measure := Text {
-        visible: false;
+    if (root.page == 1 && root.search-active && root.path-tip-text != "") : PathTip {
         text: root.path-tip-text;
-        font-size: 11px;
-        wrap: no-wrap;
-    }
-
-    path-tip-height-measure := Text {
-        visible: false;
-        width: root.path-tip-w - 20px;
-        text: root.path-tip-text;
-        font-size: 11px;
-        wrap: char-wrap;
-    }
-
-    if (root.page == 1 && root.search-active && root.path-tip-text != "") : Rectangle {
-        x: root.path-tip-x;
-        y: root.path-tip-y;
-        width: root.path-tip-w;
-        height: root.path-tip-h;
-        border-radius: 4px;
-        border-width: 1px;
-        border-color: Theme.card-border;
-        background: Theme.card-bg;
-        drop-shadow-blur: 12px;
-        drop-shadow-color: #00000066;
-        drop-shadow-offset-y: 3px;
+        page-w: root.width;
+        page-h: root.height;
+        center-x: root.path-tip-ax + root.path-tip-aw / 2;
+        anchor-bottom: root.path-tip-ay-now + root.path-tip-ah + 4px;
+        anchor-top: root.path-tip-ay-now - 4px;
+        top-margin: 56px;
         z: 119;
-
-        path-tip-body := Text {
-            x: 10px;
-            y: 5px;
-            width: parent.width - 20px;
-            text: root.path-tip-text;
-            color: Theme.text-dim;
-            font-size: 11px;
-            wrap: char-wrap;
-            height: self.preferred-height;
-        }
     }
 
     // ── 弹窗 ───────────────────────────────────────────────────
@@ -1407,6 +1363,7 @@ export component MainWindow inherits Window {
     }
 
     if (root.delete-open) : DeleteDialog {
+        z: 200;
         kind: root.delete-kind;
         target: root.delete-target;
         confirm => { root.confirm-delete(); }
@@ -1420,6 +1377,7 @@ export component MainWindow inherits Window {
         name-changed(text) => { root.group-edit-name-changed(text); }
         confirm => { root.group-edit-save(); }
         cancel => { root.group-edit-cancel(); }
+        delete-group => { root.group-edit-delete(); }
     }
 
     if (root.proxy-edit-open) : ProxyDialog {

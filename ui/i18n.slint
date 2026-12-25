@@ -163,6 +163,10 @@ export global I18n {
     out property <string> group_rename_hint: zh ? "输入新的分组名称" : "Enter a new group name";
     out property <string> group_err_name: zh ? "请输入分组名称" : "Enter a group name";
     out property <string> group_err_dup: zh ? "已有同名分组" : "That group already exists";
+    out property <string> delete_group_title: zh ? "删除分组" : "Delete group";
+    out property <string> delete_group_note: zh
+        ? "只会删除这个分组，组内规则会保留并变为无分组。"
+        : "Only the group is removed. Its rules are kept and become ungrouped.";
     out property <string> rule_type_title: zh ? "规则类型说明" : "Rule types";
     out property <string> rule_type_name_line: zh
         ? "名称规则：自动选择所有名称中包含 [你输入的文本] 的 .var 包"

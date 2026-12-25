@@ -41,6 +41,7 @@ enum DialogKind {
     EditGame(usize),
     DeleteGame(usize),
     DeleteRule(u64),
+    DeleteGroup,
     AddProxy,
     EditProxy(usize),
     DeleteProxy(usize),
@@ -1700,6 +1701,9 @@ impl App {
 
         let a = self.clone();
         self.ui.on_group_edit_cancel(move || a.cancel_group_edit());
+
+        let a = self.clone();
+        self.ui.on_group_edit_delete(move || a.delete_group_dialog());
 
         let a = self.clone();
         self.ui.on_browse_path(move || a.browse_path());
@@ -10228,6 +10232,23 @@ impl App {
         self.ui.set_group_edit_error(0);
     }
 
+    fn delete_group_dialog(self: &Rc<Self>) {
+        let group = {
+            let st = self.st.borrow();
+            let Some(group) = st.group_edit.clone() else {
+                return;
+            };
+            if group.trim().is_empty() {
+                return;
+            }
+            group
+        };
+        self.st.borrow_mut().dialog = DialogKind::DeleteGroup;
+        self.ui.set_delete_kind(4);
+        self.ui.set_delete_target(group.into());
+        self.ui.set_delete_open(true);
+    }
+
     /// 规则行编辑按钮：打开编辑弹窗。
     fn edit_rule_at(self: &Rc<Self>, index: usize) {
         let id = {
@@ -12809,6 +12830,57 @@ impl App {
             }
             self.ui.set_delete_open(false);
             self.cancel_rule();
+            self.rebuild_tree();
+            if refresh {
+                if self.st.borrow().page == 1 {
+                    self.rebuild_cards();
+                } else {
+                    self.st.borrow_mut().cards_dirty = true;
+                }
+            }
+            return;
+        }
+
+        if let DialogKind::DeleteGroup = kind {
+            let refresh;
+            {
+                let mut st = self.st.borrow_mut();
+                let group = st
+                    .group_edit
+                    .clone()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                let mut removed_group = false;
+                for rule in &mut st.settings.rules {
+                    if rule.group.trim() == group {
+                        rule.group.clear();
+                        removed_group = true;
+                    }
+                }
+                if removed_group {
+                    prune_rule_groups(&mut st.settings);
+                    settings::save(&st.settings);
+                }
+                let mut refresh_any = false;
+                if st.active_rule_group.as_deref() == Some(group.as_str()) {
+                    st.active_rule_group = None;
+                    refresh_any = true;
+                } else if st.active_rule_group.as_deref() == Some(ALL_RULE_GROUP) {
+                    refresh_any = true;
+                }
+                if refresh_any {
+                    st.card_page = 0;
+                    st.search_return_page = None;
+                    remember_nav(&mut st);
+                }
+                st.group_edit = None;
+                st.dialog = DialogKind::None;
+                refresh = refresh_any;
+            }
+            self.ui.set_delete_open(false);
+            self.ui.set_group_edit_open(false);
+            self.ui.set_group_edit_error(0);
             self.rebuild_tree();
             if refresh {
                 if self.st.borrow().page == 1 {

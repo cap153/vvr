@@ -6,6 +6,7 @@ import { CheckToggle, TreeRowView } from "tree_row.slint";
 import { VarCardView } from "var_card.slint";
 import { Pagination } from "pagination.slint";
 import { SearchBox } from "search_box.slint";
+import { PathTip } from "path_tip.slint";
 
 export component VarPicker inherits Rectangle {
     in property <bool> open: false;
@@ -77,23 +78,6 @@ export component VarPicker inherits Rectangle {
     private property <length> path-tip-anchor-scroll: 0px;
     private property <length> path-tip-ay-now:
         root.path-tip-ay + root.path-tip-anchor-scroll + picker-scroll.content-y;
-    private property <length> path-tip-w: Math.min(
-        root.width - 16px,
-        path-tip-measure.preferred-width + 20px
-    );
-    private property <length> path-tip-h: path-tip-height-measure.preferred-height + 10px;
-    private property <length> path-tip-x: Math.max(
-        8px,
-        Math.min(
-            root.width - root.path-tip-w - 8px,
-            root.path-tip-ax + root.path-tip-aw / 2 - root.path-tip-w / 2
-        )
-    );
-    private property <length> path-tip-y:
-        root.path-tip-ay-now + root.path-tip-ah + 4px + root.path-tip-h <= root.height - 8px
-            ? root.path-tip-ay-now + root.path-tip-ah + 4px
-            : Math.max(56px, root.path-tip-ay-now - root.path-tip-h - 4px);
-
     function clear-tip() {
         root.tip-lines = [];
         root.tip-owner = "";
@@ -411,44 +395,15 @@ export component VarPicker inherits Rectangle {
         }
     }
 
-    path-tip-measure := Text {
-        visible: false;
+    if (root.open && root.search-active && root.path-tip-text != "") : PathTip {
         text: root.path-tip-text;
-        font-size: 11px;
-        wrap: no-wrap;
-    }
-
-    path-tip-height-measure := Text {
-        visible: false;
-        width: root.path-tip-w - 20px;
-        text: root.path-tip-text;
-        font-size: 11px;
-        wrap: char-wrap;
-    }
-
-    if (root.open && root.search-active && root.path-tip-text != "") : Rectangle {
-        x: root.path-tip-x;
-        y: root.path-tip-y;
-        width: root.path-tip-w;
-        height: root.path-tip-h;
-        border-radius: 4px;
-        border-width: 1px;
-        border-color: Theme.card-border;
-        background: Theme.card-bg;
-        drop-shadow-blur: 12px;
-        drop-shadow-color: #00000066;
-        drop-shadow-offset-y: 3px;
+        page-w: root.width;
+        page-h: root.height;
+        center-x: root.path-tip-ax + root.path-tip-aw / 2;
+        anchor-bottom: root.path-tip-ay-now + root.path-tip-ah + 4px;
+        anchor-top: root.path-tip-ay-now - 4px;
+        top-margin: 56px;
         z: 119;
-
-        path-tip-body := Text {
-            x: 10px;
-            y: 5px;
-            width: parent.width - 20px;
-            text: root.path-tip-text;
-            color: Theme.text-dim;
-            font-size: 11px;
-            wrap: char-wrap;
-            height: self.preferred-height;
-        }
     }
+
 }

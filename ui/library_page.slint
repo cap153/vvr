@@ -1,5 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme, LibraryRow } from "theme.slint";
+import { PathTip } from "path_tip.slint";
 import { I18n } from "i18n.slint";
 
 component CardIconButton inherits Rectangle {
@@ -837,39 +838,16 @@ export component LibraryPage inherits Rectangle {
         }
     }
 
-    if (root.launch-tip != "") : Rectangle {
-        property <length> box-w: min(root.width - 8px,
-            launch-tip-measure.preferred-width + 20px);
-
-        x: max(4px, min(root.launch-tip-x - self.box-w / 2, root.width - self.box-w - 4px));
-        y: max(2px, root.height - 48px - 8px - self.height);
-        width: self.box-w;
-        height: launch-tip-body.preferred-height + 10px;
+    if (root.launch-tip != "") : PathTip {
+        text: root.launch-tip;
+        page-w: root.width;
+        page-h: root.height;
+        center-x: root.launch-tip-x;
+        anchor-bottom: root.height - 48px - 4px;
+        anchor-top: 0px;
+        top-margin: 2px;
+        always-above: true;
         z: 100;
-        border-radius: 6px;
-        background: Theme.card-bg;
-        border-width: 1px;
-        border-color: Theme.card-border;
-        drop-shadow-blur: 12px;
-        drop-shadow-color: #00000070;
-        drop-shadow-offset-y: 3px;
-
-        launch-tip-measure := Text {
-            visible: false;
-            text: root.launch-tip;
-            font-size: 11px;
-            wrap: no-wrap;
-        }
-
-        launch-tip-body := Text {
-            x: 10px;
-            y: 5px;
-            width: parent.width - 20px;
-            text: root.launch-tip;
-            color: Theme.text-dim;
-            font-size: 11px;
-            wrap: char-wrap;
-            height: self.preferred-height;
-        }
     }
+
 }

@@ -1,0 +1,52 @@
+import { Theme } from "theme.slint";
+
+export component PathTip inherits Rectangle {
+    in property <string> text: "";
+    in property <length> page-w: 1000px;
+    in property <length> page-h: 800px;
+    in property <length> center-x: 0px;
+    in property <length> anchor-bottom: 0px;
+    in property <length> anchor-top: 0px;
+    in property <length> top-margin: 56px;
+    in property <bool> always-above: false;
+
+    private property <length> box-w: min(
+        root.page-w - 16px,
+        measure.preferred-width + 20px
+    );
+    private property <length> box-h: body.preferred-height + 10px;
+
+    x: max(8px, min(root.page-w - root.box-w - 8px, root.center-x - root.box-w / 2));
+    y: root.always-above
+        ? max(root.top-margin, root.anchor-bottom - root.box-h)
+        : (root.anchor-bottom + root.box-h <= root.page-h - 8px
+            ? root.anchor-bottom
+            : max(root.top-margin, root.anchor-top - root.box-h));
+    width: root.box-w;
+    height: root.box-h;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: Theme.card-border;
+    background: Theme.card-bg;
+    drop-shadow-blur: 12px;
+    drop-shadow-color: #00000066;
+    drop-shadow-offset-y: 3px;
+
+    measure := Text {
+        visible: false;
+        text: root.text;
+        font-size: 11px;
+        wrap: no-wrap;
+    }
+
+    body := Text {
+        x: 10px;
+        y: 5px;
+        width: parent.width - 20px;
+        text: root.text;
+        color: Theme.text-dim;
+        font-size: 11px;
+        wrap: char-wrap;
+        height: self.preferred-height;
+    }
+}

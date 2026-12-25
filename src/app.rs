@@ -111,6 +111,8 @@ struct DuplicateState {
     path_filter: HashMap<String, PathBuf>,
     filter_open: bool,
     filter_paths: Vec<PathBuf>,
+    scroll_memo: HashMap<(String, usize), f32>,
+    page_memo: HashMap<String, usize>,
     moving: bool,
     move_rx: Option<Receiver<OrphanMoveResult>>,
     move_open: bool,
@@ -141,6 +143,8 @@ struct OrphanState {
     paths: Vec<PathBuf>,
     preset_deps: Vec<String>,
     preset_root: Option<PathBuf>,
+    scroll_memo: HashMap<(String, usize), f32>,
+    page_memo: HashMap<String, usize>,
     moving: bool,
     move_rx: Option<Receiver<OrphanMoveResult>>,
     move_open: bool,
@@ -3719,6 +3723,48 @@ impl App {
         self.ui.set_orphan_selected_size(selected_size.into());
     }
 
+    fn save_orphan_scroll(&self) {
+        let key_page = {
+            let st = self.st.borrow();
+            if !st.orphan.open {
+                return;
+            }
+            (orphan_view_key(&st.orphan), st.orphan.page)
+        };
+        let y = self.ui.get_orphan_scroll_pos().max(0.0);
+        self.st.borrow_mut().orphan.scroll_memo.insert(key_page, y);
+    }
+
+    fn save_orphan_page(&self) {
+        let key_page = {
+            let st = self.st.borrow();
+            if !st.orphan.open {
+                return;
+            }
+            (orphan_view_key(&st.orphan), st.orphan.page)
+        };
+        self.st.borrow_mut().orphan.page_memo.insert(key_page.0, key_page.1);
+    }
+
+    fn restore_orphan_scroll(&self) {
+        let y = {
+            let st = self.st.borrow();
+            if !st.orphan.open {
+                0.0
+            } else {
+                st.orphan
+                    .scroll_memo
+                    .get(&(orphan_view_key(&st.orphan), st.orphan.page))
+                    .copied()
+                    .unwrap_or(0.0)
+            }
+        };
+        self.ui.set_orphan_scroll_target(y);
+        self.ui.set_orphan_scroll_pos(y);
+        let token = self.ui.get_orphan_scroll_token().wrapping_add(1);
+        self.ui.set_orphan_scroll_token(token);
+    }
+
     fn orphan_tree_toggle_expand(self: &Rc<Self>, path: String) {
         {
             let mut st = self.st.borrow_mut();
@@ -3747,17 +3793,20 @@ impl App {
             }
             selected_lib
         };
+        self.save_orphan_scroll();
+        self.save_orphan_page();
         {
             let mut st = self.st.borrow_mut();
             st.orphan.selected_dir = dir;
             st.orphan.selected_lib = selected_lib;
             st.orphan.search.clear();
-            st.orphan.page = 0;
+            let key = orphan_view_key(&st.orphan);
+            st.orphan.page = st.orphan.page_memo.get(&key).copied().unwrap_or(0);
         }
         self.ui.set_orphan_search_text("".into());
         self.rebuild_orphan_tree();
         self.rebuild_orphan_cards();
-        self.reset_orphan_scroll();
+        self.restore_orphan_scroll();
     }
 
     fn orphan_clear_selection(self: &Rc<Self>) {
@@ -4067,13 +4116,14 @@ impl App {
                 return;
             }
         }
+        self.save_orphan_scroll();
         {
             let mut st = self.st.borrow_mut();
             st.orphan.search = text;
             st.orphan.page = 0;
         }
         self.rebuild_orphan_cards();
-        self.reset_orphan_scroll();
+        self.restore_orphan_scroll();
     }
 
     fn orphan_page_selected(self: &Rc<Self>, page: i32) {
@@ -4087,9 +4137,10 @@ impl App {
             }
             next
         };
+        self.save_orphan_scroll();
         self.st.borrow_mut().orphan.page = page;
         self.rebuild_orphan_cards();
-        self.reset_orphan_scroll();
+        self.restore_orphan_scroll();
     }
 
     fn orphan_page_size_changed(self: &Rc<Self>, size: i32) {
@@ -4826,6 +4877,56 @@ impl App {
         self.ui.set_duplicate_scroll_token(token);
     }
 
+    fn save_duplicate_scroll(&self) {
+        let key_page = {
+            let st = self.st.borrow();
+            if !st.duplicate.open {
+                return;
+            }
+            (duplicate_view_key(&st.duplicate), st.duplicate.page)
+        };
+        let y = self.ui.get_duplicate_scroll_pos().max(0.0);
+        self.st
+            .borrow_mut()
+            .duplicate
+            .scroll_memo
+            .insert(key_page, y);
+    }
+
+    fn save_duplicate_page(&self) {
+        let key_page = {
+            let st = self.st.borrow();
+            if !st.duplicate.open {
+                return;
+            }
+            (duplicate_view_key(&st.duplicate), st.duplicate.page)
+        };
+        self.st
+            .borrow_mut()
+            .duplicate
+            .page_memo
+            .insert(key_page.0, key_page.1);
+    }
+
+    fn restore_duplicate_scroll(&self) {
+        let y = {
+            let st = self.st.borrow();
+            if !st.duplicate.open {
+                0.0
+            } else {
+                st.duplicate
+                    .scroll_memo
+                    .get(&(duplicate_view_key(&st.duplicate), st.duplicate.page))
+                    .copied()
+                    .unwrap_or(0.0)
+            }
+        };
+        self.ui.set_duplicate_scroll_target(y);
+        self.ui.set_duplicate_scroll_pos(y);
+        let token = self.ui.get_duplicate_scroll_token().wrapping_add(1);
+        self.ui.set_duplicate_scroll_token(token);
+    }
+
     fn duplicate_page_path_list(&self, d: &DuplicateState, page_only: bool) -> Vec<PathBuf> {
         let page_size = d.page_size.max(1);
         let start = d.page.saturating_mul(page_size);
@@ -5034,6 +5135,8 @@ impl App {
             }
             selected_lib
         };
+        self.save_duplicate_scroll();
+        self.save_duplicate_page();
         {
             let mut st = self.st.borrow_mut();
             if !st.duplicate.path_filter.is_empty() {
@@ -5046,12 +5149,13 @@ impl App {
             st.duplicate.selected_dir = dir;
             st.duplicate.selected_lib = selected_lib;
             st.duplicate.search.clear();
-            st.duplicate.page = 0;
+            let key = duplicate_view_key(&st.duplicate);
+            st.duplicate.page = st.duplicate.page_memo.get(&key).copied().unwrap_or(0);
         }
         self.ui.set_duplicate_search_text("".into());
         self.rebuild_duplicate_rows();
         self.rebuild_duplicate_tree();
-        self.reset_duplicate_scroll();
+        self.restore_duplicate_scroll();
     }
 
     fn duplicate_clear_selection(self: &Rc<Self>) {
@@ -5091,6 +5195,8 @@ impl App {
     }
 
     fn duplicate_clear_path_filter(self: &Rc<Self>) {
+        self.save_duplicate_scroll();
+        self.save_duplicate_page();
         {
             let mut st = self.st.borrow_mut();
             if st.duplicate.scanning || st.duplicate.deleting || st.duplicate.moving {
@@ -5104,10 +5210,12 @@ impl App {
             st.duplicate.path_filter.clear();
             st.duplicate.filter_open = false;
             st.duplicate.filter_paths.clear();
+            let key = duplicate_view_key(&st.duplicate);
+            st.duplicate.page = st.duplicate.page_memo.get(&key).copied().unwrap_or(0);
         }
         self.rebuild_duplicate_rows();
         self.rebuild_duplicate_tree();
-        self.reset_duplicate_scroll();
+        self.restore_duplicate_scroll();
     }
 
     fn duplicate_tree_toggle_all(self: &Rc<Self>, path: String) {
@@ -5336,13 +5444,14 @@ impl App {
                 return;
             }
         }
+        self.save_duplicate_scroll();
         {
             let mut st = self.st.borrow_mut();
             st.duplicate.search = text;
             st.duplicate.page = 0;
         }
         self.rebuild_duplicate_rows();
-        self.reset_duplicate_scroll();
+        self.restore_duplicate_scroll();
     }
 
     fn duplicate_page_selected(self: &Rc<Self>, page: i32) {
@@ -5356,9 +5465,10 @@ impl App {
             }
             next
         };
+        self.save_duplicate_scroll();
         self.st.borrow_mut().duplicate.page = page;
         self.rebuild_duplicate_rows();
-        self.reset_duplicate_scroll();
+        self.restore_duplicate_scroll();
     }
 
     fn duplicate_page_size_changed(self: &Rc<Self>, size: i32) {
@@ -5434,6 +5544,8 @@ impl App {
         if index < 0 {
             return;
         }
+        self.save_duplicate_scroll();
+        self.save_duplicate_page();
         {
             let mut st = self.st.borrow_mut();
             if st.duplicate.scanning || st.duplicate.deleting || st.duplicate.moving {
@@ -5472,10 +5584,12 @@ impl App {
                 st.duplicate.selection =
                     std::mem::take(&mut st.duplicate.base_selection);
             }
+            let key = duplicate_view_key(&st.duplicate);
+            st.duplicate.page = st.duplicate.page_memo.get(&key).copied().unwrap_or(0);
         }
         self.rebuild_duplicate_rows();
         self.rebuild_duplicate_tree();
-        self.reset_duplicate_scroll();
+        self.restore_duplicate_scroll();
     }
 
     fn rebuild_duplicate_tree(&self) {
@@ -11844,11 +11958,35 @@ impl App {
     }
 
     fn add_library(self: &Rc<Self>) {
+        let start = self
+            .st
+            .borrow()
+            .libs
+            .last()
+            .map(|l| l.path.clone())
+            .filter(|p| p.is_dir())
+            .unwrap_or_default();
+        let title = self
+            .ui
+            .global::<I18n>()
+            .get_choose_library_dir();
+        let Some(dir) = rfd::FileDialog::new()
+            .set_title(title.as_str())
+            .set_directory(&start)
+            .pick_folder()
+        else {
+            return;
+        };
+        let name = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
         self.st.borrow_mut().dialog = DialogKind::Add;
         self.ui.set_dialog_kind(0);
         self.ui.set_dialog_mode(1);
-        self.ui.set_dialog_name("".into());
-        self.ui.set_dialog_path("".into());
+        self.ui.set_dialog_name(name.into());
+        self.ui
+            .set_dialog_path(dir.display().to_string().into());
         self.ui.set_dialog_error_code(0);
         self.ui.set_dialog_open(true);
     }
@@ -13725,6 +13863,33 @@ fn cover_scroll_key(st: &State) -> Option<String> {
 
 fn cover_source_key(st: &State, source: usize) -> Option<String> {
     st.libs.get(source).map(|lib| path_key(&lib.path))
+}
+
+fn orphan_view_key(d: &OrphanState) -> String {
+    if !search_terms(&d.search).is_empty() {
+        format!("search:{}", d.search)
+    } else if d.selected_dir.as_os_str().is_empty() {
+        ALL_LIBS.to_string()
+    } else {
+        d.selected_dir.to_string_lossy().to_string()
+    }
+}
+
+fn duplicate_view_key(d: &DuplicateState) -> String {
+    let base = if !search_terms(&d.search).is_empty() {
+        format!("search:{}", d.search)
+    } else if d.selected_dir.as_os_str().is_empty() {
+        ALL_LIBS.to_string()
+    } else {
+        d.selected_dir.to_string_lossy().to_string()
+    };
+    if d.path_filter.is_empty() {
+        base
+    } else {
+        let mut keys: Vec<String> = d.path_filter.keys().cloned().collect();
+        keys.sort();
+        format!("{base}|filter:{}", keys.join(","))
+    }
 }
 
 fn var_picker_view_key(picker: &VarPickerState) -> String {

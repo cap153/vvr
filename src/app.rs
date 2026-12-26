@@ -7507,6 +7507,9 @@ impl App {
                 (0, "".into())
             }
         };
+        if code == 0 && self.ui.get_status_code() == 2 {
+            return;
+        }
         if self.ui.get_status_code() != code
             || self.ui.get_status_text().as_str() != text.as_str()
         {

@@ -508,6 +508,7 @@ export component MainWindow inherits Window {
     callback cover-click(index: int);
     callback cover-close();
     callback cover-source-selected(path: string);
+    callback cover-tree-toggle(path: string);
     callback cover-picked(index: int);
     callback cover-page-selected(page: int);
     callback cover-page-size-changed(size: int);
@@ -1620,6 +1621,7 @@ export component MainWindow inherits Window {
         scroll-changed(y) => { root.cover-scroll-pos = y; }
         closed => { root.cover-close(); }
         source-selected(path) => { root.cover-source-selected(path); }
+        tree-toggled(path) => { root.cover-tree-toggle(path); }
         picked(index) => { root.cover-picked(index); }
         page-selected(page) => { root.cover-page-selected(page); }
         page-size-changed(size) => { root.cover-page-size-changed(size); }

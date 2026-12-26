@@ -103,6 +103,7 @@ export component CoverPicker inherits Rectangle {
 
     callback closed();
     callback source-selected(string);
+    callback tree-toggled(string);
     callback picked(int);
     callback page-selected(int);
     callback page-size-changed(int);
@@ -220,6 +221,7 @@ export component CoverPicker inherits Rectangle {
                                 show-checkbox: false;
                                 show-zero-count: true;
                                 selected => { root.source-selected(root.tree[i].path); }
+                                toggled => { root.tree-toggled(root.tree[i].path); }
                             }
                         }
                     }

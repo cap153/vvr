@@ -665,11 +665,13 @@ struct CoverPickerState {
     open: bool,
     /// 要设置封面的库下标（打开后固定）。
     target: usize,
-    /// 当前浏览候选图的库下标。
-    source: usize,
+    /// 当前浏览候选图的目录（默认是目标库根）。
+    selected_dir: PathBuf,
+    /// 封面选择器目录树的展开状态（默认全部折叠）。
+    expanded: HashSet<PathBuf>,
     page: usize,
     page_size: usize,
-    /// 来源库的全部候选包在 `all` 里的下标，已按修改时间排序。
+    /// 当前目录及子目录的全部候选包在 `all` 里的下标，已按修改时间排序。
     paths: Vec<u32>,
     /// 「来源 + 页码」的滚动位置。
     scroll_memo: HashMap<(String, usize), f32>,
@@ -1019,7 +1021,8 @@ pub fn run() {
             cover: CoverPickerState {
                 open: false,
                 target: 0,
-                source: 0,
+                selected_dir: PathBuf::new(),
+                expanded: HashSet::new(),
                 page: 0,
                 page_size: cfg.page_size.max(1) as usize,
                 paths: Vec::new(),
@@ -1596,6 +1599,10 @@ impl App {
         let a = self.clone();
         self.ui
             .on_cover_source_selected(move |path| a.cover_source_selected(path.to_string()));
+
+        let a = self.clone();
+        self.ui
+            .on_cover_tree_toggle(move |path| a.cover_tree_toggle(path.to_string()));
 
         let a = self.clone();
         self.ui
@@ -6680,9 +6687,11 @@ impl App {
                 return;
             };
             let name = lib.name.clone();
+            let path = lib.path.clone();
             st.cover.open = true;
             st.cover.target = index;
-            st.cover.source = index;
+            st.cover.selected_dir = path;
+            st.cover.expanded.clear();
             st.cover.page = 0;
             st.cover.page_size = st.settings.page_size.max(1) as usize;
             name
@@ -6765,30 +6774,39 @@ impl App {
     }
 
     fn cover_source_selected(self: &Rc<Self>, path: String) {
-        let source = {
+        let dir = PathBuf::from(&path);
+        {
             let st = self.st.borrow();
-            let key = path_key(Path::new(&path));
-            let Some(index) = st.libs.iter().position(|l| path_key(&l.path) == key) else {
-                return;
-            };
-            if st.cover.source == index {
+            if !st.libs.iter().any(|l| under(&dir, &l.path)) {
                 return;
             }
-            index
-        };
+            if st.cover.selected_dir == dir {
+                return;
+            }
+        }
         self.save_cover_scroll();
         self.save_cover_page();
         {
             let mut st = self.st.borrow_mut();
-            let page = cover_source_key(&st, source)
-                .and_then(|key| st.cover.page_memo.get(&key).copied())
-                .unwrap_or(0);
-            st.cover.source = source;
+            let key = path_key(&dir);
+            let page = st.cover.page_memo.get(&key).copied().unwrap_or(0);
+            st.cover.selected_dir = dir;
             st.cover.page = page;
         }
         self.rebuild_cover_tree();
         self.rebuild_cover_options();
         self.restore_cover_scroll();
+    }
+
+    fn cover_tree_toggle(self: &Rc<Self>, path: String) {
+        let dir = PathBuf::from(path);
+        {
+            let mut st = self.st.borrow_mut();
+            if !st.cover.expanded.remove(&dir) {
+                st.cover.expanded.insert(dir);
+            }
+        }
+        self.rebuild_cover_tree();
     }
 
     fn cover_page_selected(self: &Rc<Self>, page: i32) {
@@ -6849,34 +6867,42 @@ impl App {
 
     fn rebuild_cover_tree(self: &Rc<Self>) {
         let st = self.st.borrow();
-        let source = st.cover.source;
-        let rows: Vec<TreeRow> = st
-            .libs
+        let preview_keys: HashSet<String> = st
+            .all
             .iter()
-            .enumerate()
-            .map(|(i, lib)| TreeRow {
-                label: lib.name.clone().into(),
-                path: lib.path.display().to_string().into(),
-                depth: 0,
-                has_children: false,
-                expanded: false,
-                selected: i == source,
-                header: false,
-                preset: false,
-                rule: false,
-                rule_group: false,
-                ancestor: false,
-                check_disabled: false,
-                fresh: false,
-                count: st
-                    .all
-                    .iter()
-                    .filter(|p| under(&p.path, &lib.path) && p.preview.is_some())
-                    .count() as i32,
-                selected_count: 0,
-                check_state: 0,
-            })
+            .filter(|p| p.preview.is_some())
+            .map(|p| path_key(&p.path))
             .collect();
+        let empty = HashSet::new();
+        let ctx = TreeCtx {
+            all: &st.all,
+            expanded: &st.cover.expanded,
+            selected: &st.cover.selected_dir,
+            selected_lib: None,
+            select_within_lib: false,
+            selection: &empty,
+            allowed: Some(&preview_keys),
+            count_allowed: None,
+            hide_empty: true,
+        };
+        let mut rows = Vec::new();
+        for (i, lib) in st.libs.iter().enumerate() {
+            if lib.path.as_os_str().is_empty() {
+                continue;
+            }
+            flatten_tree(
+                &lib.path,
+                0,
+                &lib.name,
+                i,
+                RootMark {
+                    scanning: false,
+                    fresh: false,
+                },
+                &ctx,
+                &mut rows,
+            );
+        }
         st.cover_tree.set_vec(rows);
     }
 
@@ -6886,7 +6912,7 @@ impl App {
         {
             let mut st = self.st.borrow_mut();
             st.cover_key_index.clear();
-            let source = st.libs.get(st.cover.source).map(|l| l.path.clone());
+            let source = Some(st.cover.selected_dir.clone());
             let all = std::mem::take(&mut st.all);
             let mut refs: Vec<usize> = match &source {
                 Some(dir) if dir.is_dir() => all
@@ -14190,13 +14216,10 @@ const ALL_RULES: &str = "all:rules";
 /// `active_rule_group` 里的虚拟「全部规则」页标记；用 NUL 前缀避免和真实分组重名。
 const ALL_RULE_GROUP: &str = "\u{0}all:rules";
 
-/// 封面选择器按来源库区分滚动位置。
+/// 封面选择器按当前目录区分滚动位置。
 fn cover_scroll_key(st: &State) -> Option<String> {
-    cover_source_key(st, st.cover.source)
-}
-
-fn cover_source_key(st: &State, source: usize) -> Option<String> {
-    st.libs.get(source).map(|lib| path_key(&lib.path))
+    (!st.cover.selected_dir.as_os_str().is_empty())
+        .then(|| path_key(&st.cover.selected_dir))
 }
 
 fn orphan_view_key(d: &OrphanState) -> String {

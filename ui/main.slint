@@ -101,6 +101,8 @@ export component MainWindow inherits Window {
     in property <bool> complete-can-copy-links: false;
     in property <bool> complete-can-copy-missing: false;
     in property <[string]> complete-clean-roots: [];
+    in property <length> complete-temp-path-width: 0px;
+    in property <length> complete-clean-list-width: 0px;
     in property <[TreeRow]> complete-path-tree: [];
     in property <string> complete-error-text: "";
     in property <int> complete-files-done: 0;
@@ -125,6 +127,7 @@ export component MainWindow inherits Window {
     in property <int> orphan-selected-count: 0;
     in property <string> orphan-selected-size: "";
     in property <[string]> orphan-selected-names: [];
+    in property <length> orphan-selected-names-width: 0px;
     in property <int> orphan-delete-failed-count: 0;
     in property <int> orphan-move-failed-count: 0;
     in property <bool> orphan-moving: false;
@@ -157,6 +160,7 @@ export component MainWindow inherits Window {
     in property <int> duplicate-selected-count: 0;
     in property <string> duplicate-selected-size: "";
     in property <[string]> duplicate-selected-names: [];
+    in property <length> duplicate-selected-names-width: 0px;
     in property <int> duplicate-delete-failed-count: 0;
     in property <int> duplicate-move-failed-count: 0;
     in property <bool> duplicate-moving: false;
@@ -1470,6 +1474,8 @@ export component MainWindow inherits Window {
         can-copy-links: root.complete-can-copy-links;
         can-copy-missing: root.complete-can-copy-missing;
         clean-roots: root.complete-clean-roots;
+        temp-path-width: root.complete-temp-path-width;
+        clean-list-width: root.complete-clean-list-width;
         path-tree: root.complete-path-tree;
         error-text: root.complete-error-text;
         files-done: root.complete-files-done;
@@ -1506,6 +1512,7 @@ export component MainWindow inherits Window {
         selected-count: root.orphan-selected-count;
         selected-size: root.orphan-selected-size;
         selected-names: root.orphan-selected-names;
+        selected-names-width: root.orphan-selected-names-width;
         delete-failed-count: root.orphan-delete-failed-count;
         move-failed-count: root.orphan-move-failed-count;
         moving: root.orphan-moving;
@@ -1558,6 +1565,7 @@ export component MainWindow inherits Window {
         selected-count: root.duplicate-selected-count;
         selected-size: root.duplicate-selected-size;
         selected-names: root.duplicate-selected-names;
+        selected-names-width: root.duplicate-selected-names-width;
         delete-failed-count: root.duplicate-delete-failed-count;
         move-failed-count: root.duplicate-move-failed-count;
         moving: root.duplicate-moving;

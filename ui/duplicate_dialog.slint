@@ -148,6 +148,7 @@ export component DuplicateDialog inherits Rectangle {
     in property <int> selected-count: 0;
     in property <string> selected-size: "";
     in property <[string]> selected-names: [];
+    in property <length> selected-names-width: 0px;
     in property <int> delete-failed-count: 0;
     in property <int> move-failed-count: 0;
     in property <bool> moving: false;
@@ -1034,13 +1035,13 @@ export component DuplicateDialog inherits Rectangle {
                     background: Theme.bg;
                     clip: true;
 
-                    ScrollView {
+                    confirm-scroll := ScrollView {
                         width: 100%;
                         height: 100%;
-                        content-width: self.visible-width;
+                        content-width: max(self.width, root.selected-names-width);
 
                         VerticalLayout {
-                            width: 100%;
+                            width: max(confirm-scroll.width, root.selected-names-width);
                             padding: 6px;
                             spacing: 2px;
 

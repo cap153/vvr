@@ -154,6 +154,8 @@ export component CompleteDialog inherits Rectangle {
     in property <bool> can-copy-links: false;
     in property <bool> can-copy-missing: false;
     in property <[string]> clean-roots: [];
+    in property <length> temp-path-width: 0px;
+    in property <length> clean-list-width: 0px;
     in property <[TreeRow]> path-tree: [];
     in property <string> error-text: "";
     in property <int> files-done: 0;
@@ -182,7 +184,7 @@ export component CompleteDialog inherits Rectangle {
     private property <bool> close-confirm: false;
     private property <bool> clean-confirm: false;
     private property <length> clean-list-height:
-        max(44px, min(220px, root.clean-roots.length * 32px + 12px));
+        max(40px, min(220px, root.clean-roots.length * 32px + 8px));
     private property <bool> busy: root.stage == 1 || root.stage == 3 || root.cleaning;
     private property <bool> can-download:
         !root.busy
@@ -641,13 +643,13 @@ export component CompleteDialog inherits Rectangle {
                     background: Theme.bg;
                     clip: true;
 
-                    ScrollView {
+                    clean-scroll := ScrollView {
                         width: 100%;
                         height: 100%;
-                        content-width: self.visible-width;
+                        content-width: max(self.width, root.clean-list-width);
 
                         VerticalLayout {
-                            width: 100%;
+                            width: max(clean-scroll.width, root.clean-list-width);
                             padding: 6px;
                             spacing: 4px;
 
@@ -767,37 +769,45 @@ export component CompleteDialog inherits Rectangle {
 
                 Rectangle {
                     width: 100%;
-                    height: temp-path-layout.preferred-height;
+                    height: 36px;
                     border-radius: 6px;
                     border-width: 1px;
                     background: temp-path-ta.has-hover && root.temp-dir != ""
                         ? (#60A5FA).transparentize(0.86)
-                        : (#60A5FA).transparentize(0.93);
-                    border-color: temp-path-ta.has-hover && root.temp-dir != ""
-                        ? Theme.accent
-                        : Theme.card-border;
+                        : Theme.bg;
+                    border-color: Theme.card-border;
+                    clip: true;
 
-                    temp-path-layout := VerticalLayout {
-                        padding-left: 10px;
-                        padding-right: 10px;
-                        padding-top: 8px;
-                        padding-bottom: 8px;
-
-                        Text {
-                            text: root.temp-dir == ""
-                                ? I18n.complete_close_temp_pending
-                                : root.temp-dir;
-                            color: root.temp-dir == "" ? Theme.text-dim : Theme.accent;
-                            font-size: 12px;
-                            wrap: word-wrap;
-                        }
-                    }
-
-                    temp-path-ta := TouchArea {
+                    temp-path-scroll := ScrollView {
                         width: 100%;
                         height: 100%;
-                        enabled: root.temp-dir != "";
-                        clicked => { root.open_path(root.temp-dir); }
+                        content-width: max(self.width, root.temp-path-width);
+                        content-height: self.height;
+
+                        Rectangle {
+                            width: max(temp-path-scroll.width, root.temp-path-width);
+                            height: temp-path-scroll.height;
+
+                            Text {
+                                x: 10px;
+                                width: parent.width - 20px;
+                                height: 100%;
+                                text: root.temp-dir == ""
+                                    ? I18n.complete_close_temp_pending
+                                    : root.temp-dir;
+                                color: root.temp-dir == "" ? Theme.text-dim : Theme.accent;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                                wrap: no-wrap;
+                            }
+
+                            temp-path-ta := TouchArea {
+                                width: 100%;
+                                height: 100%;
+                                enabled: root.temp-dir != "";
+                                clicked => { root.open_path(root.temp-dir); }
+                            }
+                        }
                     }
                 }
 

@@ -3162,6 +3162,12 @@ impl App {
                     .iter()
                     .any(|item| item.status == complete::STATUS_UNAVAILABLE),
             );
+            let temp_path_width = est_text_width(&c.temp_dir) + 32.0;
+            let clean_list_width = c
+                .clean_roots
+                .iter()
+                .map(|path| est_text_width(path) + 28.0)
+                .fold(0.0, f32::max);
             let roots: Vec<slint::SharedString> = c
                 .clean_roots
                 .iter()
@@ -3169,6 +3175,8 @@ impl App {
                 .collect();
             self.ui
                 .set_complete_clean_roots(ModelRc::from(Rc::new(VecModel::from(roots))));
+            self.ui.set_complete_temp_path_width(temp_path_width);
+            self.ui.set_complete_clean_list_width(clean_list_width);
             self.ui.set_complete_error_text(c.error.clone().into());
             self.ui.set_complete_missing_count(c.items.len() as i32);
             self.ui.set_complete_downloadable_count(downloadable);
@@ -3736,8 +3744,13 @@ impl App {
         ))));
         let selected_count = names.len() as i32;
         self.ui.set_orphan_selected_count(selected_count);
+        let names_width = names
+            .iter()
+            .map(|name| est_text_width(name.as_str()) + 24.0)
+            .fold(0.0, f32::max);
         self.ui
             .set_orphan_selected_names(ModelRc::from(Rc::new(VecModel::from(names))));
+        self.ui.set_orphan_selected_names_width(names_width);
         self.ui.set_orphan_delete_failed_count(delete_failed_count);
         self.ui.set_orphan_move_failed_count(move_failed_count);
         self.ui.set_orphan_moving(moving);
@@ -5113,8 +5126,13 @@ impl App {
         ))));
         let selected_count = names.len() as i32;
         self.ui.set_duplicate_selected_count(selected_count);
+        let names_width = names
+            .iter()
+            .map(|name| est_text_width(name.as_str()) + 24.0)
+            .fold(0.0, f32::max);
         self.ui
             .set_duplicate_selected_names(ModelRc::from(Rc::new(VecModel::from(names))));
+        self.ui.set_duplicate_selected_names_width(names_width);
         self.ui.set_duplicate_delete_failed_count(delete_failed_count);
         self.ui.set_duplicate_move_failed_count(move_failed_count);
         self.ui.set_duplicate_moving(moving);

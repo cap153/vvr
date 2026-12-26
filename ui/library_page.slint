@@ -591,8 +591,8 @@ export component LibraryPage inherits Rectangle {
         VerticalLayout {
             vertical-stretch: 1;
             min-height: 0px;
-            padding-left: 22px;
-            padding-right: 22px;
+            padding-left: 16px;
+            padding-right: 16px;
             padding-top: 8px;
             padding-bottom: 0px;
             spacing: 8px;
@@ -690,13 +690,13 @@ export component LibraryPage inherits Rectangle {
 
                     property <length> grid-width: self.width - 35px;
                     // 库封面卡片的目标边长约 200px。
-                    property <int> lib-cols: Math.max(1, Math.floor((self.grid-width - 16px) / 200px));
-                    property <length> lib-card-w: Math.max(160px, (self.grid-width - 16px - (self.lib-cols - 1) * 12px) / self.lib-cols);
+                    property <int> lib-cols: Math.max(1, Math.floor(self.grid-width / 200px));
+                    property <length> lib-card-w: Math.max(160px, (self.grid-width - (self.lib-cols - 1) * 12px) / self.lib-cols);
 
                     GridLayout {
                         width: lib-view.grid-width;
-                        padding-left: 8px;
-                        padding-right: 8px;
+                        padding-left: 0px;
+                        padding-right: 0px;
                         padding-top: 8px;
                         padding-bottom: 64px;
                         spacing: 12px;

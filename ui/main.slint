@@ -24,6 +24,7 @@ export component MainWindow inherits Window {
     background: Theme.bg;
     in-out property <int> page: 0;
     in property <int> status-code: 0;
+    in property <string> status-text: "";
     in-out property <int> language-index: 0;
     in property <int> selected-count: 0;
     in property <int> var-selected-count: 0;
@@ -630,7 +631,9 @@ export component MainWindow inherits Window {
                     status-txt := Text {
                         width: 100%;
                         height: 100%;
-                        text: root.status-code == 1 ? I18n.scanning : I18n.folder_missing;
+                        text: root.status-code == 1
+                            ? (root.status-text == "" ? I18n.scanning : root.status-text)
+                            : I18n.folder_missing;
                         color: #e6be42;
                         font-size: 11.5px;
                         horizontal-alignment: center;

@@ -855,11 +855,28 @@ pub fn run() {
         .filter(|p| !p.is_empty())
         .map(PathBuf::from)
         .collect();
-    let pkg_cache = if libs.is_empty() {
+    let initial_cache = if libs.is_empty() {
         None
     } else {
-        Some(Arc::new(cache::load()))
+        Some(cache::load())
     };
+    let initial_all = initial_cache
+        .as_ref()
+        .map(|cache| {
+            let mut packages: Vec<VarPackage> = cache
+                .values()
+                .filter(|p| libs.iter().any(|lib| under(&p.path, &lib.path)))
+                .cloned()
+                .map(|mut p| {
+                    p.ensure_pinyin();
+                    p
+                })
+                .collect();
+            packages.sort_by(|a, b| a.path.cmp(&b.path));
+            packages
+        })
+        .unwrap_or_default();
+    let pkg_cache = initial_cache.map(Arc::new);
     let usn_checkpoints = cache::load_usn();
     let (watch_tx, watch_rx) = channel();
 
@@ -944,7 +961,7 @@ pub fn run() {
         st: RefCell::new(State {
             preview_mode: 0,
             libs,
-            all: Vec::new(),
+            all: initial_all,
             expanded: initial_expanded,
             selected_dir: initial_dir,
             selected_lib: None,
@@ -7471,6 +7488,33 @@ impl App {
 
     // ── 扫描 ─────────────────────────────────────────────────
 
+    fn update_scan_status(&self) {
+        let (code, text) = {
+            let st = self.st.borrow();
+            if st.scan_rx.is_some() {
+                let text = match &st.scan_scope {
+                    Some(ScanScope::Root(_)) => {
+                        self.ui.global::<I18n>().get_scan_new_library()
+                    }
+                    _ => self.ui.global::<I18n>().get_scan_library(),
+                };
+                (1, text)
+            } else if st.delta_rx.is_some() {
+                (1, self.ui.global::<I18n>().get_scan_changes())
+            } else if !st.preset_rx.is_empty() {
+                (1, self.ui.global::<I18n>().get_scan_presets())
+            } else {
+                (0, "".into())
+            }
+        };
+        if self.ui.get_status_code() != code
+            || self.ui.get_status_text().as_str() != text.as_str()
+        {
+            self.ui.set_status_code(code);
+            self.ui.set_status_text(text);
+        }
+    }
+
     fn start_scan_all(self: &Rc<Self>, force_full: bool) {
         let generation = {
             let mut st = self.st.borrow_mut();
@@ -7516,7 +7560,7 @@ impl App {
                     self.refresh_search(&mut st);
                 }
             }
-            self.ui.set_status_code(0);
+            self.update_scan_status();
             self.rebuild_libraries();
             self.rebuild_tree();
             if self.st.borrow().page == 1 {
@@ -7535,7 +7579,7 @@ impl App {
             st.scan_rx = Some(rx);
             st.scan_scope = Some(ScanScope::All);
         }
-        self.ui.set_status_code(1);
+        self.update_scan_status();
         self.rebuild_libraries();
         self.rebuild_tree();
         if self.st.borrow().page == 1 {
@@ -7576,7 +7620,7 @@ impl App {
             st.scan_rx = Some(rx);
             st.scan_scope = Some(ScanScope::Root(root.clone()));
         }
-        self.ui.set_status_code(1);
+        self.update_scan_status();
         self.rebuild_libraries();
         self.rebuild_tree();
         std::thread::spawn(move || {
@@ -7838,6 +7882,8 @@ impl App {
                 }
             }
         }
+
+        self.update_scan_status();
 
         let mut results = Vec::new();
         while let Ok(r) = self.pool.rx.try_recv() {

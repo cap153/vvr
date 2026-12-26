@@ -303,6 +303,11 @@ fn scan_volume(letter: &str, roots: &[String], req: &VolRequest) -> VolResult {
         return result;
     }
 
+    if journal.NextUsn.saturating_sub(req.usn) > 16 * 1024 * 1024 {
+        result.incomplete = true;
+        return result;
+    }
+
     let mut start = req.usn;
     let mut buf = vec![0u8; 256 * 1024];
     let mut changes = Vec::new();

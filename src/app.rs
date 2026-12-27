@@ -5666,7 +5666,8 @@ impl App {
         let dupe_keys: HashSet<String> = d.duplicate_keys.clone();
         let filtered_keys = (!d.path_filter.is_empty())
             .then(|| duplicate_visible_key_set(d));
-        let count_keys = filtered_keys.as_ref().unwrap_or(&dupe_keys);
+        let allowed_keys = filtered_keys.as_ref().unwrap_or(&dupe_keys);
+        let count_keys = allowed_keys;
         let ctx = TreeCtx {
             all: &st.all,
             expanded: &d.expanded,
@@ -5674,7 +5675,7 @@ impl App {
             selected_lib,
             select_within_lib: true,
             selection: &d.selection,
-            allowed: Some(&dupe_keys),
+            allowed: Some(allowed_keys),
             count_allowed: filtered_keys.as_ref(),
             hide_empty: true,
         };

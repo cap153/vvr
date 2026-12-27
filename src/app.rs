@@ -312,6 +312,9 @@ struct State {
     watch_tx: Sender<WatchMsg>,
     watch_rx: Receiver<WatchMsg>,
     watched_roots: Vec<PathBuf>,
+    watched_preset_root: Option<PathBuf>,
+    preset_watch_pending: bool,
+    preset_watch_due: Option<Instant>,
     watch_pending: HashMap<PathBuf, bool>,
     watch_due: Option<Instant>,
     delta_rx: Option<Receiver<DeltaResult>>,
@@ -1064,6 +1067,9 @@ pub fn run() {
             watch_tx,
             watch_rx,
             watched_roots: Vec::new(),
+            watched_preset_root: None,
+            preset_watch_pending: false,
+            preset_watch_due: None,
             watch_pending: HashMap::new(),
             watch_due: None,
             delta_rx: None,
@@ -7312,30 +7318,48 @@ impl App {
 
     /// 按当前库列表重建监视线程。库增删改、目录被删/恢复时调用。
     fn restart_watchers(self: &Rc<Self>) {
-        let roots: Vec<PathBuf> = self
-            .st
-            .borrow()
-            .libs
+        let (roots, preset_root) = {
+            let st = self.st.borrow();
+            let roots: Vec<PathBuf> = st
+                .libs
+                .iter()
+                .filter(|l| l.path.is_dir())
+                .map(|l| l.path.clone())
+                .collect();
+            let preset_root = st
+                .settings
+                .selected_game()
+                .map(|game| presets::person_dir(&settings::game_root_of(&game.path)))
+                .filter(|path| path.is_dir());
+            (roots, preset_root)
+        };
+        let mut targets: Vec<(PathBuf, watch::WatchScope)> = roots
             .iter()
-            .filter(|l| l.path.is_dir())
-            .map(|l| l.path.clone())
+            .cloned()
+            .map(|path| (path, watch::WatchScope::Library))
             .collect();
+        if let Some(path) = &preset_root {
+            targets.push((path.clone(), watch::WatchScope::Presets));
+        }
 
         let mut st = self.st.borrow_mut();
         st.watchers = None;
-        st.watched_roots = roots.clone();
-        if roots.is_empty() {
+        st.watched_roots = roots;
+        st.watched_preset_root = preset_root;
+        if targets.is_empty() {
             return;
         }
         let tx = st.watch_tx.clone();
-        st.watchers = watch::start(roots, tx);
+        st.watchers = watch::start(targets, tx);
     }
 
     fn poll_watch(self: &Rc<Self>) {
         let mut patch = None;
         let mut rescan_all = false;
+        let mut rescan_presets = false;
         let mut restart = false;
         let mut new_root = false;
+        let mut preset_root_changed = false;
 
         {
             let mut st = self.st.borrow_mut();
@@ -7354,6 +7378,15 @@ impl App {
                 match msg {
                     WatchMsg::Changes(list) => got.extend(list),
                     WatchMsg::Overflow => rescan_all = true,
+                    WatchMsg::PresetChanged => {
+                        st.preset_watch_pending = true;
+                        st.preset_watch_due =
+                            Some(Instant::now() + Duration::from_millis(350));
+                    }
+                    WatchMsg::PresetOverflow => {
+                        rescan_presets = true;
+                        restart = true;
+                    }
                 }
             }
             if !got.is_empty() {
@@ -7362,18 +7395,36 @@ impl App {
                 }
                 st.watch_due = Some(Instant::now() + Duration::from_millis(350));
             }
+            if st.preset_watch_pending
+                && st
+                    .preset_watch_due
+                    .is_some_and(|t| Instant::now() >= t)
+            {
+                st.preset_watch_pending = false;
+                st.preset_watch_due = None;
+                rescan_presets = true;
+            }
 
-            // 定期核对：库目录被删掉/重新出现时补上（或关掉）监视。
+            // 定期核对：库目录/当前游戏的预设目录被删掉或重新出现时补上监视。
             let roots: Vec<PathBuf> = st
                 .libs
                 .iter()
                 .filter(|l| l.path.is_dir())
                 .map(|l| l.path.clone())
                 .collect();
+            let preset_root = st
+                .settings
+                .selected_game()
+                .map(|game| presets::person_dir(&settings::game_root_of(&game.path)))
+                .filter(|path| path.is_dir());
             if roots != st.watched_roots {
                 restart = true;
                 // 库目录之前不存在、现在出现了：里面已有的包要先扫一遍。
                 new_root = roots.iter().any(|r| !st.watched_roots.contains(r));
+            }
+            if preset_root != st.watched_preset_root {
+                restart = true;
+                preset_root_changed = true;
             }
         }
 
@@ -7382,6 +7433,9 @@ impl App {
             self.restart_watchers();
             self.start_scan_all(true);
             return;
+        }
+        if rescan_presets {
+            self.rescan_all_presets();
         }
 
         if let Some(p) = patch {
@@ -7421,6 +7475,9 @@ impl App {
             self.restart_watchers();
             if new_root {
                 self.start_scan_all(true);
+            }
+            if preset_root_changed {
+                self.rescan_all_presets();
             }
         }
     }
@@ -9819,6 +9876,8 @@ impl App {
             st.preset_rx.clear();
             st.preset_gen = st.preset_gen.wrapping_add(1);
             st.pending_preset_toggle = None;
+            st.preset_watch_pending = false;
+            st.preset_watch_due = None;
             st.cards_dirty = true;
             st.tree_stale = true;
             st.scroll_memo.clear();
@@ -9828,6 +9887,7 @@ impl App {
                 self.refresh_search(&mut st);
             }
         }
+        self.restart_watchers();
         self.scan_all_presets();
     }
 

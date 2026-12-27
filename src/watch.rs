@@ -14,10 +14,18 @@ pub struct Change {
     pub removed: bool,
 }
 
+#[derive(Clone, Copy)]
+pub enum WatchScope {
+    Library,
+    Presets,
+}
+
 pub enum WatchMsg {
     Changes(Vec<Change>),
     /// 系统丢过事件，增量已不可信。
     Overflow,
+    PresetChanged,
+    PresetOverflow,
 }
 
 pub struct Watchers {
@@ -40,11 +48,11 @@ impl Drop for Watchers {
     }
 }
 
-pub fn start(roots: Vec<PathBuf>, tx: Sender<WatchMsg>) -> Option<Watchers> {
+pub fn start(roots: Vec<(PathBuf, WatchScope)>, tx: Sender<WatchMsg>) -> Option<Watchers> {
     let stop = Arc::new(AtomicBool::new(false));
     let handles: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(Vec::new()));
 
-    for root in roots {
+    for (root, scope) in roots {
         let Some(handle) = open_dir(&root) else {
             continue;
         };
@@ -58,7 +66,7 @@ pub fn start(roots: Vec<PathBuf>, tx: Sender<WatchMsg>) -> Option<Watchers> {
         let _ = std::thread::Builder::new()
             .name(format!("vvr-watch-{}", root.display()))
             .spawn(move || {
-                watch_root(handle_bits, &root_for_thread, &stop, &tx);
+                watch_root(handle_bits, &root_for_thread, scope, &stop, &tx);
             });
     }
 
@@ -103,6 +111,7 @@ fn open_dir(_root: &Path) -> Option<usize> {
 fn watch_root(
     handle_bits: usize,
     root: &Path,
+    scope: WatchScope,
     stop: &AtomicBool,
     tx: &Sender<WatchMsg>,
 ) {
@@ -142,7 +151,10 @@ fn watch_root(
                 break;
             }
             if err == ERROR_NOTIFY_ENUM_DIR {
-                let _ = tx.send(WatchMsg::Overflow);
+                let _ = tx.send(match scope {
+                    WatchScope::Library => WatchMsg::Overflow,
+                    WatchScope::Presets => WatchMsg::PresetOverflow,
+                });
                 break;
             }
             // 盘暂时不可访问（休眠 / 拔了）：等一会儿再来。
@@ -153,8 +165,14 @@ fn watch_root(
             continue;
         }
         let changes = parse(root, &buf[..got as usize]);
-        if !changes.is_empty() && tx.send(WatchMsg::Changes(changes)).is_err() {
-            break;
+        if !changes.is_empty() {
+            let msg = match scope {
+                WatchScope::Library => WatchMsg::Changes(changes),
+                WatchScope::Presets => WatchMsg::PresetChanged,
+            };
+            if tx.send(msg).is_err() {
+                break;
+            }
         }
     }
 }
@@ -184,6 +202,7 @@ fn parse(root: &Path, buf: &[u8]) -> Vec<Change> {
         let name = String::from_utf16_lossy(&units);
         let lower = name.to_ascii_lowercase();
         let interesting = lower.ends_with(".var")
+            || lower.ends_with(".vap")
             || [".jpg", ".jpeg", ".png", ".webp", ".bmp"]
                 .iter()
                 .any(|ext| lower.ends_with(ext));
@@ -229,6 +248,7 @@ fn parse(root: &Path, buf: &[u8]) -> Vec<Change> {
 fn watch_root(
     _handle_bits: usize,
     _root: &Path,
+    _scope: WatchScope,
     _stop: &AtomicBool,
     _tx: &Sender<WatchMsg>,
 ) {

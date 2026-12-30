@@ -346,18 +346,12 @@ struct State {
     /// 预设尚未加载时点击勾选，等扫描完成后要应用的批量勾选目标。
     /// (模式, 分类键, 是否全选)
     pending_preset_toggle: Option<(u8, String, bool)>,
-    /// 侧栏分区标题拖动（只在拖动期间有值）。
+    /// 按下时固定拖动对象和可见区间，直到松手或取消。
     tree_drag: Option<TreeDrag>,
-    /// 规则行拖动（只在拖动期间有值）。
-    rule_drag: Option<RuleDrag>,
-    /// 规则分组标题拖动（只在拖动期间有值）。
-    rule_group_drag: Option<RuleGroupDrag>,
-    /// 库根节点拖动（只在拖动期间有值）。
-    library_drag: Option<RuleGroupDrag>,
-    /// 拖完松手后的那次 clicked 要丢掉，否则会顺带切换展开状态。
-    suppress_tree_click: Option<Instant>,
     /// 拖动期间模型被要求重建时先记下来，拖完再补一次。
     tree_dirty: bool,
+    /// 按 all 下标缓存；换包时清空，编辑或删除规则时只移除对应项。排序不改变命中集。
+    tree_rule_hits: HashMap<u64, RuleHits>,
     settings: Settings,
 }
 
@@ -478,40 +472,146 @@ fn scan_cache(st: &mut State) -> Arc<HashMap<u64, VarPackage>> {
     cache
 }
 
-/// 预览侧栏分区标题的一次拖动。
 struct TreeDrag {
     from: usize,
-    members: Vec<usize>,
-    tops: Vec<f32>,
-    start_y: f32,
-    moved: bool,
-}
-
-struct RuleDrag {
-    from: usize,
-    start_y: f32,
-    moved: bool,
-    display: Vec<(u64, String)>,
-}
-
-struct RuleDrop {
-    /// 让位动画的插入行：拖到分组标题上时是标题下一行。
-    row: usize,
-    /// 规则分区最后一个可见行的下一行，动画不越过分区。
-    section_end: usize,
-    group: String,
-    /// 在完整规则显示顺序里的插入下标。
-    index: usize,
-}
-
-/// 规则分组标题拖动：整组（标题 + 展开的规则）一起移动。
-struct RuleGroupDrag {
-    from: usize,
-    members: Vec<usize>,
-    tops: Vec<f32>,
     section_end: usize,
     start_y: f32,
-    moved: bool,
+    preview_to: Option<usize>,
+    rows: DragRows,
+}
+
+enum DragRows {
+    // 标题带上展开的子行，末块止于本分区末尾。
+    Blocks { members: Vec<usize>, pos: usize },
+    // 显示顺序包含折叠组内的规则，不能直接使用可见行号。
+    Rule { first: usize, display: Vec<(u64, String)> },
+}
+
+enum TreeDrop {
+    Block(usize),
+    Rule { group: String, index: usize },
+}
+
+impl TreeDrag {
+    fn start(st: &State, from: usize, start_y: f32) -> Option<Self> {
+        let item = st.tree.row_data(from)?;
+        if !item.header && !item.rule && !item.rule_group && (item.depth != 0 || item.path == ALL_LIBS) {
+            return None;
+        }
+        let n = st.tree.row_count();
+        let (start, section_end) = if item.header {
+            (0, n)
+        } else {
+            let header = (0..from)
+                .rev()
+                .find(|&i| st.tree.row_data(i).is_some_and(|r| r.header))?;
+            if !item.rule && !item.rule_group && st.tree.row_data(header)?.path != "header:libs" {
+                return None;
+            }
+            let end = (from + 1..n)
+                .find(|&i| st.tree.row_data(i).is_some_and(|r| r.header))
+                .unwrap_or(n);
+            (header + 1, end)
+        };
+        let rows = if item.rule {
+            if st.tree.row_data(start)?.path != ALL_RULES {
+                return None;
+            }
+            DragRows::Rule { first: start + 1, display: rule_display_order(st) }
+        } else {
+            let members: Vec<_> = (start..section_end)
+                .filter(|&i| st.tree.row_data(i).is_some_and(|row| {
+                    if item.header {
+                        row.header
+                    } else if item.rule_group {
+                        row.rule_group
+                    } else {
+                        row.depth == 0 && row.path != ALL_LIBS
+                    }
+                }))
+                .collect();
+            if members.len() < 2 {
+                return None;
+            }
+            let pos = members.binary_search(&from).ok()?;
+            DragRows::Blocks { members, pos }
+        };
+        Some(Self { from, section_end, start_y, preview_to: None, rows })
+    }
+
+    fn end(&self) -> usize {
+        match &self.rows {
+            DragRows::Blocks { members, pos } => members.get(pos + 1).copied().unwrap_or(self.section_end),
+            DragRows::Rule { .. } => self.from + 1,
+        }
+    }
+
+    fn target(&self, st: &State, y: f32, step: f32, height: f32) -> Option<(RowMove, TreeDrop)> {
+        let from = self.from;
+        let len = self.end() - from;
+        let (to, target) = match &self.rows {
+            DragRows::Blocks { members, pos } => {
+                let boundary = |i: usize| members.get(i).copied().unwrap_or(self.section_end);
+                let slot = members.iter().enumerate().filter(|&(i, &row)| {
+                    row != from && (row + boundary(i + 1)) as f32 * step / 2.0 < y
+                }).count();
+                // slot 是摘掉源块后的槽位，向下拖时插在对应块的末尾。
+                let to = if slot > *pos { boundary(slot + 1) - len } else { boundary(slot) };
+                (to, TreeDrop::Block(slot))
+            }
+            DragRows::Rule { first, display } => {
+                let (row, group, index) = rule_drop_target(
+                    st, display, *first..self.section_end, y, step, height,
+                )?;
+                (row - usize::from(row > from), TreeDrop::Rule { group, index })
+            }
+        };
+        Some((RowMove { from, to, len }, target))
+    }
+}
+
+/// 拖动预览和实际换位共用同一个行区间，to 是换位后的首行。
+#[derive(Clone, Copy)]
+struct RowMove {
+    from: usize,
+    to: usize,
+    len: usize,
+}
+
+impl RowMove {
+    fn slides(self, count: usize, step: f32) -> Vec<f32> {
+        let mut slides = vec![0.0; count];
+        let end = self.from + self.len;
+        let dy = self.len as f32 * step;
+        if self.to < self.from {
+            slides[self.to..self.from].fill(dy);
+        } else {
+            slides[end..self.to + self.len].fill(-dy);
+        }
+        slides
+    }
+
+    fn new_index(self, i: usize) -> usize {
+        if (self.from..self.from + self.len).contains(&i) {
+            self.to + (i - self.from)
+        } else if (self.to..self.from).contains(&i) {
+            i + self.len
+        } else if (self.from + self.len..self.to + self.len).contains(&i) {
+            i - self.len
+        } else {
+            i
+        }
+    }
+
+    // 只通知换位区间，不 reset 整个 Slint repeater，也不重算包、规则或封面。
+    fn apply<T: Clone + 'static>(self, model: &VecModel<T>) {
+        let start = self.from.min(self.to);
+        let end = self.from.max(self.to) + self.len;
+        let rows: Vec<_> = model.iter().skip(start).take(end - start).collect();
+        for (i, row) in rows.into_iter().enumerate() {
+            model.set_row_data(self.new_index(start + i), row);
+        }
+    }
 }
 
 struct SyncFinish {
@@ -1092,11 +1192,8 @@ pub fn run() {
             preset_game: String::new(),
             pending_preset_toggle: None,
             tree_drag: None,
-            rule_drag: None,
-            rule_group_drag: None,
-            library_drag: None,
-            suppress_tree_click: None,
             tree_dirty: false,
+            tree_rule_hits: HashMap::new(),
             settings: cfg,
         }),
         pool: Pool::new(),
@@ -2758,7 +2855,6 @@ impl App {
             self.sync_selection_counts(&st);
         }
         self.ui.set_preview_mode(mode as i32);
-        self.rebuild_tree();
         refresh_selected_cards(&mut self.st.borrow_mut());
     }
 
@@ -4494,6 +4590,7 @@ impl App {
             if st.all.len() == before {
                 false
             } else {
+                st.tree_rule_hits.clear();
                 st.pkg_cache = None;
                 let known: HashSet<String> =
                     st.all.iter().map(|p| path_key(&p.path)).collect();
@@ -7135,6 +7232,9 @@ impl App {
     // ── 页面切换 ─────────────────────────────────────────────
 
     fn nav(self: &Rc<Self>, page: i32) {
+        if page != 1 {
+            self.cancel_tree_row_drag();
+        }
         let (tree_y, cards_y, lib_y, settings_y) = {
             let mut st = self.st.borrow_mut();
             if st.page == page {
@@ -7518,6 +7618,7 @@ impl App {
         }
         st.all = by_path.into_values().collect();
         st.all.sort_by(|a, b| a.path.cmp(&b.path));
+        st.tree_rule_hits.clear();
 
         let known: HashSet<String> = st.all.iter().map(|p| path_key(&p.path)).collect();
         let (dropped_selection, dropped_complete, dropped_orphan, dropped_duplicate) =
@@ -7645,6 +7746,7 @@ impl App {
                 st.scan_rx = None;
                 st.scan_scope = None;
                 st.all.clear();
+                st.tree_rule_hits.clear();
                 st.pkg_cache = None;
                 st.visible.clear();
                 st.key_index.clear();
@@ -7658,8 +7760,6 @@ impl App {
                 st.var_picker_tree.set_vec(Vec::new());
                 clear_image_cache(&mut st);
                 st.cards.set_vec(Vec::new());
-                st.tree_reveal_settle = false;
-                st.tree.set_vec(Vec::new());
                 st.cards_dirty = true;
                 if st.search_active {
                     self.refresh_search(&mut st);
@@ -7744,6 +7844,10 @@ impl App {
     }
 
     fn poll(self: &Rc<Self>) {
+        // 失焦或松手事件没送到原来的行时，也要解除重建延迟。
+        if !self.ui.get_mouse_left_pressed() {
+            self.cancel_tree_row_drag();
+        }
         self.poll_update_download();
         self.poll_pending_scroll();
         self.poll_pending_tree_scroll();
@@ -8105,6 +8209,7 @@ impl App {
         {
             let mut st = self.st.borrow_mut();
             st.all = out.packages;
+            st.tree_rule_hits.clear();
             st.pkg_cache = None;
             if let Some(cps) = out.usn {
                 st.usn = cps;
@@ -8235,6 +8340,7 @@ impl App {
             }
             st.all = by_path.into_values().collect();
             st.all.sort_by(|a, b| a.path.cmp(&b.path));
+            st.tree_rule_hits.clear();
             st.pkg_cache = None;
             st.scan_rx = None;
             st.scan_scope = None;
@@ -8581,19 +8687,16 @@ impl App {
     }
 
     fn rebuild_tree(&self) {
-        let st_ref = self.st.borrow();
-        if st_ref.tree_drag.is_some()
-            || st_ref.rule_drag.is_some()
-            || st_ref.rule_group_drag.is_some()
-            || st_ref.library_drag.is_some()
-        {
-            drop(st_ref);
-            self.st.borrow_mut().tree_dirty = true;
+        let mut st = self.st.borrow_mut();
+        if st.tree_drag.is_some() {
+            st.tree_dirty = true;
             return;
         }
-        drop(st_ref);
-        let mut st = self.st.borrow_mut();
+        st.tree_dirty = false;
         let mut rows = Vec::new();
+        if st.settings.preview_rules_expanded {
+            st.ensure_rule_hits();
+        }
         let i18n = self.ui.global::<I18n>();
         let libs_label = i18n.get_library_folders().to_string();
         let presets_label = i18n.get_preview_section_presets().to_string();
@@ -8749,7 +8852,7 @@ impl App {
                     check_state,
                 });
                 for (cat_key, cat_label) in &preset_labels {
-                    let items = st.presets.get(*cat_key).cloned().unwrap_or_default();
+                    let items = st.presets.get(*cat_key).map(Vec::as_slice).unwrap_or_default();
                     let count = items.len() as i32;
                     let selected_count = items
                         .iter()
@@ -8784,102 +8887,7 @@ impl App {
                     });
                 }
             } else {
-                let active_rule_parent = st
-                    .active_rule
-                    .and_then(|id| st.settings.rules.iter().find(|rule| rule.id == id))
-                    .map(|rule| rule.group.trim().to_string())
-                    .filter(|group| !group.is_empty());
-                let mut ungrouped: Vec<&settings::PackageRule> = Vec::new();
-                let mut groups: Vec<(String, Vec<&settings::PackageRule>)> = Vec::new();
-                for rule in &st.settings.rules {
-                    let group = rule.group.trim();
-                    if group.is_empty() {
-                        ungrouped.push(rule);
-                    } else if let Some((_, list)) =
-                        groups.iter_mut().find(|(name, _)| name == group)
-                    {
-                        list.push(rule);
-                    } else {
-                        groups.push((group.to_string(), vec![rule]));
-                    }
-                }
-                let all_paths = rules_union_paths(&st);
-                let count = all_paths.len() as i32;
-                let selected_count = all_paths
-                    .iter()
-                    .filter(|p| mode_vars(&st).contains(*p))
-                    .count() as i32;
-                let check_state = if selected_count == 0 {
-                    0
-                } else if selected_count >= count {
-                    1
-                } else {
-                    2
-                };
-                rows.push(TreeRow {
-                    label: all_label.clone().into(),
-                    path: ALL_RULES.into(),
-                    depth: 0,
-                    has_children: false,
-                    expanded: false,
-                    selected: st.active_rule_group.as_deref() == Some(ALL_RULE_GROUP),
-                    header: false,
-                    preset: false,
-                    rule: false,
-                    rule_group: false,
-                    ancestor: false,
-                    check_disabled: false,
-                    fresh: false,
-                    count,
-                    selected_count,
-                    check_state,
-                });
-                for rule in ungrouped {
-                    rows.push(rule_tree_row(&st, rule, 0));
-                }
-                for (group, rules) in groups {
-                    let expanded = !st
-                        .settings
-                        .rule_groups_collapsed
-                        .iter()
-                        .any(|name| name == &group);
-                    let matched = rule_group_paths(&st, &group);
-                    let count = matched.len() as i32;
-                    let selected_count = matched
-                        .iter()
-                        .filter(|p| mode_vars(&st).contains(*p))
-                        .count() as i32;
-                    let check_state = if selected_count == 0 {
-                        0
-                    } else if selected_count >= count {
-                        1
-                    } else {
-                        2
-                    };
-                    rows.push(TreeRow {
-                        label: group.clone().into(),
-                        path: format!("rule-group:{group}").into(),
-                        depth: 0,
-                        has_children: true,
-                        expanded,
-                        selected: st.active_rule_group.as_deref() == Some(group.as_str()),
-                        header: false,
-                        preset: false,
-                        rule: false,
-                        rule_group: true,
-                        ancestor: active_rule_parent.as_deref() == Some(group.as_str()),
-                        check_disabled: false,
-                        fresh: false,
-                        count,
-                        selected_count,
-                        check_state,
-                    });
-                    if expanded {
-                        for rule in rules {
-                            rows.push(rule_tree_row(&st, rule, 1));
-                        }
-                    }
-                }
+                rows.extend(rule_tree_rows(&st, all_label.clone().into()));
             }
         }
         let scroll = if st.page == 1 {
@@ -8942,43 +8950,34 @@ impl App {
             return;
         }
         let dir = self.st.borrow().selected_dir.clone();
-        self.rebuild_package_cards(|p| dir.as_os_str().is_empty() || under(&p.path, &dir));
+        self.rebuild_package_cards(|_, p| dir.as_os_str().is_empty() || under(&p.path, &dir));
     }
 
     /// 规则卡片：命中的库包按和库目录一样的顺序、卡片和勾选逻辑展示。
     fn rebuild_rule_cards(self: &Rc<Self>, id: u64) -> bool {
-        let rule = {
+        let hits = {
             let st = self.st.borrow();
             let Some(rule) = st.settings.rules.iter().find(|r| r.id == id) else {
                 return false;
             };
-            rule.clone()
+            st.hits_for(rule).into_owned()
         };
-        self.rebuild_package_cards(move |p| rule_matches(&rule, p));
+        self.rebuild_package_cards(|i, _| hits.contains(i));
         self.ui.set_rule_mode(true);
         true
     }
 
     /// 规则分组卡片：组内所有规则命中包的并集。
     fn rebuild_rule_group_cards(self: &Rc<Self>, group: &str) -> bool {
-        let rules: Vec<settings::PackageRule> = {
-            let st = self.st.borrow();
-            st.settings
-                .rules
-                .iter()
-                .filter(|rule| group == ALL_RULE_GROUP || rule.group.trim() == group)
-                .cloned()
-                .collect()
-        };
-        if rules.is_empty() {
+        let Some(hits) = self.st.borrow().group_hits(group) else {
             return false;
-        }
-        self.rebuild_package_cards(move |p| rules.iter().any(|rule| rule_matches(rule, p)));
+        };
+        self.rebuild_package_cards(|i, _| hits.contains(i));
         self.ui.set_rule_mode(true);
         true
     }
 
-    fn rebuild_package_cards(self: &Rc<Self>, filter: impl Fn(&VarPackage) -> bool) {
+    fn rebuild_package_cards(self: &Rc<Self>, filter: impl Fn(usize, &VarPackage) -> bool) {
         let mut st = self.st.borrow_mut();
         let mode = st.preview_mode;
         st.key_index.clear();
@@ -8987,7 +8986,7 @@ impl App {
         let mut list: Vec<usize> = all
             .iter()
             .enumerate()
-            .filter(|(_, p)| filter(p))
+            .filter(|(i, p)| filter(*i, p))
             .map(|(i, _)| i)
             .collect();
         list.sort_by(|&a, &b| card_order(&all[a], &all[b]));
@@ -9587,15 +9586,6 @@ impl App {
     // ── 目录树 / 卡片交互 ─────────────────────────────────────
 
     fn select_dir(self: &Rc<Self>, mut dir: PathBuf, row_index: Option<usize>) {
-        {
-            let mut st = self.st.borrow_mut();
-            // 拖动分区标题松手后的那次点击要丢掉，避免顺带选中别的目录。
-            if let Some(at) = st.suppress_tree_click.take()
-                && at.elapsed() < Duration::from_millis(400)
-            {
-                return;
-            }
-        }
         if dir.to_str() == Some(ALL_LIBS) {
             dir = PathBuf::new();
         }
@@ -10051,7 +10041,7 @@ impl App {
         if dir.to_str() == Some(ALL_RULES) {
             let paths = {
                 let st = self.st.borrow();
-                rules_union_paths(&st)
+                rule_group_paths(&st, ALL_RULE_GROUP)
             };
             if paths.is_empty() {
                 return;
@@ -10239,15 +10229,9 @@ impl App {
     }
 
     /// 分区标题/规则分组标题点击：切换展开/收起并持久化。
-    /// 拖完松手的那次点击会被丢掉。
     fn toggle_tree_header(self: &Rc<Self>, index: usize) {
         {
             let mut st = self.st.borrow_mut();
-            if let Some(at) = st.suppress_tree_click.take()
-                && at.elapsed() < Duration::from_millis(400)
-            {
-                return;
-            }
             let Some(row) = st.tree.row_data(index) else { return };
             if row.rule_group {
                 let Some(group) = row.path.strip_prefix("rule-group:") else {
@@ -10718,6 +10702,7 @@ impl App {
         }
         match draft.id {
             Some(id) => {
+                st.tree_rule_hits.remove(&id);
                 if let Some(rule) = st.settings.rules.iter_mut().find(|r| r.id == id) {
                     rule.name = name;
                     rule.group = group;
@@ -10730,7 +10715,7 @@ impl App {
                 }
             }
             None => {
-                let id = st.settings.rules.iter().map(|r| r.id).max().unwrap_or(0) + 1;
+                let id = st.settings.next_rule_id();
                 st.settings.rules.push(settings::PackageRule {
                     id,
                     name,
@@ -11492,760 +11477,235 @@ impl App {
         self.sync_var_picker_checks(&self.st.borrow());
     }
 
-    /// 侧栏行拖拽（分区标题 / 规则；phase：0 按下 / 1 拖动 / 2 松开）。
-    /// 行高、间距与顶部内边距来自界面布局，指针的内容坐标按行号算出。
+    /// 0 按下 / 1 拖动 / 2 松开 / 3 取消。以第一行顶部为原点，行高和间距取自布局。
     fn tree_row_pointer(self: &Rc<Self>, index: usize, phase: i32, y_in_row: f32) {
-        let metrics = tree_row_metrics(&self.ui, &self.st.borrow());
-        let gap = self.ui.get_tree_row_gap();
-        let Some(&(row_top, _)) = metrics.get(index) else {
+        if phase == 3 {
             self.cancel_tree_row_drag();
             return;
+        }
+        if phase == 0 {
+            self.cancel_tree_row_drag();
+        }
+        let height = self.ui.get_tree_row_height();
+        let step = height + self.ui.get_tree_row_gap();
+        let mut st = self.st.borrow_mut();
+        let count = st.tree.row_count();
+        if index >= count || step <= 0.0 || !y_in_row.is_finite() {
+            drop(st);
+            self.cancel_tree_row_drag();
+            return;
+        }
+        let y = index as f32 * step + y_in_row;
+        if phase == 0 {
+            let Some(drag) = TreeDrag::start(&st, index, y) else { return };
+            let end = drag.end();
+            st.tree_drag = Some(drag);
+            drop(st);
+            if end > index + 1 {
+                let mut follow = vec![false; count];
+                follow[index + 1..end].fill(true);
+                self.ui.set_tree_row_follow(ModelRc::new(VecModel::from(follow)));
+            }
+            return;
+        }
+        let Some(mut drag) = st.tree_drag.take() else { return };
+        let dy = y - drag.start_y;
+        let moved = drag.preview_to.is_some();
+        if phase == 1 && !moved && dy.abs() <= DRAG_THRESHOLD {
+            st.tree_drag = Some(drag);
+            return;
+        }
+        let target = if drag.section_end > count {
+            st.tree_dirty = true;
+            None
+        } else if phase == 1 || moved {
+            drag.target(&st, y, step, height)
+        } else {
+            None
         };
-        let pointer_y = row_top + y_in_row;
-        let (is_rule, is_rule_group, is_library_root) = self
-            .st
-            .borrow()
-            .tree
-            .row_data(index)
-            .map_or((false, false, false), |row| {
-                let is_root = row.depth == 0
-                    && row.path != ALL_LIBS
-                    && !row.header
-                    && !row.preset
-                    && !row.rule
-                    && !row.rule_group;
-                (row.rule, row.rule_group, is_root)
-            });
-        if is_rule {
-            self.tree_rule_pointer(index, phase, pointer_y, &metrics, gap);
-            return;
-        }
-        if is_rule_group {
-            self.tree_rule_group_pointer(index, phase, pointer_y, &metrics, gap);
-            return;
-        }
-        if is_library_root {
-            self.tree_library_pointer(index, phase, pointer_y, &metrics, gap);
-            return;
-        }
-
-        match phase {
-            0 => {
-                let follow;
-                {
-                    let mut st = self.st.borrow_mut();
-                    let Some(row) = st.tree.row_data(index) else { return };
-                    if !row.header {
-                        return;
-                    }
-                    let members = tree_header_rows(&st);
-                    if !members.contains(&index) {
-                        return;
-                    }
-                    let n = st.tree.row_count();
-                    let mut marks = vec![false; n];
-                    for (j, mark) in marks.iter_mut().enumerate().skip(index + 1) {
-                        let Some(r) = st.tree.row_data(j) else { break };
-                        if r.header {
-                            break;
-                        }
-                        *mark = true;
-                    }
-                    let tops = members.iter().map(|i| metrics[*i].0).collect();
-                    st.rule_drag = None;
-                    st.rule_group_drag = None;
-                    st.tree_drag = Some(TreeDrag {
-                        from: index,
-                        members,
-                        tops,
-                        start_y: pointer_y,
-                        moved: false,
-                    });
-                    follow = marks;
-                }
-                self.ui
-                    .set_tree_row_follow(ModelRc::from(Rc::new(VecModel::from(follow))));
-            }
-            1 => {
-                let mut visual = None;
-                {
-                    let mut st = self.st.borrow_mut();
-                    let Some(mut drag) = st.tree_drag.take() else { return };
-                    drag.moved = drag.moved || (pointer_y - drag.start_y).abs() > DRAG_THRESHOLD;
-                    if drag.moved {
-                        st.suppress_tree_click = Some(Instant::now());
-                        let from_pos = drag
-                            .members
-                            .iter()
-                            .position(|i| *i == drag.from)
-                            .unwrap_or(0);
-                        let slot =
-                            header_drop_slot(&metrics, &drag.members, drag.from, pointer_y, gap);
-                        let slides = tree_group_slides(
-                            &metrics,
-                            &drag.members,
-                            &drag.tops,
-                            from_pos,
-                            slot,
-                            st.tree.row_count(),
-                            gap,
-                        );
-                        visual = Some((drag.from as i32, pointer_y - drag.start_y, slides));
-                    }
-                    st.tree_drag = Some(drag);
-                }
-                if let Some((row, dy, slides)) = visual {
-                    self.ui.set_tree_drag_row(row);
-                    self.ui.set_tree_drag_dy(dy);
-                    self.ui
-                        .set_tree_row_slides(ModelRc::from(Rc::new(VecModel::from(slides))));
-                }
-            }
-            2 => {
-                let finish;
-                {
-                    let mut st = self.st.borrow_mut();
-                    let drag = st.tree_drag.take();
-                    finish = drag.and_then(|drag| {
-                        drag.moved.then(|| {
-                            st.suppress_tree_click = Some(Instant::now());
-                            let slot = header_drop_slot(
-                                &metrics,
-                                &drag.members,
-                                drag.from,
-                                pointer_y,
-                                gap,
-                            );
-                            (drag.from, slot)
-                        })
-                    });
-                }
-                self.clear_tree_drag_visuals();
-                if let Some((from, slot)) = finish {
-                    self.apply_tree_header_order(from, slot);
-                }
-                self.rebuild_tree_if_dirty();
-            }
-            _ => {}
-        }
-    }
-
-    fn tree_rule_pointer(
-        self: &Rc<Self>,
-        index: usize,
-        phase: i32,
-        pointer_y: f32,
-        metrics: &[(f32, f32)],
-        gap: f32,
-    ) {
-        match phase {
-            0 => {
-                {
-                    let mut st = self.st.borrow_mut();
-                    let Some(row) = st.tree.row_data(index) else {
-                        return;
-                    };
-                    if !row.rule {
-                        return;
-                    }
-                    st.tree_drag = None;
-                    st.rule_group_drag = None;
-                    let display = rule_display_order(&st);
-                    st.rule_drag = Some(RuleDrag {
-                        from: index,
-                        start_y: pointer_y,
-                        moved: false,
-                        display,
-                    });
-                }
-                self.ui.set_tree_row_follow(ModelRc::from(Rc::new(VecModel::from(
-                    Vec::<bool>::new(),
-                ))));
-            }
-            1 => {
-                let visual;
-                {
-                    let mut st = self.st.borrow_mut();
-                    let Some(mut drag) = st.rule_drag.take() else {
-                        return;
-                    };
-                    drag.moved = drag.moved || (pointer_y - drag.start_y).abs() > DRAG_THRESHOLD;
-                    visual = drag.moved.then(|| {
-                        st.suppress_tree_click = Some(Instant::now());
-                        let target = rule_drop_target(
-                            &st,
-                            metrics,
-                            &drag.display,
-                            drag.from,
-                            pointer_y,
-                            gap,
-                        );
-                        let slides = target.as_ref().map_or_else(
-                            || vec![0.0_f32; metrics.len()],
-                            |target| {
-                                rule_drag_slides(
-                                    metrics,
-                                    drag.from,
-                                    target.row,
-                                    target.section_end,
-                                    gap,
-                                )
-                            },
-                        );
-                        (drag.from as i32, pointer_y - drag.start_y, slides)
-                    });
-                    st.rule_drag = Some(drag);
-                }
-                if let Some((row, dy, slides)) = visual {
-                    self.ui.set_tree_drag_row(row);
-                    self.ui.set_tree_drag_dy(dy);
-                    self.ui
-                        .set_tree_row_slides(ModelRc::from(Rc::new(VecModel::from(slides))));
-                }
-            }
-            2 => {
-                let finish;
-                {
-                    let mut st = self.st.borrow_mut();
-                    let drag = st.rule_drag.take();
-                    finish = drag.and_then(|drag| {
-                        if !drag.moved {
-                            return None;
-                        }
-                        st.suppress_tree_click = Some(Instant::now());
-                        rule_drop_target(&st, metrics, &drag.display, drag.from, pointer_y, gap)
-                            .map(|target| (drag.from, target))
-                    });
-                }
-                self.clear_tree_drag_visuals();
-                if let Some((from, target)) = finish {
-                    self.apply_rule_order(from, target);
-                }
-                self.rebuild_tree_if_dirty();
-            }
-            _ => {}
-        }
-    }
-
-    fn tree_library_pointer(
-        self: &Rc<Self>,
-        index: usize,
-        phase: i32,
-        pointer_y: f32,
-        metrics: &[(f32, f32)],
-        gap: f32,
-    ) {
-        match phase {
-            0 => {
-                let follow;
-                {
-                    let mut st = self.st.borrow_mut();
-                    let Some(row) = st.tree.row_data(index) else {
-                        return;
-                    };
-                    if row.depth != 0
-                        || row.path == ALL_LIBS
-                        || row.header
-                        || row.preset
-                        || row.rule
-                        || row.rule_group
-                    {
-                        return;
-                    }
-                    let n = st.tree.row_count();
-                    let Some(header) = (0..n).find(|i| {
-                        st.tree
-                            .row_data(*i)
-                            .is_some_and(|row| row.header && row.path == "header:libs")
-                    }) else {
-                        return;
-                    };
-                    let section_end = (header + 1..n)
-                        .find(|i| st.tree.row_data(*i).is_some_and(|row| row.header))
-                        .unwrap_or(n);
-                    let members: Vec<usize> = (header + 1..section_end)
-                        .filter(|i| {
-                            st.tree.row_data(*i).is_some_and(|row| {
-                                row.depth == 0
-                                    && row.path != ALL_LIBS
-                                    && !row.header
-                                    && !row.preset
-                                    && !row.rule
-                                    && !row.rule_group
-                            })
-                        })
-                        .collect();
-                    if members.len() < 2 || !members.contains(&index) {
-                        return;
-                    }
-                    let tops = members.iter().map(|i| metrics[*i].0).collect();
-                    let mut marks = vec![false; n];
-                    for (j, mark) in marks.iter_mut().enumerate().take(section_end).skip(index + 1) {
-                        let Some(r) = st.tree.row_data(j) else {
-                            break;
-                        };
-                        if r.depth == 0 && r.path != ALL_LIBS {
-                            break;
-                        }
-                        *mark = true;
-                    }
-                    st.tree_drag = None;
-                    st.rule_drag = None;
-                    st.rule_group_drag = None;
-                    st.library_drag = Some(RuleGroupDrag {
-                        from: index,
-                        members,
-                        tops,
-                        section_end,
-                        start_y: pointer_y,
-                        moved: false,
-                    });
-                    follow = marks;
-                }
-                self.ui
-                    .set_tree_row_follow(ModelRc::from(Rc::new(VecModel::from(follow))));
-            }
-            1 => {
-                let visual;
-                {
-                    let mut st = self.st.borrow_mut();
-                    let Some(mut drag) = st.library_drag.take() else {
-                        return;
-                    };
-                    drag.moved = drag.moved || (pointer_y - drag.start_y).abs() > DRAG_THRESHOLD;
-                    visual = drag.moved.then(|| {
-                        st.suppress_tree_click = Some(Instant::now());
-                        let from_pos = drag
-                            .members
-                            .iter()
-                            .position(|i| *i == drag.from)
-                            .unwrap_or(0);
-                        let slot = rule_group_drop_slot(
-                            metrics,
-                            &drag.members,
-                            drag.from,
-                            pointer_y,
-                            drag.section_end,
-                            gap,
-                        );
-                        let mut slides = tree_group_slides(
-                            metrics,
-                            &drag.members,
-                            &drag.tops,
-                            from_pos,
-                            slot,
-                            drag.section_end,
-                            gap,
-                        );
-                        slides.resize(metrics.len(), 0.0);
-                        (drag.from as i32, pointer_y - drag.start_y, slides)
-                    });
-                    st.library_drag = Some(drag);
-                }
-                if let Some((row, dy, slides)) = visual {
-                    self.ui.set_tree_drag_row(row);
-                    self.ui.set_tree_drag_dy(dy);
-                    self.ui
-                        .set_tree_row_slides(ModelRc::from(Rc::new(VecModel::from(slides))));
-                }
-            }
-            2 => {
-                let finish;
-                {
-                    let mut st = self.st.borrow_mut();
-                    let drag = st.library_drag.take();
-                    finish = drag.and_then(|drag| {
-                        if !drag.moved {
-                            return None;
-                        }
-                        st.suppress_tree_click = Some(Instant::now());
-                        let slot = rule_group_drop_slot(
-                            metrics,
-                            &drag.members,
-                            drag.from,
-                            pointer_y,
-                            drag.section_end,
-                            gap,
-                        );
-                        Some((drag.from, slot))
-                    });
-                }
-                self.clear_tree_drag_visuals();
-                if let Some((from, slot)) = finish {
-                    self.apply_library_order(from, slot);
-                }
-                self.rebuild_tree_if_dirty();
-            }
-            _ => {}
-        }
-    }
-
-    fn apply_library_order(self: &Rc<Self>, from_row: usize, slot: usize) {
-        let changed;
-        {
-            let mut st = self.st.borrow_mut();
-            let Some(row) = st.tree.row_data(from_row) else {
-                return;
-            };
-            let key = path_key(Path::new(row.path.as_str()));
-            let Some(from_pos) = st
-                .libs
-                .iter()
-                .position(|lib| path_key(&lib.path) == key)
-            else {
-                return;
-            };
-            let mut order: Vec<usize> = (0..st.libs.len()).collect();
-            order.remove(from_pos);
-            let slot = slot.min(order.len());
-            order.insert(slot, from_pos);
-            changed = order.iter().enumerate().any(|(i, &p)| i != p);
+        if phase == 1 && let Some((movement, _)) = target {
+            let changed = drag.preview_to.replace(movement.to) != Some(movement.to);
+            st.tree_drag = Some(drag);
+            drop(st);
+            self.ui.set_tree_drag_row(movement.from as i32);
+            self.ui.set_tree_drag_dy(dy);
             if changed {
-                let old_libs = st.libs.clone();
-                st.libs = order.iter().map(|&i| old_libs[i].clone()).collect();
-                library::save(&st.libs);
-                st.selected_lib = if st.selected_dir.as_os_str().is_empty() {
-                    None
-                } else {
-                    library_index_for_path(&st.libs, &st.selected_dir)
-                };
+                self.ui.set_tree_row_slides(ModelRc::new(VecModel::from(movement.slides(count, step))));
+            }
+            return;
+        }
+        drop(st);
+        self.clear_tree_drag_visuals();
+        if phase == 2 && let Some((movement, target)) = target {
+            match (drag.rows, target) {
+                (DragRows::Blocks { members, .. }, TreeDrop::Block(slot)) if movement.from != movement.to => {
+                    self.apply_tree_move(movement, slot, &members);
+                }
+                (DragRows::Rule { first, display }, TreeDrop::Rule { group, index }) => {
+                    self.apply_rule_order(movement, display, group, index, first - 1..drag.section_end);
+                }
+                _ => {}
             }
         }
-        if changed {
-            self.rebuild_tree();
-            self.rebuild_libraries();
-        }
-    }
-
-    fn tree_rule_group_pointer(
-        self: &Rc<Self>,
-        index: usize,
-        phase: i32,
-        pointer_y: f32,
-        metrics: &[(f32, f32)],
-        gap: f32,
-    ) {
-        match phase {
-            0 => {
-                let follow;
-                {
-                    let mut st = self.st.borrow_mut();
-                    let Some(row) = st.tree.row_data(index) else {
-                        return;
-                    };
-                    if !row.rule_group {
-                        return;
-                    }
-                    let n = st.tree.row_count();
-                    let Some(header) = (0..n).find(|i| {
-                        st.tree
-                            .row_data(*i)
-                            .is_some_and(|row| row.header && row.path == "header:rules")
-                    }) else {
-                        return;
-                    };
-                    let section_end = (header + 1..n)
-                        .find(|i| st.tree.row_data(*i).is_some_and(|row| row.header))
-                        .unwrap_or(n);
-                    let members: Vec<usize> = (header + 1..section_end)
-                        .filter(|i| {
-                            st.tree
-                                .row_data(*i)
-                                .is_some_and(|row| row.rule_group)
-                        })
-                        .collect();
-                    if members.len() < 2 || !members.contains(&index) {
-                        return;
-                    }
-                    let tops = members.iter().map(|i| metrics[*i].0).collect();
-                    let mut marks = vec![false; n];
-                    for (j, mark) in marks
-                        .iter_mut()
-                        .enumerate()
-                        .take(section_end)
-                        .skip(index + 1)
-                    {
-                        let Some(row) = st.tree.row_data(j) else {
-                            break;
-                        };
-                        if row.rule_group {
-                            break;
-                        }
-                        *mark = true;
-                    }
-                    st.tree_drag = None;
-                    st.rule_drag = None;
-                    st.rule_group_drag = Some(RuleGroupDrag {
-                        from: index,
-                        members,
-                        tops,
-                        section_end,
-                        start_y: pointer_y,
-                        moved: false,
-                    });
-                    follow = marks;
-                }
-                self.ui
-                    .set_tree_row_follow(ModelRc::from(Rc::new(VecModel::from(follow))));
-            }
-            1 => {
-                let visual;
-                {
-                    let mut st = self.st.borrow_mut();
-                    let Some(mut drag) = st.rule_group_drag.take() else {
-                        return;
-                    };
-                    drag.moved = drag.moved || (pointer_y - drag.start_y).abs() > DRAG_THRESHOLD;
-                    visual = drag.moved.then(|| {
-                        st.suppress_tree_click = Some(Instant::now());
-                        let from_pos = drag
-                            .members
-                            .iter()
-                            .position(|i| *i == drag.from)
-                            .unwrap_or(0);
-                        let slot = rule_group_drop_slot(
-                            metrics,
-                            &drag.members,
-                            drag.from,
-                            pointer_y,
-                            drag.section_end,
-                            gap,
-                        );
-                        let mut slides = tree_group_slides(
-                            metrics,
-                            &drag.members,
-                            &drag.tops,
-                            from_pos,
-                            slot,
-                            drag.section_end,
-                            gap,
-                        );
-                        slides.resize(metrics.len(), 0.0);
-                        (
-                            drag.from as i32,
-                            pointer_y - drag.start_y,
-                            slides,
-                        )
-                    });
-                    st.rule_group_drag = Some(drag);
-                }
-                if let Some((row, dy, slides)) = visual {
-                    self.ui.set_tree_drag_row(row);
-                    self.ui.set_tree_drag_dy(dy);
-                    self.ui
-                        .set_tree_row_slides(ModelRc::from(Rc::new(VecModel::from(slides))));
-                }
-            }
-            2 => {
-                let finish;
-                {
-                    let mut st = self.st.borrow_mut();
-                    let drag = st.rule_group_drag.take();
-                    finish = drag.and_then(|drag| {
-                        if !drag.moved {
-                            return None;
-                        }
-                        st.suppress_tree_click = Some(Instant::now());
-                        let slot = rule_group_drop_slot(
-                            metrics,
-                            &drag.members,
-                            drag.from,
-                            pointer_y,
-                            drag.section_end,
-                            gap,
-                        );
-                        Some((drag.from, slot))
-                    });
-                }
-                self.clear_tree_drag_visuals();
-                if let Some((from, slot)) = finish {
-                    self.apply_rule_group_order(from, slot);
-                }
-                self.rebuild_tree_if_dirty();
-            }
-            _ => {}
-        }
+        self.rebuild_tree_if_dirty();
     }
 
     fn clear_tree_drag_visuals(&self) {
         self.ui.set_tree_drag_row(-1);
         self.ui.set_tree_drag_dy(0.0);
-        self.ui.set_tree_row_follow(ModelRc::from(Rc::new(VecModel::from(Vec::<bool>::new()))));
-        self.ui.set_tree_row_slides(ModelRc::from(Rc::new(VecModel::from(Vec::<f32>::new()))));
+        self.ui.set_tree_row_follow(ModelRc::default());
+        self.ui.set_tree_row_slides(ModelRc::default());
     }
 
     fn cancel_tree_row_drag(self: &Rc<Self>) {
         {
-            let mut st = self.st.borrow_mut();
-            st.tree_drag = None;
-            st.rule_drag = None;
-            st.rule_group_drag = None;
-            st.library_drag = None;
+            let Ok(mut st) = self.st.try_borrow_mut() else { return };
+            if st.tree_drag.take().is_none() {
+                return;
+            }
         }
         self.clear_tree_drag_visuals();
         self.rebuild_tree_if_dirty();
     }
 
     fn rebuild_tree_if_dirty(&self) {
-        if self.st.borrow_mut().tree_dirty {
-            self.st.borrow_mut().tree_dirty = false;
+        let dirty = self.st.borrow().tree_dirty;
+        if dirty {
             self.rebuild_tree();
         }
     }
 
-    fn apply_tree_header_order(self: &Rc<Self>, from: usize, slot: usize) {
-        let changed;
-        {
-            let mut st = self.st.borrow_mut();
-            let Some(row) = st.tree.row_data(from) else { return };
-            if !row.header {
-                return;
-            }
+    fn apply_tree_move(&self, movement: RowMove, slot: usize, members: &[usize]) {
+        let mut st = self.st.borrow_mut();
+        let Some(row) = st.tree.row_data(movement.from) else { return };
+        // 扫描或勾选变化不影响排序；若排序对象本身变了，旧槽位不再有效。
+        if st.tree_dirty {
+            let paths = members.iter().filter_map(|&i| st.tree.row_data(i).map(|r| r.path));
+            let same = if row.header {
+                paths.eq(st.settings.preview_sections.iter().map(|key| format!("header:{key}")))
+            } else if row.rule_group {
+                paths.eq(rule_group_options(&st).iter().map(|g| format!("rule-group:{g}")))
+            } else {
+                paths.eq(st.libs.iter().filter(|l| !l.path.as_os_str().is_empty())
+                    .map(|l| l.path.display().to_string()))
+            };
+            if !same { return; }
+        }
+        if row.header {
             let Some(key) = row.path.strip_prefix("header:") else { return };
-            let key = key.to_string();
-            let mut order: Vec<String> = st
-                .settings
-                .preview_sections
-                .iter()
-                .filter(|k| k.as_str() != key)
-                .cloned()
-                .collect();
+            let order = &mut st.settings.preview_sections;
+            let Some(pos) = order.iter().position(|k| k == key) else { return };
+            let key = order.remove(pos);
             order.insert(slot.min(order.len()), key);
-            changed = order != st.settings.preview_sections;
-            if changed {
-                st.settings.preview_sections = order;
-                settings::save(&st.settings);
+            settings::save(&st.settings);
+        } else if row.rule_group {
+            let Some(group) = row.path.strip_prefix("rule-group:") else { return };
+            let mut groups = rule_group_options(&st);
+            let Some(pos) = groups.iter().position(|g| g == group) else { return };
+            let group = groups.remove(pos);
+            groups.insert(slot.min(groups.len()), group);
+            // 未分组仍在最前，组内顺序不变；只移动规则，不复制所有条件和手选包。
+            st.settings.rules.sort_by_cached_key(|rule| {
+                groups.iter().position(|g| g == rule.group.trim())
+            });
+            settings::save(&st.settings);
+        } else {
+            let key = path_key(Path::new(row.path.as_str()));
+            let Some(from) = st.libs.iter().position(|lib| path_key(&lib.path) == key) else {
+                return;
+            };
+            let Some((to, _)) = st.libs.iter().enumerate()
+                .filter(|(_, lib)| !lib.path.as_os_str().is_empty()).nth(slot) else { return };
+            let order = RowMove { from, to, len: 1 };
+            let lib = st.libs.remove(from);
+            st.libs.insert(to, lib);
+            library::save(&st.libs);
+            // 库卡片和异步封面回填都按库下标寻址，跟着同一份排列一起移动。
+            st.selected_lib = st.selected_lib.map(|i| order.new_index(i));
+            for i in st.cover_index.values_mut().flatten() {
+                *i = order.new_index(*i);
             }
+            order.apply(&st.libs_model);
         }
-        if changed {
-            self.rebuild_tree();
+        if !st.tree_dirty {
+            movement.apply(&st.tree);
         }
     }
 
-    fn apply_rule_order(self: &Rc<Self>, from_row: usize, drop: RuleDrop) {
-        let changed;
-        let source_group;
-        let target_group = drop.group;
-        {
-            let mut st = self.st.borrow_mut();
-            let Some(row) = st.tree.row_data(from_row) else {
-                return;
-            };
-            let Some(id) = rule_row_id(&row) else {
-                return;
-            };
-            let display = rule_display_order(&st);
-            let Some(source_pos) = display.iter().position(|(rule_id, _)| *rule_id == id) else {
-                return;
-            };
-            source_group = display[source_pos].1.clone();
-            let ordered = move_rule_entry(&display, id, &target_group, drop.index);
-            changed = ordered != display;
-            if changed {
-                let mut by_id: HashMap<u64, settings::PackageRule> = st
-                    .settings
-                    .rules
-                    .drain(..)
-                    .map(|rule| (rule.id, rule))
-                    .collect();
-                let mut rules = Vec::with_capacity(ordered.len());
-                for (rule_id, group) in ordered {
-                    if let Some(mut rule) = by_id.remove(&rule_id) {
-                        rule.group = group;
-                        rules.push(rule);
-                    }
-                }
-                st.settings.rules = rules;
-                prune_rule_groups(&mut st.settings);
-                settings::save(&st.settings);
-            }
-        }
-        if !changed {
+    fn apply_rule_order(
+        self: &Rc<Self>,
+        movement: RowMove,
+        display: Vec<(u64, String)>,
+        target_group: String,
+        index: usize,
+        section: std::ops::Range<usize>,
+    ) {
+        let mut st = self.st.borrow_mut();
+        if st.tree_dirty && display != rule_display_order(&st) {
+            // 不能按旧下标插入已被删除、改名或重新排序的组。
             return;
         }
-        let refresh_cards = {
-            let mut st = self.st.borrow_mut();
-            let mut refresh = false;
-            if let Some(active) = st.active_rule_group.clone()
-                && active != ALL_RULE_GROUP
-            {
-                if !st
-                    .settings
-                    .rules
-                    .iter()
-                    .any(|rule| rule.group.trim() == active)
-                {
-                    st.active_rule_group = None;
-                    refresh = true;
-                    remember_nav(&mut st);
-                } else if source_group != target_group
-                    && (active == source_group || active == target_group)
-                {
-                    refresh = true;
+        let Some(id) = st.tree.row_data(movement.from).as_ref().and_then(rule_row_id) else { return };
+        let Some((_, source_group)) = display.iter().find(|(key, _)| *key == id) else { return };
+        let ordered = move_rule_entry(&display, id, &target_group, index);
+        if ordered == display { return; }
+        let positions: HashMap<_, _> = ordered.iter().enumerate().map(|(i, (id, _))| (*id, i)).collect();
+        st.settings.rules.sort_by_cached_key(|rule| positions.get(&rule.id).copied());
+        if source_group == &target_group {
+            settings::save(&st.settings);
+            if !st.tree_dirty {
+                movement.apply(&st.tree);
+            }
+            return;
+        }
+        let refresh = !st.search_active && st.active_rule_group.as_ref()
+            .is_some_and(|g| g == source_group || g == &target_group);
+        let Some(rule) = st.settings.rules.iter_mut().find(|r| r.id == id) else { return };
+        rule.group = target_group;
+        prune_rule_groups(&mut st.settings);
+        let removed = st.active_rule_group.as_ref() == Some(source_group)
+            && !st.settings.rules.iter().any(|r| r.group.trim() == source_group);
+        if removed {
+            st.active_rule_group = None;
+            st.tree_dirty = true;
+            if !st.search_active {
+                restore_cards_page(&mut st);
+            }
+            remember_nav(&mut st);
+        } else {
+            settings::save(&st.settings);
+        }
+        if !st.tree_dirty {
+            // 跨组可能移空一个组，或把规则放进折叠组；只替换规则分区。
+            let start = section.start;
+            let label = self.ui.global::<I18n>().get_all_libraries();
+            let rows = rule_tree_rows(&st, label);
+            for _ in rows.len()..section.len() {
+                st.tree.remove(start + rows.len());
+            }
+            for (i, row) in rows.into_iter().enumerate() {
+                if i >= section.len() {
+                    st.tree.insert(start + i, row);
+                } else if st.tree.row_data(start + i).as_ref() != Some(&row) {
+                    st.tree.set_row_data(start + i, row);
                 }
             }
-            refresh
-        };
-        self.rebuild_tree();
-        if refresh_cards {
-            if self.st.borrow().page == 1 {
+        }
+        if refresh && st.page != 1 {
+            st.cards_dirty = true;
+        } else if refresh {
+            drop(st);
+            if removed {
                 self.rebuild_cards();
+                let st = self.st.borrow();
+                let restore = cards_view_key(&st).map(|key| (key, st.card_page));
+                drop(st);
+                if let Some((key, page)) = restore {
+                    self.schedule_cards_scroll(key, page);
+                }
             } else {
-                self.st.borrow_mut().cards_dirty = true;
+                self.rebuild_cards_keep_scroll();
             }
-        }
-    }
-
-    fn apply_rule_group_order(self: &Rc<Self>, from_row: usize, slot: usize) {
-        let changed;
-        {
-            let mut st = self.st.borrow_mut();
-            let Some(row) = st.tree.row_data(from_row) else {
-                return;
-            };
-            let Some(group) = row.path.strip_prefix("rule-group:") else {
-                return;
-            };
-            let group = group.to_string();
-            let mut groups: Vec<String> = Vec::new();
-            for rule in &st.settings.rules {
-                let name = rule.group.trim();
-                if !name.is_empty() && !groups.iter().any(|g| g == name) {
-                    groups.push(name.to_string());
-                }
-            }
-            let Some(from_pos) = groups.iter().position(|g| *g == group) else {
-                return;
-            };
-            let mut order = groups.clone();
-            order.remove(from_pos);
-            let slot = slot.min(order.len());
-            order.insert(slot, group);
-            changed = order != groups;
-            if changed {
-                let mut rules = Vec::with_capacity(st.settings.rules.len());
-                rules.extend(
-                    st.settings
-                        .rules
-                        .iter()
-                        .filter(|rule| rule.group.trim().is_empty())
-                        .cloned(),
-                );
-                for name in &order {
-                    rules.extend(
-                        st.settings
-                            .rules
-                            .iter()
-                            .filter(|rule| rule.group.trim() == name)
-                            .cloned(),
-                    );
-                }
-                st.settings.rules = rules;
-                settings::save(&st.settings);
-            }
-        }
-        if changed {
-            self.rebuild_tree();
         }
     }
 
@@ -12950,6 +12410,7 @@ impl App {
                     .map(|r| r.group.trim().to_string())
                     .unwrap_or_default();
                 st.settings.rules.retain(|r| r.id != id);
+                st.tree_rule_hits.remove(&id);
                 prune_rule_groups(&mut st.settings);
                 settings::save(&st.settings);
                 let mut refresh_any = st.active_rule == Some(id);
@@ -14167,71 +13628,148 @@ fn rule_matches(rule: &settings::PackageRule, p: &VarPackage) -> bool {
     })
 }
 
-/// 规则分区里的一条规则行；depth 0 = 未分组，1 = 组内。
-fn rule_tree_row(st: &State, rule: &settings::PackageRule, depth: i32) -> TreeRow {
-    let matched = rule_paths(st, rule);
-    let count = matched.len() as i32;
-    let selected_count = matched
-        .iter()
-        .filter(|p| mode_vars(st).contains(*p))
-        .count() as i32;
-    let check_state = if selected_count == 0 {
-        0
-    } else if selected_count >= count {
-        1
+/// 每个包一位。分组和「全部」用按位或去重，同一包命中多条规则也只计一次。
+#[derive(Clone, Default)]
+struct RuleHits(Vec<u64>);
+
+impl State {
+    fn ensure_rule_hits(&mut self) {
+        for rule in &self.settings.rules {
+            self.tree_rule_hits.entry(rule.id).or_insert_with(|| {
+                RuleHits::matching(&self.all, |p| rule_matches(rule, p))
+            });
+        }
+    }
+
+    // 规则分区收起或扫描结果到达但拖动还没结束时，卡片仍需按新数据过滤。
+    fn hits_for(&self, rule: &settings::PackageRule) -> std::borrow::Cow<'_, RuleHits> {
+        match self.tree_rule_hits.get(&rule.id) {
+            Some(hits) => std::borrow::Cow::Borrowed(hits),
+            None => std::borrow::Cow::Owned(RuleHits::matching(&self.all, |p| rule_matches(rule, p))),
+        }
+    }
+
+    fn group_hits(&self, group: &str) -> Option<RuleHits> {
+        let mut result = None;
+        for rule in &self.settings.rules {
+            if group == ALL_RULE_GROUP || rule.group.trim() == group {
+                result.get_or_insert_with(RuleHits::default).merge(&self.hits_for(rule));
+            }
+        }
+        result
+    }
+}
+
+impl RuleHits {
+    fn matching(all: &[VarPackage], matches: impl Fn(&VarPackage) -> bool) -> Self {
+        let mut bits = vec![0; all.len().div_ceil(64)];
+        for (i, p) in all.iter().enumerate() {
+            if matches(p) {
+                bits[i / 64] |= 1 << (i % 64);
+            }
+        }
+        Self(bits)
+    }
+
+    fn contains(&self, i: usize) -> bool {
+        self.0.get(i / 64).is_some_and(|word| word & (1 << (i % 64)) != 0)
+    }
+
+    fn merge(&mut self, other: &Self) {
+        self.0.resize(other.0.len(), 0);
+        for (word, mask) in self.0.iter_mut().zip(&other.0) {
+            *word |= mask;
+        }
+    }
+
+    fn union<'a>(sets: impl Iterator<Item = &'a Self>) -> Self {
+        let mut result = Self::default();
+        for set in sets { result.merge(set); }
+        result
+    }
+
+    fn counts(&self, selected: &Self) -> TreeRow {
+        let count = self.0.iter().map(|w| w.count_ones() as i32).sum();
+        let selected_count = self.0.iter().zip(&selected.0)
+            .map(|(w, s)| (w & s).count_ones() as i32).sum();
+        TreeRow {
+            count,
+            selected_count,
+            check_state: if selected_count == 0 { 0 } else if selected_count == count { 1 } else { 2 },
+            ..Default::default()
+        }
+    }
+}
+
+fn rule_tree_rows(
+    st: &State,
+    all_label: slint::SharedString,
+) -> Vec<TreeRow> {
+    let hits = &st.tree_rule_hits;
+    let vars = mode_vars(st);
+    let selected = if vars.is_empty() || hits.is_empty() {
+        RuleHits(Vec::new())
     } else {
-        2
+        RuleHits::matching(&st.all, |p| vars.contains(&p.path))
     };
-    TreeRow {
+    let mut rows = vec![TreeRow {
+        label: all_label,
+        path: ALL_RULES.into(),
+        selected: st.active_rule_group.as_deref() == Some(ALL_RULE_GROUP),
+        ..RuleHits::union(hits.values()).counts(&selected)
+    }];
+    let rule_row = |rule: &settings::PackageRule, depth| TreeRow {
         label: rule.name.clone().into(),
         path: format!("rule:{}", rule.id).into(),
         depth,
-        has_children: false,
-        expanded: false,
         selected: st.active_rule == Some(rule.id),
-        header: false,
-        preset: false,
         rule: true,
-        rule_group: false,
-        ancestor: false,
-        check_disabled: false,
-        fresh: false,
-        count,
-        selected_count,
-        check_state,
+        ..hits[&rule.id].counts(&selected)
+    };
+    let mut groups: Vec<(&str, Vec<&settings::PackageRule>)> = Vec::new();
+    for rule in &st.settings.rules {
+        let group = rule.group.trim();
+        if group.is_empty() {
+            rows.push(rule_row(rule, 0));
+        } else if let Some((_, list)) = groups.iter_mut().find(|(name, _)| *name == group) {
+            list.push(rule);
+        } else {
+            groups.push((group, vec![rule]));
+        }
     }
+    for (group, rules) in groups {
+        let expanded = !st.settings.rule_groups_collapsed.iter().any(|name| name == group);
+        let matched = RuleHits::union(rules.iter().map(|rule| &hits[&rule.id]));
+        rows.push(TreeRow {
+            label: group.into(),
+            path: format!("rule-group:{group}").into(),
+            has_children: true,
+            expanded,
+            selected: st.active_rule_group.as_deref() == Some(group),
+            rule_group: true,
+            ancestor: rules.iter().any(|rule| st.active_rule == Some(rule.id)),
+            ..matched.counts(&selected)
+        });
+        if expanded {
+            rows.extend(rules.into_iter().map(|rule| rule_row(rule, 1)));
+        }
+    }
+    rows
 }
 
 /// 一条规则命中的库包路径。
 fn rule_paths(st: &State, rule: &settings::PackageRule) -> Vec<PathBuf> {
-    st.all
-        .iter()
-        .filter(|p| rule_matches(rule, p))
-        .map(|p| p.path.clone())
-        .collect()
+    hit_paths(st, &st.hits_for(rule))
 }
 
-/// 所有规则命中包的并集。
-fn rules_union_paths(st: &State) -> Vec<PathBuf> {
-    st.all
-        .iter()
-        .filter(|p| st.settings.rules.iter().any(|rule| rule_matches(rule, p)))
-        .map(|p| p.path.clone())
-        .collect()
+fn hit_paths(st: &State, hits: &RuleHits) -> Vec<PathBuf> {
+    st.all.iter().enumerate().filter(|(i, _)| hits.contains(*i))
+        .map(|(_, p)| p.path.clone()).collect()
 }
 
 /// 某分组内所有规则命中包的并集。
 fn rule_group_paths(st: &State, group: &str) -> Vec<PathBuf> {
-    st.all
-        .iter()
-        .filter(|p| {
-            st.settings
-                .rules
-                .iter()
-                .any(|rule| rule.group.trim() == group && rule_matches(rule, p))
-        })
-        .map(|p| p.path.clone())
-        .collect()
+    st.group_hits(group).map(|hits| hit_paths(st, &hits)).unwrap_or_default()
 }
 
 /// 规则分组下拉里已有的分组：按首次出现顺序，区分大小写。
@@ -14390,94 +13928,6 @@ fn save_cards_scroll(ui: &MainWindow, st: &mut State) {
     st.scroll_memo.insert((key, st.card_page), y.max(0.0));
 }
 
-/// 预览侧栏每行的内容坐标（顶 y、行高），几何来自界面布局属性。
-fn tree_row_metrics(ui: &MainWindow, st: &State) -> Vec<(f32, f32)> {
-    let n = st.tree.row_count();
-    let mut out = Vec::with_capacity(n);
-    let height = ui.get_tree_row_height();
-    let step = height + ui.get_tree_row_gap();
-    let mut y = ui.get_tree_pad_top();
-    for _ in 0..n {
-        out.push((y, height));
-        y += step;
-    }
-    out
-}
-
-/// 当前模型里的分区标题行下标（按视觉顺序）。
-fn tree_header_rows(st: &State) -> Vec<usize> {
-    (0..st.tree.row_count())
-        .filter(|i| st.tree.row_data(*i).is_some_and(|row| row.header))
-        .collect()
-}
-
-/// 分区落点：按「分区中心」判。返回应插入到其余分区里的槽位。
-fn header_drop_slot(
-    metrics: &[(f32, f32)],
-    members: &[usize],
-    from: usize,
-    pointer_y: f32,
-    gap: f32,
-) -> usize {
-    let list_end = metrics
-        .last()
-        .map(|(top, height)| top + height + gap)
-        .unwrap_or(0.0);
-    block_drop_slot(metrics, members, from, pointer_y, list_end)
-}
-
-/// 规则分组落点：只比较分组标题，最后一个分组的底部止于规则分区末尾。
-fn rule_group_drop_slot(
-    metrics: &[(f32, f32)],
-    members: &[usize],
-    from: usize,
-    pointer_y: f32,
-    section_end: usize,
-    gap: f32,
-) -> usize {
-    let list_end = metrics
-        .get(section_end)
-        .map(|(top, _)| *top)
-        .unwrap_or_else(|| {
-            metrics
-                .last()
-                .map(|(top, height)| top + height + gap)
-                .unwrap_or(0.0)
-        });
-    block_drop_slot(metrics, members, from, pointer_y, list_end)
-}
-
-fn block_drop_slot(
-    metrics: &[(f32, f32)],
-    members: &[usize],
-    from: usize,
-    pointer_y: f32,
-    list_end: f32,
-) -> usize {
-    let section_end = |start: usize| -> f32 {
-        members
-            .iter()
-            .copied()
-            .find(|i| *i > start)
-            .map(|next| metrics[next].0)
-            .unwrap_or(list_end)
-    };
-    let drag_slot = members.iter().position(|i| *i == from).unwrap_or(0);
-    let remaining: Vec<usize> = members
-        .iter()
-        .enumerate()
-        .filter(|(slot, _)| *slot != drag_slot)
-        .map(|(_, i)| *i)
-        .collect();
-    remaining
-        .iter()
-        .filter(|start| {
-            let top = metrics[**start].0;
-            top + (section_end(**start) - top) / 2.0 < pointer_y
-        })
-        .count()
-}
-
 fn rule_row_id(row: &TreeRow) -> Option<u64> {
     row.path.strip_prefix("rule:").and_then(|id| id.parse().ok())
 }
@@ -14527,210 +13977,42 @@ fn move_rule_entry(
     ordered
 }
 
-fn display_group_bounds(display: &[(u64, String)], group: &str) -> (usize, usize) {
-    let start = display
-        .iter()
-        .position(|(_, g)| g == group)
-        .unwrap_or(0);
-    let end = display
-        .iter()
-        .rposition(|(_, g)| g == group)
-        .map(|i| i + 1)
-        .unwrap_or(start);
-    (start, end)
-}
-
 /// 规则拖动落点：返回让位槽位、目标分组，以及完整规则顺序里的插入下标。
 fn rule_drop_target(
     st: &State,
-    metrics: &[(f32, f32)],
     display: &[(u64, String)],
-    from_row: usize,
-    pointer_y: f32,
-    gap: f32,
-) -> Option<RuleDrop> {
-    let row_count = st.tree.row_count();
-    let header = (0..row_count).find(|i| {
-        st.tree
-            .row_data(*i)
-            .is_some_and(|row| row.header && row.path == "header:rules")
-    })?;
-    let section_end = (header + 1..row_count)
-        .find(|i| st.tree.row_data(*i).is_some_and(|row| row.header))
-        .unwrap_or(row_count);
-    let all_row = (header + 1..section_end)
-        .find(|i| st.tree.row_data(*i).is_some_and(|row| row.path == ALL_RULES))
-        .unwrap_or(header + 1);
-    if !(all_row + 1..section_end)
-        .any(|i| st.tree.row_data(i).is_some_and(|row| row.rule))
-    {
-        return None;
+    rows: std::ops::Range<usize>,
+    y: f32,
+    step: f32,
+    height: f32,
+) -> Option<(usize, String, usize)> {
+    let i = (y / step) as usize;
+    if i < rows.start {
+        return Some((rows.start, String::new(), 0));
     }
-    let top_row = all_row + 1;
-    if display.is_empty() || from_row >= row_count {
-        return None;
+    if i >= rows.end {
+        return Some((rows.end, display.last()?.1.clone(), display.len()));
     }
-    let top = metrics.get(top_row)?.0;
-    let top_drop = || RuleDrop {
-        row: top_row,
-        section_end,
-        group: String::new(),
-        index: 0,
-    };
-    if pointer_y < top {
-        return Some(top_drop());
-    }
-    let section_bottom = metrics
-        .get(section_end)
-        .map(|(top, _)| *top)
-        .unwrap_or_else(|| {
-            metrics
-                .last()
-                .map(|(top, height)| top + height + gap)
-                .unwrap_or(pointer_y)
-        });
-    if pointer_y >= section_bottom {
-        let group = (all_row..section_end)
-            .rev()
-            .find_map(|i| {
-                let row = st.tree.row_data(i)?;
-                row.rule_group
-                    .then(|| row.path.strip_prefix("rule-group:").map(str::to_string))
-                    .flatten()
-            })
-            .unwrap_or_default();
-        return Some(RuleDrop {
-            row: section_end,
-            section_end,
-            group,
-            index: display.len(),
-        });
-    }
-    for i in all_row..section_end {
-        let (top, height) = *metrics.get(i)?;
-        if pointer_y >= top + height + gap {
-            continue;
+    let row = st.tree.row_data(i)?;
+    let before = y < i as f32 * step + height / 2.0;
+    if row.rule_group {
+        let group = row.path.strip_prefix("rule-group:")?;
+        if !row.expanded {
+            // 折叠标题的整个区域都表示追加到该组，不展开、不打乱隐藏行。
+            let end = display.iter().rposition(|(_, g)| g == group)? + 1;
+            return Some((i + 1, group.to_owned(), end));
         }
-        let row = st.tree.row_data(i)?;
-        if row.path == ALL_RULES {
-            return Some(top_drop());
+        let start = display.iter().position(|(_, g)| g == group)?;
+        if before {
+            let prev = start.checked_sub(1).map(|j| display[j].1.clone()).unwrap_or_default();
+            return Some((i, prev, start));
         }
-        if row.rule_group {
-            let group = row.path.strip_prefix("rule-group:")?.to_string();
-            let (start, end) = display_group_bounds(display, &group);
-            if row.expanded && pointer_y < top + height / 2.0 {
-                let prev_group = if start == 0 {
-                    String::new()
-                } else {
-                    display[start - 1].1.clone()
-                };
-                return Some(RuleDrop {
-                    row: i,
-                    section_end,
-                    group: prev_group,
-                    index: start,
-                });
-            }
-            let index = if row.expanded { start } else { end };
-            return Some(RuleDrop {
-                row: i + 1,
-                section_end,
-                group,
-                index,
-            });
-        }
-        if row.rule {
-            let id = rule_row_id(&row)?;
-            let pos = display.iter().position(|(rule_id, _)| *rule_id == id)?;
-            let before = pointer_y < top + height / 2.0;
-            return Some(RuleDrop {
-                row: if before { i } else { i + 1 },
-                section_end,
-                group: display[pos].1.clone(),
-                index: if before { pos } else { pos + 1 },
-            });
-        }
+        return Some((i + 1, group.to_owned(), start));
     }
-    None
-}
-
-fn rule_drag_slides(
-    metrics: &[(f32, f32)],
-    from: usize,
-    target: usize,
-    section_end: usize,
-    gap: f32,
-) -> Vec<f32> {
-    let mut out = vec![0.0_f32; metrics.len()];
-    if from >= out.len() || target == from || target == from + 1 {
-        return out;
-    }
-    let step = metrics
-        .first()
-        .map(|(_, height)| *height + gap)
-        .unwrap_or(0.0);
-    let end = section_end.min(out.len());
-    if target > from {
-        for slot in out.iter_mut().take(target.min(end)).skip(from + 1) {
-            *slot = -step;
-        }
-    } else {
-        for slot in out.iter_mut().take(from.min(end)).skip(target) {
-            *slot = step;
-        }
-    }
-    out
-}
-
-/// 组内让位偏移表（下标 = 模型行下标）。被拖行跟手，不在这里。
-fn tree_group_slides(
-    metrics: &[(f32, f32)],
-    members: &[usize],
-    tops: &[f32],
-    from_pos: usize,
-    slot: usize,
-    n_rows: usize,
-    gap: f32,
-) -> Vec<f32> {
-    let mut out = vec![0.0_f32; n_rows];
-    let m = members.len();
-    if m == 0 || from_pos >= m || tops.len() != m {
-        return out;
-    }
-    let block_h = |p: usize| -> f32 {
-        let start = members[p];
-        let end = if p + 1 < m { members[p + 1] } else { n_rows };
-        let start_top = metrics.get(start).map(|(t, _)| *t).unwrap_or(0.0);
-        let mut bottom = start_top;
-        for r in start..end {
-            if let Some(&(t, h)) = metrics.get(r) {
-                bottom = bottom.max(t + h);
-            }
-        }
-        (bottom - start_top).max(0.0) + gap
-    };
-    let mut order: Vec<usize> = (0..m).filter(|p| *p != from_pos).collect();
-    order.insert(slot.min(order.len()), from_pos);
-    let mut y = tops.first().copied().unwrap_or(0.0);
-    let mut final_top = vec![0.0_f32; m];
-    for p in &order {
-        final_top[*p] = y;
-        y += block_h(*p);
-    }
-    for p in 0..m {
-        if p != from_pos {
-            out[members[p]] = final_top[p] - tops[p];
-        }
-    }
-    let mut owner: Option<usize> = None;
-    for r in 0..n_rows {
-        if members.contains(&r) {
-            owner = Some(r);
-        } else if let Some(h) = owner {
-            out[r] = out[h];
-        }
-    }
-    out
+    let id = rule_row_id(&row)?;
+    let pos = display.iter().position(|(rule_id, _)| *rule_id == id)?;
+    let offset = usize::from(!before);
+    Some((i + offset, display[pos].1.clone(), pos + offset))
 }
 
 #[derive(Clone, Copy)]
@@ -15291,8 +14573,13 @@ fn refresh_selected_cards(st: &mut State) {
 
 /// 刷新目录树的三态勾选（全选 / 部分 / 未选）。
 fn refresh_tree_checks(st: &mut State) {
+    // 扫描替换了包、规则编辑或拖动中的重建都由随后的 rebuild_tree 统一处理。
+    if st.tree_dirty || (st.settings.preview_rules_expanded && st.tree_rule_hits.len() != st.settings.rules.len()) {
+        return;
+    }
     let vars = mode_vars(st);
     let presets = mode_presets(st);
+    let mut rules = Vec::new().into_iter();
     let updates: Vec<(usize, i32, i32)> = (0..st.tree.row_count())
         .filter_map(|i| {
             let row = st.tree.row_data(i)?;
@@ -15300,61 +14587,13 @@ fn refresh_tree_checks(st: &mut State) {
                 return None;
             }
             if row.path == ALL_RULES {
-                let matched = rules_union_paths(st);
-                let total = matched.len();
-                let selected = matched
-                    .iter()
-                    .filter(|p| vars.contains(*p))
-                    .count();
-                let state = if selected == 0 {
-                    0
-                } else if selected >= total {
-                    1
-                } else {
-                    2
-                };
-                return (row.check_state != state || row.selected_count != selected as i32)
-                    .then_some((i, selected as i32, state));
+                rules = rule_tree_rows(st, row.label.clone()).into_iter();
             }
-            if row.rule_group {
-                let group = row.path.strip_prefix("rule-group:")?;
-                let matched = rule_group_paths(st, group);
-                let total = matched.len();
-                let selected = matched
-                    .iter()
-                    .filter(|p| vars.contains(*p))
-                    .count();
-                let state = if selected == 0 {
-                    0
-                } else if selected >= total {
-                    1
-                } else {
-                    2
-                };
-                return (row.check_state != state || row.selected_count != selected as i32)
-                    .then_some((i, selected as i32, state));
-            }
-            if row.rule {
-                let id = row
-                    .path
-                    .strip_prefix("rule:")
-                    .and_then(|s| s.parse::<u64>().ok())?;
-                let rule = st.settings.rules.iter().find(|r| r.id == id)?;
-                let matched = rule_paths(st, rule);
-                let total = matched.len();
-                let selected = matched
-                    .iter()
-                    .filter(|p| vars.contains(*p))
-                    .count();
-                let state = if selected == 0 {
-                    0
-                } else if selected >= total {
-                    1
-                } else {
-                    2
-                };
-                return (row.check_state != state || row.selected_count != selected as i32)
-                    .then_some((i, selected as i32, state));
+            if row.path == ALL_RULES || row.rule_group || row.rule {
+                let updated = rules.next()?;
+                debug_assert_eq!(row.path, updated.path);
+                return (row.check_state != updated.check_state || row.selected_count != updated.selected_count)
+                    .then_some((i, updated.selected_count, updated.check_state));
             }
             if row.preset {
                 let key = row.path.as_str().strip_prefix("preset:").unwrap_or("");
@@ -16066,18 +15305,31 @@ mod tests {
     }
 
     #[test]
+    fn rule_hits_deduplicate_across_words_and_refresh_selection() {
+        let a = RuleHits(vec![1 << 63, 1, 2]);
+        let b = RuleHits(vec![0, 3, 2]);
+        let hits = RuleHits::union([&a, &b].into_iter());
+        assert!(hits.contains(63) && hits.contains(64) && hits.contains(129));
+        assert!(!hits.contains(128) && !hits.contains(192));
+        let partial = hits.counts(&a);
+        assert_eq!((partial.count, partial.selected_count, partial.check_state), (4, 3, 2));
+        assert_eq!(hits.counts(&hits).check_state, 1);
+        assert_eq!(hits.counts(&RuleHits::default()).check_state, 0);
+    }
+
+    #[test]
     fn rule_drag_slides_only_moves_gap_rows() {
-        let metrics = vec![(0.0, 30.0); 6];
+        let slides = |from, to| RowMove { from, to, len: 1 }.slides(6, 33.0);
         assert_eq!(
-            rule_drag_slides(&metrics, 1, 4, 6, 3.0),
+            slides(1, 3),
             vec![0.0, 0.0, -33.0, -33.0, 0.0, 0.0]
         );
         assert_eq!(
-            rule_drag_slides(&metrics, 4, 1, 6, 3.0),
+            slides(4, 1),
             vec![0.0, 33.0, 33.0, 33.0, 0.0, 0.0]
         );
         assert_eq!(
-            rule_drag_slides(&metrics, 2, 3, 6, 3.0),
+            slides(2, 2),
             vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
         );
     }

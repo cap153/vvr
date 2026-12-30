@@ -158,7 +158,8 @@ export component TreeRowView inherits Rectangle {
         root.tree-row-slides.length > root.row-index
             ? root.tree-row-slides[root.row-index]
             : 0px;
-    animate slide-y { duration: 150ms; easing: ease-out; }
+    // 松手后同一行槽位已换成新内容，不要把旧内容的让位动画带回来。
+    animate slide-y { duration: root.tree-drag-row >= 0 ? 150ms : 0ms; easing: ease-out; }
 
     callback selected();
     callback toggled();
@@ -181,10 +182,13 @@ export component TreeRowView inherits Rectangle {
         height: 100%;
         changed has-hover => { root.hover = row-touch.has-hover; }
         clicked => {
-            if (root.item.header) {
-                root.header-toggle(root.row-index);
-            } else {
-                root.selected();
+            // Slint 先发 clicked 再发 up。按手势判断，停住多久都不应触发点击。
+            if (!root.dragging) {
+                if (root.item.header) {
+                    root.header-toggle(root.row-index);
+                } else {
+                    root.selected();
+                }
             }
         }
         pointer-event(event) => {
@@ -192,6 +196,8 @@ export component TreeRowView inherits Rectangle {
                 root.row-pointer(root.row-index, 0, self.mouse-y);
             } else if (event.kind == PointerEventKind.up && event.button == PointerEventButton.left) {
                 root.row-pointer(root.row-index, 2, self.mouse-y);
+            } else if (event.kind == PointerEventKind.cancel) {
+                root.row-pointer(root.row-index, 3, self.mouse-y);
             }
             return EventResult.reject;
         }

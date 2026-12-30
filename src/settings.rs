@@ -1,7 +1,7 @@
 //! 应用设置的持久化：显示语言、侧栏宽度、游戏本体（AddonPackages）列表。
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -282,6 +282,14 @@ impl Settings {
         }
     }
 
+    pub fn next_rule_id(&self) -> u64 {
+        let mut id = self.rules.iter().map(|r| r.id).max().unwrap_or(0).wrapping_add(1);
+        while self.rules.iter().any(|r| r.id == id) {
+            id = id.wrapping_add(1);
+        }
+        id
+    }
+
     /// 保存前把旧字段同步成选中游戏的路径，并修正越界的下标。
     pub fn normalize(&mut self) {
         self.thumb_cache_mb = self.thumb_cache_mb.clamp(
@@ -303,6 +311,13 @@ impl Settings {
             }
         }
         self.preview_sections = sections;
+        // 旧配置缺少 id 时会读成 0。保留首次出现的编号，避免排序或统计时覆盖另一条规则。
+        let mut seen = HashSet::new();
+        for i in 0..self.rules.len() {
+            if !seen.insert(self.rules[i].id) {
+                self.rules[i].id = self.next_rule_id();
+            }
+        }
         let mut groups: Vec<String> = Vec::new();
         for rule in &self.rules {
             let group = rule.group.trim();
@@ -445,6 +460,17 @@ mod tests {
             vec!["libs".to_string(), "presets".to_string(), "rules".to_string()]
         );
         assert!(cfg.preview_rules_expanded);
+    }
+
+    #[test]
+    fn rule_ids_remain_unique_with_missing_and_duplicate_values() {
+        let mut cfg: Settings = serde_json::from_str(
+            r#"{"rules":[{},{},{"id":1},{"id":1},{"id":18446744073709551615}]}"#,
+        ).unwrap();
+        cfg.normalize();
+        let ids: Vec<_> = cfg.rules.iter().map(|rule| rule.id).collect();
+        assert_eq!(ids, [0, 2, 1, 3, u64::MAX]);
+        assert_eq!(cfg.next_rule_id(), 4);
     }
 
     #[test]

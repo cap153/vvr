@@ -1213,6 +1213,7 @@ export component MainWindow inherits Window {
                         }
 
                         Pagination {
+                            mouse-pressed: root.mouse-left-pressed;
                             current: root.page-index;
                             page-count: root.page-count;
                             tokens: root.page-tokens;
@@ -1332,6 +1333,7 @@ export component MainWindow inherits Window {
 
     // ── 弹窗 ───────────────────────────────────────────────────
     if (root.dialog-open) : LibDialog {
+        mouse-pressed: root.mouse-left-pressed;
         edit-mode: root.dialog-mode == 2;
         kind: root.dialog-kind;
         lib-name <=> root.dialog-name;
@@ -1617,6 +1619,7 @@ export component MainWindow inherits Window {
 
     if (root.cover-open) : CoverPicker {
         open: true;
+        mouse-pressed: root.mouse-left-pressed;
         target-name: root.cover-target-name;
         tree: root.cover-tree;
         options: root.cover-options;

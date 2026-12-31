@@ -88,6 +88,7 @@ component CoverCell inherits Rectangle {
 // 封面选择器：左侧库列表（只到库根）、右侧候选图、底部复用分页。
 export component CoverPicker inherits Rectangle {
     in property <bool> open: false;
+    in property <bool> mouse-pressed;
     in property <string> target-name: "";
     in property <[TreeRow]> tree: [];
     in property <[CoverOption]> options: [];
@@ -288,6 +289,7 @@ export component CoverPicker inherits Rectangle {
                     Rectangle { horizontal-stretch: 1; background: transparent; }
 
                     Pagination {
+                        mouse-pressed: root.mouse-pressed;
                         current: root.page-index;
                         page-count: root.page-count;
                         tokens: root.page-tokens;

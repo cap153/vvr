@@ -10,46 +10,28 @@ import { Theme } from "theme.slint";
 import { I18n } from "i18n.slint";
 
 export component SingleLineEdit inherits Rectangle {
-    /// 文本。必须双向绑定到外部可写属性。
+    /// 双向绑定到外部属性；模型行通过 text-changed 写回。
     in-out property <string> text;
     in property <length> font-size: 12px;
-    in property <int> font-weight: 400;
     in property <color> text-color: Theme.text;
-    in property <color> selection-background: Theme.accent;
-    in property <color> selection-foreground: Theme.accent-text;
-    in property <bool> enabled: true;
+    in property <InputType> input-type: InputType.text;
+    in property <TextHorizontalAlignment> horizontal-alignment: left;
     /// 光标离右边界多近时开始推动文本。
-    in property <length> caret-margin: 10px;
+    private property <length> caret-margin: 10px;
     /// 鼠标左键是否按住（由 Rust 从 winit 事件回填）。
     in property <bool> mouse-pressed: false;
 
     out property <bool> has-focus: input.has-focus;
-    out property <int> caret-byte: input.cursor-position-byte-offset;
-    out property <int> anchor-byte: input.anchor-position-byte-offset;
 
-    callback edited(text: string);
-    callback accepted(text: string);
+    callback accepted();
     callback key-pressed(event: KeyEvent) -> EventResult;
     callback text-changed(text: string);
-    callback focus-changed(has-focus: bool);
 
     public function focus-input() {
         input.focus();
     }
-    public function blur-input() {
-        input.clear-focus();
-    }
     public function select-all-text() {
         input.select-all();
-    }
-    public function select-range(anchor: int, focus: int) {
-        input.set-selection-offsets(anchor, focus);
-    }
-    public function clear-text-selection() {
-        input.clear-selection();
-    }
-    public function put-caret(byte-offset: int) {
-        input.set-selection-offsets(byte-offset, byte-offset);
     }
 
     clip: true;
@@ -72,21 +54,21 @@ export component SingleLineEdit inherits Rectangle {
         visible: false;
         text: root.text;
         font-size: root.font-size;
-        font-weight: root.font-weight;
         wrap: no-wrap;
     }
     private property <length> content-w: measure.preferred-width;
-    private property <bool> overflows: root.content-w > root.width + 2px;
+    // 内层多出的 2px 只补命中范围，外层仍在 width 处裁切；文末还要留出光标。
+    private property <bool> overflows: root.content-w >= root.width;
     private property <length> scroll-x: 0px;
+    private property <length> caret-x: 0px;
     private property <bool> user-touched: false;
 
-    private property <bool> auto-left: false;
-    private property <bool> auto-right: false;
-    private property <bool> at-limit: false;
+    // -1 向左，1 向右。到头只停止当前方向，不锁住下一次反向拖选。
+    private property <int> drag-direction: 0;
     private property <int> drag-ticks: 0;
     private property <int> hold-ticks: 0;
 
-    ctx-area := ContextMenuArea {
+    ContextMenuArea {
         Menu {
             MenuItem {
                 title: I18n.undo;
@@ -99,7 +81,6 @@ export component SingleLineEdit inherits Rectangle {
             MenuSeparator { }
             MenuItem {
                 title: I18n.cut;
-                enabled: root.enabled;
                 activated => { input.cut(); }
             }
             MenuItem {
@@ -108,7 +89,6 @@ export component SingleLineEdit inherits Rectangle {
             }
             MenuItem {
                 title: I18n.paste;
-                enabled: root.enabled;
                 activated => { input.paste(); }
             }
             MenuSeparator { }
@@ -118,91 +98,69 @@ export component SingleLineEdit inherits Rectangle {
             }
         }
 
-    input := TextInput {
-        x: -root.scroll-x;
-        y: 0px;
-        // 输入框按“文本宽度”撑开，绝不小于视口，否则光标定位会错位。
-        // 还要把 scroll-x 补进宽度：x 已经向左移了 scroll-x，如果宽度不补，
-        // 文本滚到最右时右侧会留下 caret-margin 宽的空白，点在那里只会命中
-        // 下面的聚焦层，无法开始拖选。
-        width: max(root.width + root.scroll-x + 2px, root.content-w + 2px);
-        height: 100%;
-        text <=> root.text;
-        font-size: root.font-size;
-        font-weight: root.font-weight;
-        color: root.text-color;
-        enabled: root.enabled;
-        single-line: true;
-        vertical-alignment: center;
-        selection-background-color: root.selection-background;
-        selection-foreground-color: root.selection-foreground;
+        input := TextInput {
+            x: -root.scroll-x;
+            y: 0px;
+            // 文本滚到最右时，右侧空白也必须命中输入框，才能从那里向左拖选。
+            width: max(root.width + root.scroll-x + 2px, root.content-w + 2px);
+            height: 100%;
+            text <=> root.text;
+            font-size: root.font-size;
+            color: root.text-color;
+            single-line: true;
+            input-type: root.input-type;
+            horizontal-alignment: root.overflows ? left : root.horizontal-alignment;
+            vertical-alignment: center;
+            selection-background-color: Theme.accent;
+            selection-foreground-color: Theme.accent-text;
 
-        edited => {
-            root.user-touched = true;
-            root.edited(self.text);
-        }
+            edited => {
+                // 首次右键粘贴或输入法提交时，光标回调先于 edited，且可能没有按键或左键事件。
+                if (!root.user-touched) {
+                    root.user-touched = true;
+                    root.follow-caret();
+                }
+            }
 
-        accepted => {
-            root.accepted(self.text);
-        }
+            accepted => { root.accepted(); }
 
-        key-pressed(event) => {
-            root.user-touched = true;
-            return root.key-pressed(event);
-        }
-
-        cursor-position-changed(pos) => {
-            if (root.mouse-pressed) {
-                root.drag-ticks = root.drag-ticks + 1;
+            key-pressed(event) => {
                 root.user-touched = true;
+                return root.key-pressed(event);
             }
-            if (root.user-touched && root.overflows) {
-                let visible-x = pos.x - root.scroll-x;
-                if (visible-x < 0px) {
-                    root.scroll-x = max(0px, pos.x);
-                } else if (visible-x > root.width - root.caret-margin) {
-                    root.scroll-x = pos.x - root.width + root.caret-margin;
-                }
-            }
-            let visible-x = pos.x - root.scroll-x;
-            root.auto-left = visible-x <= 0px;
-            root.auto-right = visible-x >= root.width - root.caret-margin;
-            if (!root.auto-left && !root.auto-right) {
-                root.at-limit = false;
-                root.hold-ticks = 0;
-            }
-        }
 
-        auto-scroll-l := Timer {
-            interval: 16ms;
-            running: root.auto-left && root.mouse-pressed
-                && root.drag-ticks > 1 && !root.at-limit;
-            triggered => {
-                let before = input.cursor-position-byte-offset;
-                let anchor = input.anchor-position-byte-offset;
-                input.set-selection-offsets(anchor, before - root.step-bytes());
-                if (input.cursor-position-byte-offset == before) {
-                    root.at-limit = true;
+            cursor-position-changed(pos) => {
+                root.caret-x = pos.x;
+                if (root.mouse-pressed) {
+                    root.drag-ticks += 1;
+                    root.user-touched = true;
+                    // 光标会吸附到字符边界；仅在左侧还有隐藏文本时放宽左边缘判定。
+                    let visible-x = pos.x - root.scroll-x;
+                    let direction = root.scroll-x > 0px && visible-x <= root.caret-margin ? -1
+                        : (visible-x >= root.width - root.caret-margin ? 1 : 0);
+                    if (root.drag-direction != direction) {
+                        root.hold-ticks = 0;
+                        root.drag-direction = direction;
+                    }
                 }
-                root.hold-ticks = root.hold-ticks + 1;
-            }
-        }
-
-        auto-scroll-r := Timer {
-            interval: 16ms;
-            running: root.auto-right && root.mouse-pressed
-                && root.drag-ticks > 1 && !root.at-limit;
-            triggered => {
-                let before = input.cursor-position-byte-offset;
-                let anchor = input.anchor-position-byte-offset;
-                input.set-selection-offsets(anchor, before + root.step-bytes());
-                if (input.cursor-position-byte-offset == before) {
-                    root.at-limit = true;
-                }
-                root.hold-ticks = root.hold-ticks + 1;
+                root.follow-caret();
             }
         }
     }
+
+    Timer {
+        interval: 16ms;
+        running: root.mouse-pressed && root.has-focus && root.overflows
+            && root.drag-ticks > 1 && root.drag-direction != 0;
+        triggered => {
+            let before = input.cursor-position-byte-offset;
+            let anchor = input.anchor-position-byte-offset;
+            input.set-selection-offsets(anchor, before + root.drag-direction * root.step-bytes());
+            if (input.cursor-position-byte-offset == before) {
+                root.drag-direction = 0;
+            }
+            root.hold-ticks += 1;
+        }
     }
 
     changed text => {
@@ -210,16 +168,33 @@ export component SingleLineEdit inherits Rectangle {
         root.text-changed(root.text);
     }
     changed width => {
+        // 清空按钮在首次粘贴后才占位；右键粘贴时输入框不一定有焦点。
+        root.follow-caret();
         root.clamp-scroll();
     }
     changed has-focus => {
-        root.focus-changed(root.has-focus);
+        if (!root.has-focus) {
+            root.reset-drag();
+        }
     }
     changed mouse-pressed => {
         if (!root.mouse-pressed) {
-            root.drag-ticks = 0;
-            root.at-limit = false;
-            root.hold-ticks = 0;
+            root.reset-drag();
+        }
+    }
+    function reset-drag() {
+        root.drag-ticks = 0;
+        root.drag-direction = 0;
+        root.hold-ticks = 0;
+    }
+    function follow-caret() {
+        if (root.user-touched && root.overflows) {
+            let visible-x = root.caret-x - root.scroll-x;
+            if (visible-x < 0px) {
+                root.scroll-x = max(0px, root.caret-x);
+            } else if (visible-x > root.width - root.caret-margin) {
+                root.scroll-x = root.caret-x - root.width + root.caret-margin;
+            }
         }
     }
     function step-bytes() -> int {

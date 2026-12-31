@@ -352,9 +352,6 @@ export component RuleDialog inherits Rectangle {
                         height: 100%;
                         text <=> root.rule-name;
                         font-size: 12.5px;
-                        text-color: Theme.text;
-                        selection-background: Theme.accent;
-                        selection-foreground: Theme.accent-text;
                         mouse-pressed: root.mouse-pressed;
                         text-changed(text) => { root.name-changed(text); }
                     }
@@ -402,12 +399,9 @@ export component RuleDialog inherits Rectangle {
                         mouse-pressed: root.mouse-pressed;
                         x: 31px;
                         width: parent.width - 59px;
-                        height: parent.height;
+                        height: 100%;
                         text <=> root.rule-group;
                         font-size: 12.5px;
-                        text-color: Theme.text;
-                        selection-background: Theme.accent;
-                        selection-foreground: Theme.accent-text;
                         text-changed(text) => { root.group-changed(text); }
                     }
 
@@ -595,9 +589,6 @@ export component RuleDialog inherits Rectangle {
                                                 height: 100%;
                                                 text: cond.value;
                                                 font-size: 12.5px;
-                                                text-color: Theme.text;
-                                                selection-background: Theme.accent;
-                                                selection-foreground: Theme.accent-text;
                                                 mouse-pressed: root.mouse-pressed;
                                                 text-changed(text) => { root.condition-text(cond.index, text); }
                                             }

@@ -450,6 +450,7 @@ export component OrphanDialog inherits Rectangle {
                     }
 
                     Pagination {
+                        mouse-pressed: root.mouse-pressed;
                         current: root.page-index;
                         page-count: root.page-count;
                         tokens: root.page-tokens;

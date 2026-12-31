@@ -154,6 +154,7 @@ export component DialogButton inherits Rectangle {
 component Field inherits Rectangle {
     in property <string> label: "";
     in-out property <string> value: "";
+    in property <bool> mouse-pressed;
 
     height: 52px;
     background: transparent;
@@ -178,14 +179,13 @@ component Field inherits Rectangle {
             border-width: 1px;
             border-color: input.has-focus ? Theme.accent : Theme.card-border;
 
-            input := TextInput {
+            input := SingleLineEdit {
                 x: 10px;
-                y: 5px;
+                y: 0px;
                 width: parent.width - 20px;
-                height: 22px;
+                height: 100%;
                 text <=> root.value;
-                single-line: true;
-                color: Theme.text;
+                mouse-pressed: root.mouse-pressed;
                 font-size: 12.5px;
             }
         }
@@ -194,6 +194,7 @@ component Field inherits Rectangle {
 
 export component LibDialog inherits Rectangle {
     in property <bool> edit-mode: false;
+    in property <bool> mouse-pressed;
     /// 0 库目录 / 1 游戏本体
     in property <int> kind: 0;
     in-out property <string> lib-name: "";
@@ -263,6 +264,7 @@ export component LibDialog inherits Rectangle {
             Field {
                 label: kind == 1 ? I18n.field_alias : I18n.field_name;
                 value <=> root.lib-name;
+                mouse-pressed: root.mouse-pressed;
             }
 
             VerticalLayout {
@@ -289,14 +291,13 @@ export component LibDialog inherits Rectangle {
                         border-width: 1px;
                         border-color: path-input.has-focus ? Theme.accent : Theme.card-border;
 
-                        path-input := TextInput {
+                        path-input := SingleLineEdit {
                             x: 10px;
-                            y: 5px;
+                            y: 0px;
                             width: parent.width - 20px;
-                            height: 22px;
+                            height: 100%;
                             text <=> root.lib-path;
-                            single-line: true;
-                            color: Theme.text;
+                            mouse-pressed: root.mouse-pressed;
                             font-size: 12.5px;
                         }
                     }
@@ -543,9 +544,6 @@ export component GroupDialog inherits Rectangle {
                     height: 100%;
                     text <=> root.group-name;
                     font-size: 12.5px;
-                    text-color: Theme.text;
-                    selection-background: Theme.accent;
-                    selection-foreground: Theme.accent-text;
                     mouse-pressed: root.mouse-pressed;
                     text-changed(text) => { root.name-changed(text); }
                 }
@@ -693,9 +691,6 @@ export component ProxyDialog inherits Rectangle {
                         height: 100%;
                         text <=> root.proxy-name;
                         font-size: 12.5px;
-                        text-color: Theme.text;
-                        selection-background: Theme.accent;
-                        selection-foreground: Theme.accent-text;
                         mouse-pressed: root.mouse-pressed;
                         text-changed(text) => { root.name-changed(text); }
                     }
@@ -738,9 +733,6 @@ export component ProxyDialog inherits Rectangle {
                         height: 100%;
                         text <=> root.proxy-url;
                         font-size: 12.5px;
-                        text-color: Theme.text;
-                        selection-background: Theme.accent;
-                        selection-foreground: Theme.accent-text;
                         mouse-pressed: root.mouse-pressed;
                         text-changed(text) => { root.url-changed(text); }
                     }

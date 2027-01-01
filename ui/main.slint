@@ -25,6 +25,8 @@ export component MainWindow inherits Window {
     in-out property <int> page: 0;
     in property <int> status-code: 0;
     in property <string> status-text: "";
+    private property <string> folder-open-error: root.status-code == 2 ? I18n.folder_missing
+        : root.status-code == 3 ? I18n.folder_open_failed : "";
     in-out property <int> language-index: 0;
     in property <int> selected-count: 0;
     in property <int> var-selected-count: 0;
@@ -625,7 +627,7 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                if (root.update-notice == "" && (root.status-code == 1 || root.status-code == 2)) : Rectangle {
+                if (root.update-notice == "" && (root.status-code == 1 || root.folder-open-error != "")) : Rectangle {
                     height: 26px;
                     width: status-txt.preferred-width + 18px;
                     border-radius: 13px;
@@ -638,7 +640,7 @@ export component MainWindow inherits Window {
                         height: 100%;
                         text: root.status-code == 1
                             ? (root.status-text == "" ? I18n.scanning : root.status-text)
-                            : I18n.folder_missing;
+                            : root.folder-open-error;
                         color: #e6be42;
                         font-size: 11.5px;
                         horizontal-alignment: center;
@@ -870,7 +872,7 @@ export component MainWindow inherits Window {
                                         : (root.libraries.length == 0
                                             ? I18n.no_libraries
                                             : (root.status-code == 1 ? I18n.scanning
-                                            : (root.status-code == 2 ? I18n.folder_missing
+                                            : (root.folder-open-error != "" ? root.folder-open-error
                                             : I18n.pick_library)))));
                                 color: Theme.text-dim;
                                 font-size: 14px;

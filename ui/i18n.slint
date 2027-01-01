@@ -58,6 +58,7 @@ export global I18n {
     out property <string> add: zh ? "添加" : "Add";
     out property <string> browse: zh ? "浏览…" : "Browse…";
     out property <string> folder_missing: zh ? "目录不存在" : "Folder not found";
+    out property <string> folder_open_failed: zh ? "无法打开目录" : "Could not open folder";
     out property <string> scanning: zh ? "扫描中…" : "Scanning…";
     out property <string> scan_library: zh ? "正在扫描库目录…" : "Scanning library folders…";
     out property <string> scan_new_library: zh ? "正在扫描新库目录…" : "Scanning new library folder…";
@@ -111,8 +112,8 @@ export global I18n {
     out property <string> complete_scan_failed: zh ? "扫描失败" : "Scan failed";
     out property <string> complete_close_title: zh ? "确认关闭" : "Close while downloading";
     out property <string> complete_close_message: zh
-        ? "关闭后会停止当前下载。未完成的文件会保留在以下临时目录（点击路径可在资源管理器中打开），下次可以继续："
-        : "Closing stops the current download. Unfinished files are kept in this temporary folder (click the path to open it in Explorer) and can be resumed next time:";
+        ? "关闭后将停止下载，未完成的文件会保留。\n下次可继续下载。点击路径可打开临时目录："
+        : "Closing stops the current download. Unfinished files stay in this temporary folder so you can resume next time. Click the path to open the folder:";
     out property <string> complete_close_temp_pending: zh ? "正在准备临时目录…" : "Preparing temporary folder…";
     out property <string> complete_close_confirm: zh ? "仍要关闭" : "Close anyway";
     out property <string> complete_clean_temp: zh ? "清理临时文件" : "Clean temporary files";
@@ -120,8 +121,8 @@ export global I18n {
     out property <string> complete_copy_missing: zh ? "复制未找到的包名" : "Copy missing names";
     out property <string> complete_clean_title: zh ? "清理临时文件" : "Clean temporary files";
     out property <string> complete_clean_message: zh
-        ? "会把以下临时文件夹整体移到回收站，包括所有未完成的下载文件（点击路径可在资源管理器中打开）："
-        : "The following temporary folders will be moved to the Recycle Bin, including unfinished downloads (click a path to open it in Explorer):";
+        ? "以下临时文件夹将移到回收站，包括未完成的下载。\n点击路径可打开相应文件夹："
+        : "These temporary folders and all unfinished downloads in them will be moved to the Recycle Bin. Click a path to open the folder:";
     out property <string> complete_clean_confirm: zh ? "移到回收站" : "Move to Recycle Bin";
 
     out property <string> sync_no_root: zh

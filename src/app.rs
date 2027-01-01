@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
@@ -209,6 +210,8 @@ struct State {
     new_libs: HashSet<String>,
     /// 刚添加的库；回到库页面时滚动到它的卡片。
     pending_lib_reveal: Option<String>,
+    /// 每次点击替换接收端，慢盘上的旧请求不能再更新提示。
+    open_lib_rx: Option<Receiver<(PathBuf, ErrorKind)>>,
     /// 卡片顺序对应的条目引用（库包用下标，预设用分类/条目下标）。
     visible: Vec<VisibleItem>,
     selection: HashSet<PathBuf>,
@@ -1072,6 +1075,7 @@ pub fn run() {
             selected_lib: None,
             new_libs: HashSet::new(),
             pending_lib_reveal: None,
+            open_lib_rx: None,
             visible: Vec::new(),
             selection: initial_selection,
             complete_selection: initial_complete_selection,
@@ -1932,10 +1936,7 @@ impl App {
             .on_complete_path_picked(move |path| a.complete_pick_path(path.to_string()));
 
         self.ui.on_complete_open_path(move |path| {
-            let path = PathBuf::from(path.as_str());
-            if let Err(err) = open_in_explorer(&path) {
-                eprintln!("[complete] 打开目录失败：{err}");
-            }
+            open_directory(PathBuf::from(path.as_str()), None);
         });
 
         let a = self.clone();
@@ -7693,7 +7694,7 @@ impl App {
 
     fn update_scan_status(&self) {
         let (code, text) = {
-            let st = self.st.borrow();
+            let Ok(mut st) = self.st.try_borrow_mut() else { return };
             if st.scan_rx.is_some() {
                 let text = match &st.scan_scope {
                     Some(ScanScope::Root(_)) => {
@@ -7707,12 +7708,11 @@ impl App {
             } else if !st.preset_rx.is_empty() {
                 (1, self.ui.global::<I18n>().get_scan_presets())
             } else {
-                (0, "".into())
+                let State { open_lib_rx, libs, .. } = &mut *st;
+                let code = library_open_status(open_lib_rx, libs, self.ui.get_status_code());
+                (code, "".into())
             }
         };
-        if code == 0 && self.ui.get_status_code() == 2 {
-            return;
-        }
         if self.ui.get_status_code() != code
             || self.ui.get_status_text().as_str() != text.as_str()
         {
@@ -11866,17 +11866,16 @@ impl App {
         self.ui.set_delete_open(true);
     }
 
-    fn open_library(self: &Rc<Self>, i: usize) {
+    fn open_library(&self, i: usize) {
+        let (tx, rx) = channel();
         let path = {
-            let st = self.st.borrow();
+            let Ok(mut st) = self.st.try_borrow_mut() else { return };
             let Some(l) = st.libs.get(i) else { return };
-            l.path.clone()
+            let path = l.path.clone();
+            st.open_lib_rx = Some(rx);
+            path
         };
-        if path.is_dir() {
-            let _ = open_in_explorer(&path);
-        } else {
-            self.ui.set_status_code(2);
-        }
+        open_directory(path, Some(tx));
     }
 
     fn browse_path(self: &Rc<Self>) {
@@ -12661,23 +12660,87 @@ fn move_orphan_file(src: &Path, target_dir: &Path) -> Result<PathBuf, String> {
     Ok(dest)
 }
 
-fn open_in_explorer(path: &Path) -> Result<(), String> {
-    if !path.is_dir() {
-        return Err("目录不存在".into());
+/// 只在扫描空闲时取结果。新请求清除旧提示，成功时发送端直接关闭。
+fn library_open_status(
+    pending: &mut Option<Receiver<(PathBuf, ErrorKind)>>,
+    libs: &[Library],
+    previous: i32,
+) -> i32 {
+    let Some(rx) = pending.take() else {
+        return if matches!(previous, 2 | 3) { previous } else { 0 };
+    };
+    match rx.try_recv() {
+        Ok((path, kind)) if libs.iter().any(|lib| lib.path == path) => match kind {
+            ErrorKind::NotFound | ErrorKind::NotADirectory => 2,
+            _ => 3,
+        },
+        Err(TryRecvError::Empty) => {
+            *pending = Some(rx);
+            0
+        }
+        _ => 0,
     }
-    #[cfg(windows)]
-    {
-        std::process::Command::new("explorer")
-            .arg(path)
-            .spawn()
-            .map(|_| ())
-            .map_err(|err| format!("打开资源管理器失败：{err}"))
+}
+
+fn open_directory(path: PathBuf, errors: Option<Sender<(PathBuf, ErrorKind)>>) {
+    std::thread::spawn(move || {
+        if let Err(err) = directory_for_shell(&path).and_then(|dir| shell_open_directory(&dir)) {
+            eprintln!("打开目录失败：{err}");
+            if let Some(tx) = errors {
+                let _ = tx.send((path, err.kind()));
+            }
+        }
+    });
+}
+
+fn directory_for_shell(path: &Path) -> io::Result<PathBuf> {
+    let dir = std::path::absolute(path)?;
+    if !dir.metadata()?.is_dir() {
+        return Err(ErrorKind::NotADirectory.into());
     }
-    #[cfg(not(windows))]
-    {
-        let _ = path;
-        Err("仅支持 Windows".into())
+    Ok(dir)
+}
+
+#[cfg(windows)]
+fn shell_open_directory(dir: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+    };
+    use windows_sys::Win32::UI::Shell::{
+        SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let path: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+    info.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+    // lpVerb 保持为空，使用文件管理器注册的默认操作，而非强制 open。
+    info.lpFile = path.as_ptr();
+    info.nShow = SW_SHOWNORMAL;
+
+    let hr = unsafe {
+        CoInitializeEx(
+            std::ptr::null(),
+            (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+        )
+    };
+    if hr < 0 {
+        return Err(io::Error::other(format!("初始化 COM 失败：0x{hr:08X}")));
     }
+    let error = (unsafe { ShellExecuteExW(&mut info) } == 0).then(io::Error::last_os_error);
+    unsafe { CoUninitialize() };
+    // Shell 找不到关联程序不代表目录不存在。
+    match error {
+        Some(err) => Err(io::Error::other(err)),
+        None => Ok(()),
+    }
+}
+
+#[cfg(not(windows))]
+fn shell_open_directory(_dir: &Path) -> io::Result<()> {
+    Err(ErrorKind::Unsupported.into())
 }
 
 /// 用资源管理器的方式启动 `.bat`，并显式设置工作目录。
@@ -15272,6 +15335,45 @@ fn start_update_download(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn library_open_ignores_stale_failures_and_clears_on_retry() {
+        let path = PathBuf::from("library");
+        let libs = [Library {
+            id: 1,
+            name: String::new(),
+            path: path.clone(),
+            cover: None,
+        }];
+        let (slow, rx) = channel();
+        let mut pending = Some(rx);
+        assert_eq!(library_open_status(&mut pending, &libs, 2), 0);
+
+        let (latest, rx) = channel();
+        pending = Some(rx);
+        assert!(slow.send((path.clone(), ErrorKind::NotFound)).is_err());
+        latest.send((path.clone(), ErrorKind::PermissionDenied)).unwrap();
+        assert_eq!(library_open_status(&mut pending, &libs, 0), 3);
+
+        let (retry, rx) = channel();
+        pending = Some(rx);
+        drop(retry);
+        assert_eq!(library_open_status(&mut pending, &libs, 3), 0);
+
+        let (removed, rx) = channel();
+        removed.send((path, ErrorKind::NotFound)).unwrap();
+        assert_eq!(library_open_status(&mut Some(rx), &[], 0), 0);
+    }
+
+    #[test]
+    fn library_open_validates_directories_without_launching_files() {
+        let file = std::env::current_exe().unwrap();
+        let parent = file.parent().unwrap();
+        assert!(directory_for_shell(parent).unwrap().is_absolute());
+        let err = directory_for_shell(&file).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotADirectory);
+        assert!(directory_for_shell(Path::new("")).is_err());
+    }
 
     #[test]
     fn path_prefix_is_case_insensitive() {

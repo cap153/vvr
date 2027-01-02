@@ -5,17 +5,18 @@
 //! 新文件把整个库重扫一遍。缓冲区溢出时上报 `Overflow`，退回一次全量扫描。
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
+#[cfg(windows)]
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 pub struct Change {
     pub path: PathBuf,
     pub removed: bool,
 }
 
-#[derive(Clone, Copy)]
-pub enum WatchScope {
+#[derive(Clone, Copy, PartialEq)]
+enum WatchScope {
     Library,
     Presets,
 }
@@ -26,155 +27,302 @@ pub enum WatchMsg {
     Overflow,
     PresetChanged,
     PresetOverflow,
+    Roots {
+        revision: u64,
+        missing: Vec<PathBuf>,
+        new_library: bool,
+        presets_changed: bool,
+    },
 }
 
-pub struct Watchers {
-    stop: Arc<AtomicBool>,
-    handles: Arc<Mutex<Vec<usize>>>,
+struct Target {
+    path: PathBuf,
+    scope: WatchScope,
+    // 新配置的目录已有初次扫描；沿用旧监视的目录仍需识别这一拍的离线或重连。
+    present: Option<bool>,
+    watcher: Option<Watcher>,
 }
 
-impl Drop for Watchers {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Ok(mut g) = self.handles.lock() {
-            for raw in g.drain(..) {
-                let h = raw as windows_sys::Win32::Foundation::HANDLE;
-                unsafe {
-                    windows_sys::Win32::System::IO::CancelIoEx(h, std::ptr::null_mut());
-                    windows_sys::Win32::Foundation::CloseHandle(h);
-                }
+impl Target {
+    fn new(path: PathBuf, scope: WatchScope) -> Self {
+        Self { path, scope, present: None, watcher: None }
+    }
+
+    /// 目录存在不代表监视已经就绪。打开失败、线程没启动或读取中断都在下一拍重试。
+    fn ensure_watch(&mut self, tx: &Sender<WatchMsg>) -> bool {
+        if self.watcher.as_ref().is_some_and(|w| !w.worker.is_finished()) {
+            return false;
+        }
+        self.watcher = start(&self.path, self.scope, tx.clone());
+        self.watcher.is_some()
+    }
+}
+
+enum Command {
+    Restart(u64, Vec<Target>),
+    Tray(bool),
+}
+
+/// 只用一个后台线程核对根目录、打开监视句柄。普通文件变化仍由系统实时通知。
+pub struct Monitor {
+    commands: Sender<Command>,
+    events: Receiver<WatchMsg>,
+    revision: u64,
+}
+
+impl Monitor {
+    pub fn new() -> Self {
+        let (commands, rx) = channel();
+        let (tx, events) = channel();
+        std::thread::spawn(move || monitor_roots(rx, tx));
+        Self { commands, events, revision: 0 }
+    }
+
+    pub fn restart(&mut self, libraries: impl Iterator<Item = PathBuf>, preset: Option<PathBuf>) {
+        let mut targets: Vec<_> = libraries
+            .map(|path| Target::new(path, WatchScope::Library))
+            .collect();
+        if let Some(path) = preset {
+            targets.push(Target::new(path, WatchScope::Presets));
+        }
+        self.revision = self.revision.wrapping_add(1);
+        let _ = self.commands.send(Command::Restart(self.revision, targets));
+    }
+
+    pub fn try_recv(&self) -> Result<WatchMsg, TryRecvError> {
+        loop {
+            let msg = self.events.try_recv()?;
+            // 只丢旧配置的目录快照。排队的文件变化仍要交给增量任务按当前库过滤。
+            if !matches!(msg, WatchMsg::Roots { revision, .. } if revision != self.revision) {
+                return Ok(msg);
             }
         }
     }
+
+    pub fn set_tray(&self, tray: bool) {
+        let _ = self.commands.send(Command::Tray(tray));
+    }
 }
 
-pub fn start(roots: Vec<(PathBuf, WatchScope)>, tx: Sender<WatchMsg>) -> Option<Watchers> {
-    let stop = Arc::new(AtomicBool::new(false));
-    let handles: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(Vec::new()));
-
-    for (root, scope) in roots {
-        let Some(handle) = open_dir(&root) else {
-            continue;
+fn monitor_roots(rx: Receiver<Command>, tx: Sender<WatchMsg>) {
+    let mut targets: Vec<Target> = Vec::new();
+    let mut revision = 0;
+    let mut tray = false;
+    loop {
+        let interval = Duration::from_secs(if tray { 15 } else { 2 });
+        let restart = match rx.recv_timeout(interval) {
+            Ok(Command::Restart(id, mut roots)) => {
+                revision = id;
+                // 修改一个库或切换游戏时，其他目录不应出现监视空窗。
+                for root in &mut roots {
+                    if let Some(i) = targets.iter()
+                        .position(|t| t.scope == root.scope && t.path == root.path)
+                    {
+                        *root = targets.swap_remove(i);
+                    }
+                }
+                targets = roots;
+                true
+            }
+            Ok(Command::Tray(hidden)) => {
+                if tray == hidden {
+                    continue;
+                }
+                tray = hidden;
+                if tray {
+                    continue;
+                }
+                false // 唤醒时立即补查，不等待上一个托盘周期。
+            }
+            Err(RecvTimeoutError::Timeout) => false,
+            Err(RecvTimeoutError::Disconnected) => break,
         };
-        if let Ok(mut g) = handles.lock() {
-            g.push(handle as usize);
+        if let Some(msg) = check_roots(&mut targets, revision, restart, Path::is_dir, |t| {
+            t.ensure_watch(&tx)
+        }) {
+            let _ = tx.send(msg);
         }
-        let stop = stop.clone();
-        let tx = tx.clone();
-        let root_for_thread = root.clone();
-        let handle_bits = handle as usize;
-        let _ = std::thread::Builder::new()
-            .name(format!("vvr-watch-{}", root.display()))
-            .spawn(move || {
-                watch_root(handle_bits, &root_for_thread, scope, &stop, &tx);
-            });
     }
+}
 
-    let count = handles.lock().map(|g| g.len()).unwrap_or(0);
-    if count == 0 {
-        None
-    } else {
-        Some(Watchers { stop, handles })
+fn check_roots(
+    targets: &mut [Target],
+    revision: u64,
+    restart: bool,
+    is_dir: impl Fn(&Path) -> bool,
+    mut ensure_watch: impl FnMut(&mut Target) -> bool,
+) -> Option<WatchMsg> {
+    let mut changed = restart;
+    let mut new_library = false;
+    let mut presets_changed = false;
+    for target in targets.iter_mut() {
+        let present = is_dir(&target.path);
+        let connected = if present {
+            ensure_watch(target)
+        } else {
+            target.watcher = None;
+            false
+        };
+        if let Some(previous) = target.present.replace(present)
+            && (previous != present || connected)
+        {
+            changed = true;
+            match target.scope {
+                WatchScope::Library => new_library |= present,
+                WatchScope::Presets => presets_changed = true,
+            }
+        }
+    }
+    // 无变化的一拍不用分配路径、发送消息或重开监视句柄。
+    if !changed {
+        return None;
+    }
+    let missing = targets.iter()
+        .filter(|t| t.scope == WatchScope::Library && t.present == Some(false))
+        .map(|t| t.path.clone())
+        .collect();
+    Some(WatchMsg::Roots {
+        revision,
+        missing,
+        new_library,
+        presets_changed,
+    })
+}
+
+struct Watcher {
+    worker: std::thread::JoinHandle<()>,
+    #[cfg(windows)]
+    dir: Arc<WatchDir>,
+}
+
+#[cfg(windows)]
+struct WatchDir {
+    file: std::fs::File,
+    stopped: Mutex<bool>,
+}
+
+#[cfg(windows)]
+impl Drop for Watcher {
+    fn drop(&mut self) {
+        use std::os::windows::io::AsRawHandle;
+        // 与提交读取互斥，防止取消后又发出新的读取。最后一个引用在读取完成后才关闭句柄。
+        *self.dir.stopped.lock().unwrap() = true;
+        unsafe {
+            windows_sys::Win32::System::IO::CancelIoEx(self.dir.file.as_raw_handle(), std::ptr::null());
+        }
     }
 }
 
 #[cfg(windows)]
-fn open_dir(root: &Path) -> Option<windows_sys::Win32::Foundation::HANDLE> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+fn start(root: &Path, scope: WatchScope, tx: Sender<WatchMsg>) -> Option<Watcher> {
+    use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY,
     };
 
-    let wide: Vec<u16> = root.as_os_str().encode_wide().chain([0]).collect();
-    let handle = unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            FILE_LIST_DIRECTORY,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            std::ptr::null(),
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS,
-            std::ptr::null_mut(),
-        )
-    };
-    (handle != INVALID_HANDLE_VALUE).then_some(handle)
+    let file = std::fs::File::options()
+        .access_mode(FILE_LIST_DIRECTORY)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED)
+        .open(root).ok()?;
+    let dir = Arc::new(WatchDir { file, stopped: Mutex::new(false) });
+    let reader = dir.clone();
+    let root = root.to_owned();
+    let (ready, started) = std::sync::mpsc::sync_channel(1);
+    let worker = std::thread::Builder::new()
+        .name(format!("vvr-watch-{}", root.display()))
+        .spawn(move || watch_root(&reader, &root, scope, &tx, ready)).ok()?;
+    // 只在监视管理线程等待首次提交，不等目录发生变化，也不阻塞界面。
+    started.recv().ok()?;
+    Some(Watcher { dir, worker })
 }
 
 #[cfg(not(windows))]
-fn open_dir(_root: &Path) -> Option<usize> {
+fn start(_root: &Path, _scope: WatchScope, _tx: Sender<WatchMsg>) -> Option<Watcher> {
     None
 }
 
 #[cfg(windows)]
 fn watch_root(
-    handle_bits: usize,
+    dir: &WatchDir,
     root: &Path,
     scope: WatchScope,
-    stop: &AtomicBool,
     tx: &Sender<WatchMsg>,
+    ready: std::sync::mpsc::SyncSender<()>,
 ) {
-    use windows_sys::Win32::Foundation::{ERROR_NOTIFY_ENUM_DIR, ERROR_OPERATION_ABORTED};
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, ERROR_NOTIFY_ENUM_DIR, GetLastError};
+    use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
     use windows_sys::Win32::Storage::FileSystem::{
         ReadDirectoryChangesW, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
         FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
     };
 
-    let handle = handle_bits as windows_sys::Win32::Foundation::HANDLE;
-    let mut buf = vec![0u8; 64 * 1024];
+    let handle = dir.file.as_raw_handle();
+    let mut ready = Some(ready);
+    // Windows 要求缓冲区按 DWORD 对齐。
+    #[repr(align(4))]
+    struct Buffer([u8; 64 * 1024]);
+    let mut buf = Box::new(Buffer([0; 64 * 1024]));
     let filter = FILE_NOTIFY_CHANGE_FILE_NAME
         | FILE_NOTIFY_CHANGE_DIR_NAME
         | FILE_NOTIFY_CHANGE_SIZE
         | FILE_NOTIFY_CHANGE_LAST_WRITE;
 
     loop {
-        if stop.load(Ordering::Relaxed) {
+        let mut op: OVERLAPPED = unsafe { std::mem::zeroed() };
+        let stopped = dir.stopped.lock().unwrap();
+        if *stopped {
             break;
         }
-        let mut got = 0u32;
-        let ok = unsafe {
+        let submitted = unsafe {
             ReadDirectoryChangesW(
                 handle,
-                buf.as_mut_ptr().cast(),
-                buf.len() as u32,
+                buf.0.as_mut_ptr().cast(),
+                buf.0.len() as u32,
                 1,
                 filter,
-                &mut got,
                 std::ptr::null_mut(),
+                &raw mut op,
                 None,
-            )
+            ) != 0 || GetLastError() == ERROR_IO_PENDING
         };
-        if ok == 0 {
-            let err = unsafe { windows_sys::Win32::Foundation::GetLastError() };
-            if err == ERROR_OPERATION_ABORTED {
-                break;
-            }
-            if err == ERROR_NOTIFY_ENUM_DIR {
-                let _ = tx.send(match scope {
-                    WatchScope::Library => WatchMsg::Overflow,
-                    WatchScope::Presets => WatchMsg::PresetOverflow,
-                });
-                break;
-            }
-            // 盘暂时不可访问（休眠 / 拔了）：等一会儿再来。
-            std::thread::sleep(std::time::Duration::from_millis(800));
-            continue;
+        drop(stopped);
+        if !submitted {
+            break;
         }
-        if got == 0 {
-            continue;
+        if let Some(ready) = ready.take() {
+            let _ = ready.send(());
         }
-        let changes = parse(root, &buf[..got as usize]);
-        if !changes.is_empty() {
-            let msg = match scope {
-                WatchScope::Library => WatchMsg::Changes(changes),
-                WatchScope::Presets => WatchMsg::PresetChanged,
-            };
-            if tx.send(msg).is_err() {
+        // 每个句柄只有这一个请求。即使取消，也必须等内核用完 op 和 buf。
+        let mut got = 0;
+        if unsafe { GetOverlappedResult(handle, &raw const op, &mut got, 1) } == 0 {
+            if unsafe { GetLastError() } != ERROR_NOTIFY_ENUM_DIR {
                 break;
             }
+            got = 0;
+        }
+        if let Some(msg) = notification(root, scope, &buf.0[..got as usize])
+            && tx.send(msg).is_err()
+        {
+            break;
         }
     }
+}
+
+#[cfg(windows)]
+fn notification(root: &Path, scope: WatchScope, bytes: &[u8]) -> Option<WatchMsg> {
+    // 成功但返回零字节同样表示系统丢过通知，不能当作没有变化。
+    if bytes.is_empty() {
+        return Some(match scope {
+            WatchScope::Library => WatchMsg::Overflow,
+            WatchScope::Presets => WatchMsg::PresetOverflow,
+        });
+    }
+    let changes = parse(root, bytes);
+    (!changes.is_empty()).then_some(match scope {
+        WatchScope::Library => WatchMsg::Changes(changes),
+        WatchScope::Presets => WatchMsg::PresetChanged,
+    })
 }
 
 #[cfg(windows)]
@@ -244,12 +392,73 @@ fn parse(root: &Path, buf: &[u8]) -> Vec<Change> {
     out
 }
 
-#[cfg(not(windows))]
-fn watch_root(
-    _handle_bits: usize,
-    _root: &Path,
-    _scope: WatchScope,
-    _stop: &AtomicBool,
-    _tx: &Sender<WatchMsg>,
-) {
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_root_reappearance_rescans_once_without_losing_file_events() {
+        let mut roots = [
+            Target::new("lib".into(), WatchScope::Library),
+            Target::new("presets".into(), WatchScope::Presets),
+        ];
+        let mut check = |restart, online| check_roots(&mut roots, 1, restart, |_| online, |_| false);
+        let initial = check(true, true).unwrap();
+        assert!(matches!(initial, WatchMsg::Roots {
+            new_library: false, presets_changed: false, ..
+        }));
+        assert!(check(false, true).is_none());
+        let removed = check(false, false).unwrap();
+        assert!(matches!(removed, WatchMsg::Roots {
+            ref missing, new_library: false, presets_changed: true, ..
+        } if missing == &[PathBuf::from("lib")]));
+        // 恢复的同时用户修改了另一处配置，旧目标仍需补扫。
+        let restored = check(true, true).unwrap();
+        assert!(matches!(restored, WatchMsg::Roots {
+            new_library: true, presets_changed: true, ..
+        }));
+        assert!(check(false, true).is_none());
+
+        let (tx, events) = channel();
+        let (commands, _rx) = channel();
+        let mut monitor = Monitor { commands, events, revision: 1 };
+        tx.send(restored).unwrap();
+        tx.send(WatchMsg::Changes(Vec::new())).unwrap();
+        monitor.restart(std::iter::empty(), None);
+        assert!(matches!(monitor.try_recv(), Ok(WatchMsg::Changes(_))));
+        assert!(matches!(monitor.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn tray_watch_retries_a_failed_open_and_reports_lost_events() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+
+        let root = std::env::temp_dir().join(format!(".tmp_vvr_watch_{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let held = std::fs::File::options().read(true).share_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(&root).unwrap();
+        let (tx, rx) = channel();
+        let mut roots = [Target::new(root.clone(), WatchScope::Library)];
+        let mut check = |restart| check_roots(&mut roots, 1, restart, |_| true, |t| t.ensure_watch(&tx));
+        assert!(matches!(check(true), Some(WatchMsg::Roots { new_library: false, .. })));
+        assert!(check(false).is_none());
+        drop(held);
+        assert!(matches!(check(false), Some(WatchMsg::Roots { new_library: true, .. })));
+        assert!(check(false).is_none());
+
+        let child = root.join("new");
+        std::fs::create_dir(&child).unwrap();
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(5)), Ok(WatchMsg::Changes(list))
+            if list.iter().any(|c| c.path == child && !c.removed)));
+        drop(roots);
+        drop(tx);
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(5)), Err(RecvTimeoutError::Disconnected)));
+        std::fs::remove_dir(child).unwrap();
+        std::fs::remove_dir(&root).unwrap();
+
+        assert!(matches!(notification(&root, WatchScope::Library, &[]), Some(WatchMsg::Overflow)));
+        assert!(matches!(notification(&root, WatchScope::Presets, &[]), Some(WatchMsg::PresetOverflow)));
+    }
 }

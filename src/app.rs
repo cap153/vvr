@@ -69,8 +69,9 @@ struct ScanOutput {
 
 /// 后台扫描结果：全量扫描，或只扫一个新加入的库。
 enum ScanJobResult {
-    All(ScanOutput),
+    All(ScanOutput, Vec<PathBuf>),
     Root(Vec<VarPackage>),
+    NoRoots,
 }
 
 /// 当前扫描范围：用于库卡片在还没有结果时显示“扫描中”。
@@ -270,7 +271,7 @@ struct State {
     update_pill_shown: (bool, u8, String),
     thumb_usage_rx: Option<Receiver<u64>>,
     thumb_clear_rx: Option<Receiver<(Result<(), String>, u64)>>,
-    /// 预览页当前页（0 起）；`visible` 始终保留完整筛选结果。
+    /// 预览页当前页（0 起）；`visible` 在模型加载时保留完整筛选结果。
     card_page: usize,
     page: i32,
     cards: Rc<VecModel<VarCard>>,
@@ -281,7 +282,7 @@ struct State {
     /// `cache` 的最近使用顺序；超过预算时先丢最久没用的图。
     cache_order: VecDeque<u64>,
     failed: HashSet<u64>,
-    /// 低内存模式隐藏到托盘时已释放模型里的图片，重新显示时需要重建。
+    /// 低内存托盘期间主页面模型为空，后台任务只更新数据，唤醒时再重建。
     models_released: bool,
     key_index: HashMap<u64, usize>,
     /// 每个库的封面图用的包 key -> 库下标（多个库可以用同一张封面）。
@@ -311,12 +312,10 @@ struct State {
     usn: HashMap<String, UsnCheckpoint>,
     /// 扫描种子缓存（按 key）。只在扫描期间保留，完成后置空，不在内存里和 `all` 再存一份。
     pkg_cache: Option<Arc<HashMap<u64, VarPackage>>>,
-    watchers: Option<watch::Watchers>,
-    watch_tx: Sender<WatchMsg>,
-    watch_rx: Receiver<WatchMsg>,
-    watched_roots: Vec<PathBuf>,
-    watched_preset_root: Option<PathBuf>,
-    preset_watch_pending: bool,
+    monitor: watch::Monitor,
+    missing_roots: Vec<PathBuf>,
+    /// 上次扫描没能覆盖的目录。监视快照更新和扫描完成的先后顺序不固定。
+    unscanned_roots: Vec<PathBuf>,
     preset_watch_due: Option<Instant>,
     watch_pending: HashMap<PathBuf, bool>,
     watch_due: Option<Instant>,
@@ -435,6 +434,10 @@ fn release_model_images(st: &mut State) {
             st.libs_model.set_row_data(i, row);
         }
     }
+    release_dialog_images(st);
+}
+
+fn release_dialog_images(st: &mut State) {
     for i in 0..st.cover_options.row_count() {
         if let Some(mut option) = st.cover_options.row_data(i) {
             option.image = slint::Image::default();
@@ -809,6 +812,7 @@ struct App {
     ui: MainWindow,
     st: RefCell<State>,
     pool: Pool,
+    poll_timer: slint::Timer,
 }
 
 thread_local! {
@@ -861,7 +865,10 @@ pub fn wake_from_tray() {
     let weak = TRAY_UI.with(|slot| slot.borrow().clone());
     if let Some(ui) = weak.and_then(|w| w.upgrade()) {
         let first_show = !WINDOW_SHOWN.load(Ordering::Acquire);
-        if ui.show().is_ok() && first_show {
+        if ui.show().is_err() {
+            return;
+        }
+        if first_show {
             WINDOW_SHOWN.store(true, Ordering::Release);
             fit_window(&ui);
         }
@@ -945,6 +952,18 @@ pub fn run() {
     let libs = library::load();
     let cfg = settings::load();
     crate::thumbs::set_budget_bytes(cfg.thumb_cache_mb as u64 * 1024 * 1024);
+    let initial_cache = (!libs.is_empty()).then(cache::load);
+    let app = create_app(libs, cfg, initial_cache, cache::load_usn(), background);
+    run_window(app, background);
+}
+
+fn create_app(
+    libs: Vec<Library>,
+    cfg: Settings,
+    initial_cache: Option<HashMap<u64, VarPackage>>,
+    usn_checkpoints: HashMap<String, UsnCheckpoint>,
+    background: bool,
+) -> Rc<App> {
     let initial_selection = load_selection(&cfg);
     let initial_preset_selection = load_preset_selection(&cfg);
     let initial_complete_selection = load_complete_selection(&cfg);
@@ -963,11 +982,6 @@ pub fn run() {
         .filter(|p| !p.is_empty())
         .map(PathBuf::from)
         .collect();
-    let initial_cache = if libs.is_empty() {
-        None
-    } else {
-        Some(cache::load())
-    };
     let initial_all = initial_cache
         .as_ref()
         .map(|cache| {
@@ -985,8 +999,6 @@ pub fn run() {
         })
         .unwrap_or_default();
     let pkg_cache = initial_cache.map(Arc::new);
-    let usn_checkpoints = cache::load_usn();
-    let (watch_tx, watch_rx) = channel();
 
     let cards = Rc::new(VecModel::<VarCard>::default());
     let tree = Rc::new(VecModel::<TreeRow>::default());
@@ -1064,7 +1076,7 @@ pub fn run() {
         });
     }
 
-    let app = Rc::new(App {
+    Rc::new(App {
         ui,
         st: RefCell::new(State {
             preview_mode: 0,
@@ -1122,7 +1134,7 @@ pub fn run() {
             update_dl_shown: (UPDATE_DL_IDLE, 0, String::new()),
             update_pill_shown: (false, 255, String::new()),
             failed: HashSet::new(),
-            models_released: false,
+            models_released: background && cfg.low_memory_mode,
             key_index: HashMap::new(),
             cover_index: HashMap::new(),
             cover: CoverPickerState {
@@ -1167,12 +1179,9 @@ pub fn run() {
             scan_scope: None,
             pkg_cache,
             usn: usn_checkpoints,
-            watchers: None,
-            watch_tx,
-            watch_rx,
-            watched_roots: Vec::new(),
-            watched_preset_root: None,
-            preset_watch_pending: false,
+            monitor: watch::Monitor::new(),
+            missing_roots: Vec::new(),
+            unscanned_roots: Vec::new(),
             preset_watch_due: None,
             watch_pending: HashMap::new(),
             watch_due: None,
@@ -1201,8 +1210,12 @@ pub fn run() {
             settings: cfg,
         }),
         pool: Pool::new(),
-    });
+        poll_timer: slint::Timer::default(),
+    })
+}
 
+fn run_window(app: Rc<App>, background: bool) {
+    let initial_page = app.st.borrow().page;
     APP.with(|slot| *slot.borrow_mut() = Some(app.clone()));
     TRAY_UI.with(|slot| *slot.borrow_mut() = Some(app.ui.as_weak()));
     {
@@ -1242,7 +1255,7 @@ pub fn run() {
     app.scan_all_presets();
     if initial_page == 1 {
         app.rebuild_cards();
-    } else if initial_page == 2 {
+    } else if initial_page == 2 && !app.st.borrow().models_released {
         app.refresh_thumb_cache_usage();
     }
     if !app.st.borrow().libs.is_empty() {
@@ -1295,13 +1308,7 @@ pub fn run() {
         );
     }
 
-    let tick = app.clone();
-    let timer = slint::Timer::default();
-    timer.start(
-        slint::TimerMode::Repeated,
-        Duration::from_millis(60),
-        move || tick.poll(),
-    );
+    app.start_poll_timer();
 
     slint::run_event_loop_until_quit().expect("事件循环异常");
     crate::paths::flush_async_writes();
@@ -1536,37 +1543,55 @@ fn fit_window(ui: &MainWindow) {
 fn fit_window(_ui: &MainWindow) {}
 
 impl App {
-    /// 低内存模式隐藏到托盘：取消未完成的缩略图任务，并释放模型行里持有的图片。
+    fn start_poll_timer(self: &Rc<Self>) {
+        let mut trim_pending = self.st.borrow().models_released;
+        self.st.borrow().monitor.set_tray(trim_pending);
+        let interval = Duration::from_millis(if trim_pending { 500 } else { 60 });
+        let weak = Rc::downgrade(self);
+        // 重新 start 会替换回调：快速唤醒或再次关闭都不会留下上一轮的回收请求。
+        self.poll_timer.start(slint::TimerMode::Repeated, interval, move || {
+            let Some(app) = weak.upgrade() else { return };
+            app.poll();
+            // 等 HideWindow / hide 和首轮后台收尾完成，只缩减一次工作集。
+            let trim = std::mem::take(&mut trim_pending) && app.st.borrow().models_released;
+            if trim {
+                if app.ui.window().is_visible() {
+                    app.restore_after_tray();
+                } else {
+                    trim_working_set();
+                }
+            }
+        });
+    }
+
+    /// 先保存位置再清空主页面。弹窗保留行和编辑状态，只释放图片。
     fn release_for_tray(self: &Rc<Self>) {
+        if self.st.borrow().models_released {
+            return;
+        }
         self.pool.cancel_all();
         {
             let mut st = self.st.borrow_mut();
-            if st.page == 1 {
-                save_cards_scroll(&self.ui, &mut st);
-                st.tree_scroll = st
-                    .pending_tree_scroll
-                    .take()
-                    .map(|p| p.y)
-                    .unwrap_or_else(|| self.ui.get_tree_scroll_pos().max(0.0));
-                st.pending_scroll = None;
-            } else if st.page == 0 {
-                st.lib_scroll = st
-                    .pending_lib_scroll
-                    .take()
-                    .map(|p| p.y)
-                    .unwrap_or_else(|| self.ui.get_library_scroll_pos().max(0.0));
-            } else if st.page == 2 {
-                st.settings_scroll = st
-                    .pending_settings_scroll
-                    .take()
-                    .map(|p| p.y)
-                    .unwrap_or_else(|| self.ui.get_settings_scroll_pos().max(0.0));
-            }
-            release_model_images(&mut st);
-            clear_image_cache(&mut st);
+            self.save_page_scroll(&mut st);
             st.models_released = true;
+            st.tree_drag = None;
+            st.cards_dirty = true;
+            st.tree_stale = true;
+            st.cards.set_vec(Vec::new());
+            st.libs_model.set_vec(Vec::new());
+            st.tree.set_vec(Vec::new());
+            st.visible = Vec::new();
+            st.search_hits = Vec::new();
+            st.key_index = HashMap::new();
+            st.cover_index = HashMap::new();
+            st.tree_rule_hits = HashMap::new();
+            release_dialog_images(&mut st);
+            st.cache = HashMap::new();
+            st.cache_order = VecDeque::new();
         }
-        trim_working_set();
+        self.clear_tree_drag_visuals();
+        self.pool.rx.try_iter().for_each(drop);
+        self.start_poll_timer();
     }
 
     fn schedule_thumbs(&self, scope: Scope, jobs: Vec<Job>) {
@@ -1592,47 +1617,31 @@ impl App {
         if self.st.borrow().page == 1 {
             self.rebuild_cards_keep_scroll();
         }
-        if self.st.borrow().cover.open {
-            self.rebuild_cover_tree();
-            self.rebuild_cover_options();
-        }
-        if self.st.borrow().var_picker.open {
-            self.refresh_var_picker();
-        }
-        if self.st.borrow().orphan.open {
-            self.rebuild_orphan_cards();
-        }
-        if self.st.borrow().duplicate.open {
-            self.rebuild_duplicate_rows();
-        }
+        self.refresh_package_dialogs();
     }
 
-    /// 从托盘恢复窗口时按当前页面重建被释放的模型图片。
+    /// 重建前先固定滚动目标，避免空模型的临时零位置覆盖原值。
     fn restore_after_tray(self: &Rc<Self>) {
-        let (released, page) = {
+        let (page, lib_y, tree_y, settings_y) = {
             let mut st = self.st.borrow_mut();
-            let released = st.models_released;
-            st.models_released = false;
-            (released, st.page)
+            if !std::mem::take(&mut st.models_released) {
+                return;
+            }
+            if st.search_active {
+                self.refresh_search(&mut st);
+            }
+            prepare_page_scroll(&mut st);
+            (st.page, st.lib_scroll, st.tree_scroll, st.settings_scroll)
         };
-        if !released {
-            return;
-        }
-        let (lib_y, settings_y) = {
-            let st = self.st.borrow();
-            (st.lib_scroll, st.settings_scroll)
-        };
-        if page == 0 {
-            self.st.borrow_mut().pending_lib_scroll = Some(PendingScrollY {
-                y: lib_y,
-                settle: false,
-            });
-        }
+        self.start_poll_timer();
+        self.poll_update_download();
+        self.update_scan_status();
         self.rebuild_libraries();
         if page == 0 {
-            self.st.borrow_mut().lib_scroll = lib_y;
             self.ui.set_library_scroll_target(lib_y);
         } else if page == 1 {
+            self.rebuild_tree();
+            self.ui.set_tree_scroll_target(tree_y);
             self.rebuild_cards();
             let (key, page) = {
                 let st = self.st.borrow();
@@ -1641,38 +1650,12 @@ impl App {
             if let Some(key) = key {
                 self.schedule_cards_scroll(key, page);
             }
-            let tree_y = self.st.borrow().tree_scroll;
-            self.st.borrow_mut().pending_tree_scroll = Some(PendingScrollY {
-                y: tree_y,
-                settle: false,
-            });
-            self.ui.set_tree_scroll_target(tree_y);
         } else if page == 2 {
-            {
-                let mut st = self.st.borrow_mut();
-                st.settings_scroll = settings_y;
-                st.pending_settings_scroll = Some(PendingScrollY {
-                    y: settings_y,
-                    settle: false,
-                });
-            }
             self.ui.set_settings_scroll_target(settings_y);
             self.st.borrow_mut().thumb_usage_at = Some(Instant::now());
             self.refresh_thumb_cache_usage();
         }
-        if self.st.borrow().cover.open {
-            self.rebuild_cover_tree();
-            self.rebuild_cover_options();
-        }
-        if self.st.borrow().var_picker.open {
-            self.refresh_var_picker();
-        }
-        if self.st.borrow().orphan.open {
-            self.rebuild_orphan_cards();
-        }
-        if self.st.borrow().duplicate.open {
-            self.rebuild_duplicate_rows();
-        }
+        self.refresh_package_dialogs();
     }
 
     fn wire(self: &Rc<Self>) {
@@ -4633,9 +4616,7 @@ impl App {
                 if dropped_any {
                     crate::settings::save(&st.settings);
                 }
-                let deps_before = st.dep_paths.len();
-                st.dep_paths.retain(|k| known.contains(k));
-                if st.dep_paths.len() != deps_before {
+                if prune_dependency_paths(&mut st, &known) {
                     remember_dep_paths(&mut st);
                 }
                 if st.search_active {
@@ -6990,6 +6971,9 @@ impl App {
 
     fn rebuild_cover_tree(self: &Rc<Self>) {
         let st = self.st.borrow();
+        if st.models_released {
+            return;
+        }
         let preview_keys: HashSet<String> = st
             .all
             .iter()
@@ -7034,6 +7018,9 @@ impl App {
         let page_info;
         {
             let mut st = self.st.borrow_mut();
+            if st.models_released {
+                return;
+            }
             st.cover_key_index.clear();
             let source = Some(st.cover.selected_dir.clone());
             let all = std::mem::take(&mut st.all);
@@ -7095,14 +7082,15 @@ impl App {
 
     /// 记下目标视图/页码的滚动位置，等下一拍布局完成后再推给 ScrollView。
     fn schedule_cards_scroll(self: &Rc<Self>, key: String, page: usize) {
-        let y = self
-            .st
-            .borrow()
-            .scroll_memo
+        let mut st = self.st.borrow_mut();
+        if st.models_released {
+            return;
+        }
+        let y = st.scroll_memo
             .get(&(key.clone(), page))
             .copied()
             .unwrap_or(0.0);
-        self.st.borrow_mut().pending_scroll = Some(PendingScroll {
+        st.pending_scroll = Some(PendingScroll {
             key,
             page,
             y,
@@ -7111,15 +7099,7 @@ impl App {
     }
 
     fn rebuild_cards_keep_scroll(self: &Rc<Self>) {
-        let restore = {
-            let mut st = self.st.borrow_mut();
-            if st.page == 1 && st.pending_scroll.is_none() {
-                save_cards_scroll(&self.ui, &mut st);
-                cards_view_key(&st).map(|key| (key, st.card_page))
-            } else {
-                None
-            }
-        };
+        let restore = snapshot_cards_scroll(&self.ui, &mut self.st.borrow_mut());
         self.rebuild_cards();
         if let Some((key, page)) = restore {
             self.schedule_cards_scroll(key, page);
@@ -7129,9 +7109,6 @@ impl App {
     fn poll_pending_scroll(self: &Rc<Self>) {
         let y = {
             let mut st = self.st.borrow_mut();
-            if st.models_released {
-                return;
-            }
             let Some(mut pending) = st.pending_scroll.take() else {
                 return;
             };
@@ -7158,9 +7135,6 @@ impl App {
     fn poll_pending_tree_scroll(self: &Rc<Self>) {
         let y = {
             let mut st = self.st.borrow_mut();
-            if st.models_released {
-                return;
-            }
             let Some(mut pending) = st.pending_tree_scroll.take() else {
                 return;
             };
@@ -7183,9 +7157,6 @@ impl App {
     fn poll_pending_lib_scroll(self: &Rc<Self>) {
         let y = {
             let mut st = self.st.borrow_mut();
-            if st.models_released {
-                return;
-            }
             let Some(mut pending) = st.pending_lib_scroll.take() else {
                 return;
             };
@@ -7208,9 +7179,6 @@ impl App {
     fn poll_pending_settings_scroll(self: &Rc<Self>) {
         let y = {
             let mut st = self.st.borrow_mut();
-            if st.models_released {
-                return;
-            }
             let Some(mut pending) = st.pending_settings_scroll.take() else {
                 return;
             };
@@ -7232,6 +7200,23 @@ impl App {
 
     // ── 页面切换 ─────────────────────────────────────────────
 
+    /// 切页和隐藏共用：布局还未稳定时优先保存原先的目标，而非空列表的临时零值。
+    fn save_page_scroll(&self, st: &mut State) {
+        match st.page {
+            0 => st.lib_scroll = st.pending_lib_scroll.take()
+                .map_or_else(|| self.ui.get_library_scroll_pos().max(0.0), |p| p.y),
+            1 => {
+                save_cards_scroll(&self.ui, st);
+                st.tree_scroll = st.pending_tree_scroll.take()
+                    .map_or_else(|| self.ui.get_tree_scroll_pos().max(0.0), |p| p.y);
+                st.pending_scroll = None;
+            }
+            2 => st.settings_scroll = st.pending_settings_scroll.take()
+                .map_or_else(|| self.ui.get_settings_scroll_pos().max(0.0), |p| p.y),
+            _ => {}
+        }
+    }
+
     fn nav(self: &Rc<Self>, page: i32) {
         if page != 1 {
             self.cancel_tree_row_drag();
@@ -7241,27 +7226,7 @@ impl App {
             if st.page == page {
                 return;
             }
-            if st.page == 1 {
-                save_cards_scroll(&self.ui, &mut st);
-                st.tree_scroll = st
-                    .pending_tree_scroll
-                    .take()
-                    .map(|p| p.y)
-                    .unwrap_or_else(|| self.ui.get_tree_scroll_pos().max(0.0));
-                st.pending_scroll = None;
-            } else if st.page == 0 {
-                st.lib_scroll = st
-                    .pending_lib_scroll
-                    .take()
-                    .map(|p| p.y)
-                    .unwrap_or_else(|| self.ui.get_library_scroll_pos().max(0.0));
-            } else if st.page == 2 {
-                st.settings_scroll = st
-                    .pending_settings_scroll
-                    .take()
-                    .map(|p| p.y)
-                    .unwrap_or_else(|| self.ui.get_settings_scroll_pos().max(0.0));
-            }
+            self.save_page_scroll(&mut st);
             st.page = page;
             let tree_y = if page == 1 { st.tree_scroll } else { 0.0 };
             let cards_y = if page == 1 {
@@ -7273,23 +7238,7 @@ impl App {
             };
             let lib_y = if page == 0 { st.lib_scroll } else { 0.0 };
             let settings_y = if page == 2 { st.settings_scroll } else { 0.0 };
-            if page == 0 {
-                st.pending_lib_scroll = Some(PendingScrollY {
-                    y: lib_y,
-                    settle: false,
-                });
-            } else if page == 1 {
-                st.pending_tree_scroll = Some(PendingScrollY {
-                    y: tree_y,
-                    settle: false,
-                });
-                st.pending_scroll = None;
-            } else if page == 2 {
-                st.pending_settings_scroll = Some(PendingScrollY {
-                    y: settings_y,
-                    settle: false,
-                });
-            }
+            prepare_page_scroll(&mut st);
             remember_nav(&mut st);
             (tree_y, cards_y, lib_y, settings_y)
         };
@@ -7367,22 +7316,26 @@ impl App {
             st.selected_dir.clear();
             return had;
         }
-        let ok = !st.selected_dir.as_os_str().is_empty()
-            && st.selected_dir.is_dir()
-            && st.libs.iter().any(|l| {
-                l.path.is_dir() && under(&st.selected_dir, &l.path)
-            });
+        // 空路径是「全部库」。启动扫描前或库暂时离线时，不能凭空列表改写上次位置。
+        let ok = st.selected_dir.as_os_str().is_empty() || st.libs.iter().any(|l| {
+            under(&st.selected_dir, &l.path)
+                && (st.all.is_empty()
+                    || st.missing_roots.contains(&l.path)
+                    || st.unscanned_roots.contains(&l.path)
+                    || path_key(&st.selected_dir) == path_key(&l.path)
+                    || st.all.iter().any(|p| under(&p.path, &st.selected_dir)))
+        });
         let mut dirty = false;
         if !ok {
             let before = st.selected_dir.clone();
             st.selected_dir = st
                 .libs
                 .iter()
-                .find(|l| l.path.is_dir())
+                .find(|l| !st.missing_roots.contains(&l.path) && !st.unscanned_roots.contains(&l.path))
                 .map(|l| l.path.clone())
                 .unwrap_or_default();
             if st.selected_dir != before {
-                st.card_page = 0;
+                restore_cards_page(&mut st);
                 dirty = true;
             }
         }
@@ -7418,50 +7371,20 @@ impl App {
 
     // ── 实时刷新（目录监视 + 增量重建） ───────────────────────
 
-    /// 按当前库列表重建监视线程。库增删改、目录被删/恢复时调用。
+    /// 仅配置变更时更新目标；断线重连和溢出后的继续监视由后台负责。
     fn restart_watchers(self: &Rc<Self>) {
-        let (roots, preset_root) = {
-            let st = self.st.borrow();
-            let roots: Vec<PathBuf> = st
-                .libs
-                .iter()
-                .filter(|l| l.path.is_dir())
-                .map(|l| l.path.clone())
-                .collect();
-            let preset_root = st
-                .settings
-                .selected_game()
-                .map(|game| presets::person_dir(&settings::game_root_of(&game.path)))
-                .filter(|path| path.is_dir());
-            (roots, preset_root)
-        };
-        let mut targets: Vec<(PathBuf, watch::WatchScope)> = roots
-            .iter()
-            .cloned()
-            .map(|path| (path, watch::WatchScope::Library))
-            .collect();
-        if let Some(path) = &preset_root {
-            targets.push((path.clone(), watch::WatchScope::Presets));
-        }
-
         let mut st = self.st.borrow_mut();
-        st.watchers = None;
-        st.watched_roots = roots;
-        st.watched_preset_root = preset_root;
-        if targets.is_empty() {
-            return;
-        }
-        let tx = st.watch_tx.clone();
-        st.watchers = watch::start(targets, tx);
+        let State { monitor, libs, settings, .. } = &mut *st;
+        let preset = settings.selected_game()
+            .map(|game| presets::person_dir(&settings::game_root_of(&game.path)));
+        monitor.restart(libs.iter().map(|lib| lib.path.clone()), preset);
     }
 
     fn poll_watch(self: &Rc<Self>) {
         let mut patch = None;
         let mut rescan_all = false;
         let mut rescan_presets = false;
-        let mut restart = false;
-        let mut new_root = false;
-        let mut preset_root_changed = false;
+        let mut missing_changed = false;
 
         {
             let mut st = self.st.borrow_mut();
@@ -7475,69 +7398,45 @@ impl App {
                 }
             }
 
-            let mut got = Vec::new();
-            while let Ok(msg) = st.watch_rx.try_recv() {
+            // 从首个事件起合并一批，避免持续写入时每一拍都把刷新推迟。
+            let now = Instant::now();
+            let due = now + Duration::from_millis(350);
+            while let Ok(msg) = st.monitor.try_recv() {
                 match msg {
-                    WatchMsg::Changes(list) => got.extend(list),
+                    WatchMsg::Changes(list) => {
+                        for c in list {
+                            st.watch_pending.insert(c.path, c.removed);
+                        }
+                        st.watch_due.get_or_insert(due);
+                    }
                     WatchMsg::Overflow => rescan_all = true,
+                    WatchMsg::Roots { missing, new_library, presets_changed, .. } => {
+                        missing_changed |= missing != st.missing_roots;
+                        st.missing_roots = missing;
+                        rescan_all |= new_library;
+                        rescan_presets |= presets_changed;
+                    }
                     WatchMsg::PresetChanged => {
-                        st.preset_watch_pending = true;
-                        st.preset_watch_due =
-                            Some(Instant::now() + Duration::from_millis(350));
+                        st.preset_watch_due.get_or_insert(due);
                     }
-                    WatchMsg::PresetOverflow => {
-                        rescan_presets = true;
-                        restart = true;
-                    }
+                    WatchMsg::PresetOverflow => rescan_presets = true,
                 }
             }
-            if !got.is_empty() {
-                for c in got {
-                    st.watch_pending.insert(c.path, c.removed);
-                }
-                st.watch_due = Some(Instant::now() + Duration::from_millis(350));
-            }
-            if st.preset_watch_pending
-                && st
-                    .preset_watch_due
-                    .is_some_and(|t| Instant::now() >= t)
-            {
-                st.preset_watch_pending = false;
+            if rescan_presets || st.preset_watch_due.is_some_and(|t| now >= t) {
                 st.preset_watch_due = None;
                 rescan_presets = true;
             }
-
-            // 定期核对：库目录/当前游戏的预设目录被删掉或重新出现时补上监视。
-            let roots: Vec<PathBuf> = st
-                .libs
-                .iter()
-                .filter(|l| l.path.is_dir())
-                .map(|l| l.path.clone())
-                .collect();
-            let preset_root = st
-                .settings
-                .selected_game()
-                .map(|game| presets::person_dir(&settings::game_root_of(&game.path)))
-                .filter(|path| path.is_dir());
-            if roots != st.watched_roots {
-                restart = true;
-                // 库目录之前不存在、现在出现了：里面已有的包要先扫一遍。
-                new_root = roots.iter().any(|r| !st.watched_roots.contains(r));
-            }
-            if preset_root != st.watched_preset_root {
-                restart = true;
-                preset_root_changed = true;
-            }
         }
 
+        if rescan_presets {
+            self.rescan_all_presets();
+        }
         if rescan_all {
-            self.st.borrow_mut().delta_rx = None;
-            self.restart_watchers();
             self.start_scan_all(true);
             return;
         }
-        if rescan_presets {
-            self.rescan_all_presets();
+        if missing_changed {
+            self.rebuild_libraries();
         }
 
         if let Some(p) = patch {
@@ -7552,12 +7451,7 @@ impl App {
                     && !st.watch_pending.is_empty()
                 {
                     let pending: Vec<(PathBuf, bool)> = st.watch_pending.drain().collect();
-                    let roots: Vec<PathBuf> = st
-                        .libs
-                        .iter()
-                        .filter(|l| l.path.is_dir())
-                        .map(|l| l.path.clone())
-                        .collect();
+                    let roots = st.libs.iter().map(|l| l.path.clone()).collect();
                     st.watch_due = None;
                     Some((pending, roots))
                 } else {
@@ -7572,45 +7466,31 @@ impl App {
                 });
             }
         }
-
-        if restart {
-            self.restart_watchers();
-            if new_root {
-                self.start_scan_all(true);
-            }
-            if preset_root_changed {
-                self.rescan_all_presets();
-            }
-        }
     }
 
     fn apply_delta(self: &Rc<Self>, patch: DeltaPatch) {
-        let scroll_restore = {
-            let mut st = self.st.borrow_mut();
-            if st.page == 1 && st.pending_scroll.is_none() {
-                save_cards_scroll(&self.ui, &mut st);
-                cards_view_key(&st).map(|key| (key, st.card_page))
-            } else {
-                None
-            }
-        };
+        if patch.scanned.is_empty() && patch.changed.is_empty()
+            && patch.removed_files.is_empty() && patch.removed_prefixes.is_empty()
+        {
+            return;
+        }
         let mut st = self.st.borrow_mut();
         let mut map: HashMap<PathBuf, VarPackage> = std::mem::take(&mut st.all)
             .into_iter()
             .map(|p| (p.path.clone(), p))
             .collect();
 
-        for (prefix, list) in &patch.scanned {
-            retain_outside(&mut map, std::slice::from_ref(prefix));
+        for (prefix, list) in patch.scanned {
+            retain_outside(&mut map, &[prefix]);
             for p in list {
-                map.insert(p.path.clone(), p.clone());
+                map.insert(p.path.clone(), p);
             }
         }
         remove_paths(&mut map, &patch.removed_files, &patch.removed_prefixes);
         let changed_paths: Vec<PathBuf> = patch.changed.iter().map(|p| p.path.clone()).collect();
         remove_paths(&mut map, &changed_paths, &[]);
-        for p in &patch.changed {
-            map.insert(p.path.clone(), p.clone());
+        for p in patch.changed {
+            map.insert(p.path.clone(), p);
         }
 
         let mut by_path: HashMap<String, VarPackage> = HashMap::new();
@@ -7619,7 +7499,24 @@ impl App {
         }
         st.all = by_path.into_values().collect();
         st.all.sort_by(|a, b| a.path.cmp(&b.path));
+        drop(st);
+        self.packages_changed(None);
+    }
+
+    /// 全量、单库、增量刷新都只清理确认已删除的包，不因当前浏览目录变化清空其他库的勾选。
+    fn packages_changed(self: &Rc<Self>, checkpoints: Option<HashMap<String, UsnCheckpoint>>) {
+        let scroll_restore = snapshot_cards_scroll(&self.ui, &mut self.st.borrow_mut());
+        // 仅目录扫描完成才校正导航；普通文件变化不要展开用户刚收起的目录树。
+        let finished_scan = self.st.borrow_mut().scan_scope.take().is_some();
+        if finished_scan {
+            self.ensure_selection();
+        }
+        let mut st = self.st.borrow_mut();
         st.tree_rule_hits.clear();
+        st.pkg_cache = None;
+        if let Some(cps) = &checkpoints {
+            st.usn.clone_from(cps);
+        }
 
         let known: HashSet<String> = st.all.iter().map(|p| path_key(&p.path)).collect();
         let (dropped_selection, dropped_complete, dropped_orphan, dropped_duplicate) =
@@ -7629,9 +7526,7 @@ impl App {
         prune_orphan_dialog_paths(&mut st, &known);
         prune_duplicate_dialog_paths(&mut st, &known);
         // 包被删掉后，上次同步记下的粉框也要跟着失效。
-        let deps_before = st.dep_paths.len();
-        st.dep_paths.retain(|k| known.contains(k));
-        let dropped_deps = st.dep_paths.len() != deps_before;
+        let dropped_deps = prune_dependency_paths(&mut st, &known);
 
         if dropped_any {
             if (dropped_selection && st.preview_mode == 0)
@@ -7670,9 +7565,12 @@ impl App {
         st.cards_dirty = true;
         let cache = st.all.iter().map(|p| (p.key, p.clone())).collect();
         drop(st);
-        cache::save_owned(cache);
+        cache::save_owned_with_usn(cache, checkpoints);
 
         self.sync_selection_counts(&self.st.borrow());
+        if self.st.borrow().models_released {
+            return;
+        }
         self.rebuild_libraries();
         self.rebuild_tree();
         if self.st.borrow().page == 1 {
@@ -7681,6 +7579,10 @@ impl App {
         if let Some((key, page)) = scroll_restore {
             self.schedule_cards_scroll(key, page);
         }
+        self.refresh_package_dialogs();
+    }
+
+    fn refresh_package_dialogs(self: &Rc<Self>) {
         if self.st.borrow().cover.open {
             self.rebuild_cover_tree();
             self.rebuild_cover_options();
@@ -7695,6 +7597,9 @@ impl App {
     fn update_scan_status(&self) {
         let (code, text) = {
             let Ok(mut st) = self.st.try_borrow_mut() else { return };
+            if st.models_released {
+                return;
+            }
             if st.scan_rx.is_some() {
                 let text = match &st.scan_scope {
                     Some(ScanScope::Root(_)) => {
@@ -7730,47 +7635,10 @@ impl App {
             st.watch_due = None;
             st.scan_gen
         };
-        let roots: Vec<PathBuf> = self
-            .st
-            .borrow()
-            .libs
-            .iter()
-            .filter(|l| l.path.is_dir())
-            .map(|l| l.path.clone())
-            .collect();
+        let roots: Vec<_> = self.st.borrow().libs.iter().map(|l| l.path.clone()).collect();
 
         if roots.is_empty() {
-            self.pool.cancel_all();
-            {
-                let mut st = self.st.borrow_mut();
-                st.scan_rx = None;
-                st.scan_scope = None;
-                st.all.clear();
-                st.tree_rule_hits.clear();
-                st.pkg_cache = None;
-                st.visible.clear();
-                st.key_index.clear();
-                st.cover_index.clear();
-                st.cover.paths.clear();
-                st.cover_key_index.clear();
-                st.cover_options.set_vec(Vec::new());
-                st.var_picker.paths.clear();
-                st.var_picker_key_index.clear();
-                st.var_picker_cards.set_vec(Vec::new());
-                st.var_picker_tree.set_vec(Vec::new());
-                clear_image_cache(&mut st);
-                st.cards.set_vec(Vec::new());
-                st.cards_dirty = true;
-                if st.search_active {
-                    self.refresh_search(&mut st);
-                }
-            }
-            self.update_scan_status();
-            self.rebuild_libraries();
-            self.rebuild_tree();
-            if self.st.borrow().page == 1 {
-                self.rebuild_cards();
-            }
+            self.apply_no_roots();
             return;
         }
 
@@ -7794,7 +7662,14 @@ impl App {
         std::thread::spawn(move || {
             #[cfg(debug_assertions)]
             let started = Instant::now();
-            let out = scan_roots(roots, cache.as_ref(), checkpoints, force_full);
+            let (roots, mut missing): (Vec<_>, Vec<_>) = roots.into_iter().partition(|r| r.is_dir());
+            if roots.is_empty() {
+                let _ = tx.send((generation, ScanJobResult::NoRoots));
+                return;
+            }
+            let out = scan_roots(&roots, cache.as_ref(), checkpoints, force_full);
+            // 遍历途中拔盘也不能当作用户删除了所有文件。
+            missing.extend(roots.into_iter().filter(|r| !r.is_dir()));
             #[cfg(debug_assertions)]
             eprintln!(
                 "scan: {:?}, {} packages (usn: {})",
@@ -7802,8 +7677,44 @@ impl App {
                 out.packages.len(),
                 out.usn.is_some()
             );
-            let _ = tx.send((generation, ScanJobResult::All(out)));
+            let _ = tx.send((generation, ScanJobResult::All(out, missing)));
         });
+    }
+
+    /// 所有库暂时离线不等于扫描到了空库，不能按空扫描结果清除勾选和依赖。
+    fn apply_no_roots(self: &Rc<Self>) {
+        self.pool.cancel_all();
+        {
+            let mut st = self.st.borrow_mut();
+            st.scan_rx = None;
+            st.scan_scope = None;
+            st.unscanned_roots = st.libs.iter().map(|l| l.path.clone()).collect();
+            st.all.clear();
+            st.tree_rule_hits.clear();
+            st.pkg_cache = None;
+            st.visible.clear();
+            st.key_index.clear();
+            st.cover_index.clear();
+            st.cover.paths.clear();
+            st.cover_key_index.clear();
+            st.cover_options.set_vec(Vec::new());
+            st.var_picker.paths.clear();
+            st.var_picker_key_index.clear();
+            st.var_picker_cards.set_vec(Vec::new());
+            st.var_picker_tree.set_vec(Vec::new());
+            clear_image_cache(&mut st);
+            st.cards.set_vec(Vec::new());
+            st.cards_dirty = true;
+            if st.search_active {
+                self.refresh_search(&mut st);
+            }
+        }
+        self.update_scan_status();
+        self.rebuild_libraries();
+        self.rebuild_tree();
+        if self.st.borrow().page == 1 {
+            self.rebuild_cards();
+        }
     }
 
     /// 新加入的库只扫自己：其他库继续使用现有缓存，不因添加一个库整体重扫。
@@ -7844,15 +7755,19 @@ impl App {
     }
 
     fn poll(self: &Rc<Self>) {
-        // 失焦或松手事件没送到原来的行时，也要解除重建延迟。
-        if !self.ui.get_mouse_left_pressed() {
-            self.cancel_tree_row_drag();
+        let in_tray = self.st.borrow().models_released;
+        if !in_tray {
+            // 失焦或松手事件没送到原来的行时，也要解除重建延迟。
+            if !self.ui.get_mouse_left_pressed() {
+                self.cancel_tree_row_drag();
+            }
+            self.poll_update_download();
+            self.poll_pending_scroll();
+            self.poll_pending_tree_scroll();
+            self.poll_pending_lib_scroll();
+            self.poll_pending_settings_scroll();
         }
-        self.poll_update_download();
-        self.poll_pending_scroll();
-        self.poll_pending_tree_scroll();
-        self.poll_pending_lib_scroll();
-        self.poll_pending_settings_scroll();
+        // 隐藏时也要推进下载、监视、扫描、同步及其后续任务。
         self.poll_watch();
         self.poll_complete();
         self.poll_orphan();
@@ -7877,7 +7792,7 @@ impl App {
                 }
             }
         }
-        if let Some(usage) = thumb_usage {
+        if !in_tray && let Some(usage) = thumb_usage {
             self.ui
                 .set_thumb_cache_used(var_pkg::human_size(usage).into());
         }
@@ -7885,8 +7800,9 @@ impl App {
             if let Err(e) = result {
                 eprintln!("{e}");
             }
-            self.ui
-                .set_thumb_cache_used(var_pkg::human_size(usage).into());
+            if !in_tray {
+                self.ui.set_thumb_cache_used(var_pkg::human_size(usage).into());
+            }
             let mut st = self.st.borrow_mut();
             st.thumb_usage_rx = None;
             st.thumb_usage_at = Some(Instant::now());
@@ -7894,7 +7810,7 @@ impl App {
 
         let refresh_usage = {
             let st = self.st.borrow();
-            st.page == 2
+            !in_tray && st.page == 2
                 && st
                     .thumb_usage_at
                     .is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
@@ -7943,8 +7859,9 @@ impl App {
             }
         }
         match scanned {
-            Some(ScanJobResult::All(out)) => self.apply_scan(out),
+            Some(ScanJobResult::All(out, missing)) => self.apply_scan(out, missing),
             Some(ScanJobResult::Root(packages)) => self.apply_root_scan(packages),
+            Some(ScanJobResult::NoRoots) => self.apply_no_roots(),
             None => {}
         }
         if dead_scan {
@@ -8073,9 +7990,8 @@ impl App {
                 if st.search_active {
                     self.refresh_search(&mut st);
                 }
-                if updated && affects_cards && st.page == 1 && st.pending_scroll.is_none() {
-                    save_cards_scroll(&self.ui, &mut st);
-                    scroll_restore = cards_view_key(&st).map(|k| (k, st.card_page));
+                if updated && affects_cards {
+                    scroll_restore = snapshot_cards_scroll(&self.ui, &mut st);
                 }
             }
             if selected_count.is_some() {
@@ -8092,6 +8008,11 @@ impl App {
             }
         }
 
+        if in_tray {
+            // 取消之前已在解码的图片可能迟到，不能堵住有界结果队列。
+            self.pool.rx.try_iter().for_each(drop);
+            return;
+        }
         self.update_scan_status();
 
         let mut results = Vec::new();
@@ -8104,7 +8025,7 @@ impl App {
         }
 
         let mut st = self.st.borrow_mut();
-        if st.models_released || st.settings.no_images {
+        if st.settings.no_images {
             drop(st);
             self.poll_scroll_reveals();
             return;
@@ -8195,140 +8116,17 @@ impl App {
         self.poll_scroll_reveals();
     }
 
-    fn apply_scan(self: &Rc<Self>, out: ScanOutput) {
-        let scroll_restore = {
-            let mut st = self.st.borrow_mut();
-            if st.page == 1 && st.pending_scroll.is_none() {
-                save_cards_scroll(&self.ui, &mut st);
-                cards_view_key(&st).map(|key| (key, st.card_page))
-            } else {
-                None
-            }
-        };
-        let checkpoints = out.usn.clone();
+    fn apply_scan(self: &Rc<Self>, out: ScanOutput, missing: Vec<PathBuf>) {
         {
             let mut st = self.st.borrow_mut();
             st.all = out.packages;
-            st.tree_rule_hits.clear();
-            st.pkg_cache = None;
-            if let Some(cps) = out.usn {
-                st.usn = cps;
-            }
-            st.scan_rx = None;
-            st.scan_scope = None;
-
-            // 全量扫描会丢掉已删除的包，勾选也要跟着失效，否则同步会一直带着幽灵路径。
-            let known: HashSet<String> = st.all.iter().map(|p| path_key(&p.path)).collect();
-            let (dropped_sync, dropped_complete, dropped_orphan, dropped_duplicate) =
-                prune_selection_sets(&mut st, &known);
-            prune_orphan_dialog_paths(&mut st, &known);
-            prune_duplicate_dialog_paths(&mut st, &known);
-            // 包被删掉后，上次同步记下的粉框也要跟着失效。
-            let deps_before = st.dep_paths.len();
-            st.dep_paths.retain(|k| known.contains(k));
-            let dropped_deps = st.dep_paths.len() != deps_before;
-
-            let mut cleared_dir = false;
-            if !st.selected_dir.as_os_str().is_empty() {
-                let ok = st.libs.iter().any(|l| under(&st.selected_dir, &l.path));
-                if !ok {
-                    st.selected_dir.clear();
-                    cleared_dir = true;
-                }
-            }
-            let mut dropped = dropped_sync;
-            let mut dropped_any_complete = dropped_complete;
-            let mut dropped_any_orphan = dropped_orphan;
-            let mut dropped_any_duplicate = dropped_duplicate;
-            if cleared_dir {
-                st.selection.clear();
-                st.complete_selection.clear();
-                st.orphan_selection.clear();
-                st.duplicate_selection.clear();
-                dropped = true;
-                dropped_any_complete = true;
-                dropped_any_orphan = true;
-                dropped_any_duplicate = true;
-            }
-            let dropped_any = dropped
-                || dropped_any_complete
-                || dropped_any_orphan
-                || dropped_any_duplicate;
-            if dropped_any {
-                if (dropped && st.preview_mode == 0)
-                    || (dropped_any_complete && st.preview_mode == 1)
-                    || (dropped_any_orphan && st.preview_mode == 2)
-                    || (dropped_any_duplicate && st.preview_mode == 3)
-                {
-                    self.selection_changed(&mut st);
-                } else {
-                    refresh_tree_checks(&mut st);
-                }
-                if dropped {
-                    if st.preview_mode != 0 {
-                        st.selection_gen = st.selection_gen.wrapping_add(1);
-                    }
-                    forget_sync_dep_paths(&mut st);
-                    write_vars_for_mode(&mut st, 0);
-                }
-                if dropped_any_complete {
-                    write_vars_for_mode(&mut st, 1);
-                }
-                if dropped_any_orphan {
-                    write_vars_for_mode(&mut st, 2);
-                }
-                if dropped_any_duplicate {
-                    write_vars_for_mode(&mut st, 3);
-                }
-                crate::settings::save(&st.settings);
-            }
-            if dropped_deps && !dropped {
-                remember_dep_paths(&mut st);
-            }
-            if st.search_active {
-                self.refresh_search(&mut st);
-            }
-            st.cards_dirty = true;
+            st.unscanned_roots = missing;
         }
-        let cache_snapshot;
-        let usn_snapshot;
-        {
-            let st = self.st.borrow();
-            cache_snapshot = st.all.iter().map(|p| (p.key, p.clone())).collect();
-            usn_snapshot = checkpoints.is_some().then(|| st.usn.clone());
-        }
-        cache::save_owned_with_usn(cache_snapshot, usn_snapshot);
-        self.ui.set_status_code(0);
-        self.sync_selection_counts(&self.st.borrow());
-        self.ensure_selection();
-        self.rebuild_libraries();
-        self.rebuild_tree();
-        if self.st.borrow().page == 1 {
-            self.rebuild_cards();
-        }
-        if let Some((key, page)) = scroll_restore {
-            self.schedule_cards_scroll(key, page);
-        }
-        if self.st.borrow().cover.open {
-            self.rebuild_cover_tree();
-            self.rebuild_cover_options();
-        }
-        self.refresh_var_picker();
-        self.refresh_orphan_dialog();
-        self.refresh_duplicate_dialog();
+        self.packages_changed(out.usn);
     }
 
     /// 应用“只扫新库”的结果：合并进现有包列表，保留其他库和 USN 检查点。
     fn apply_root_scan(self: &Rc<Self>, packages: Vec<VarPackage>) {
-        let scroll_restore = {
-            let mut st = self.st.borrow_mut();
-            if st.page == 1 && st.pending_scroll.is_none() {
-                save_cards_scroll(&self.ui, &mut st);
-                cards_view_key(&st).map(|key| (key, st.card_page))
-            } else {
-                None
-            }
-        };
         {
             let mut st = self.st.borrow_mut();
             let mut by_path: HashMap<String, VarPackage> = std::mem::take(&mut st.all)
@@ -8340,108 +8138,8 @@ impl App {
             }
             st.all = by_path.into_values().collect();
             st.all.sort_by(|a, b| a.path.cmp(&b.path));
-            st.tree_rule_hits.clear();
-            st.pkg_cache = None;
-            st.scan_rx = None;
-            st.scan_scope = None;
-
-            let known: HashSet<String> = st.all.iter().map(|p| path_key(&p.path)).collect();
-            let (dropped_sync, dropped_complete, dropped_orphan, dropped_duplicate) =
-                prune_selection_sets(&mut st, &known);
-            prune_orphan_dialog_paths(&mut st, &known);
-            prune_duplicate_dialog_paths(&mut st, &known);
-            let deps_before = st.dep_paths.len();
-            st.dep_paths.retain(|k| known.contains(k));
-            let dropped_deps = st.dep_paths.len() != deps_before;
-
-            let mut cleared_dir = false;
-            if !st.selected_dir.as_os_str().is_empty() {
-                let ok = st.libs.iter().any(|l| under(&st.selected_dir, &l.path));
-                if !ok {
-                    st.selected_dir.clear();
-                    cleared_dir = true;
-                }
-            }
-            let mut dropped = dropped_sync;
-            let mut dropped_any_complete = dropped_complete;
-            let mut dropped_any_orphan = dropped_orphan;
-            let mut dropped_any_duplicate = dropped_duplicate;
-            if cleared_dir {
-                st.selection.clear();
-                st.complete_selection.clear();
-                st.orphan_selection.clear();
-                st.duplicate_selection.clear();
-                dropped = true;
-                dropped_any_complete = true;
-                dropped_any_orphan = true;
-                dropped_any_duplicate = true;
-            }
-            let dropped_any = dropped
-                || dropped_any_complete
-                || dropped_any_orphan
-                || dropped_any_duplicate;
-            if dropped_any {
-                if (dropped && st.preview_mode == 0)
-                    || (dropped_any_complete && st.preview_mode == 1)
-                    || (dropped_any_orphan && st.preview_mode == 2)
-                    || (dropped_any_duplicate && st.preview_mode == 3)
-                {
-                    self.selection_changed(&mut st);
-                } else {
-                    refresh_tree_checks(&mut st);
-                }
-                if dropped {
-                    if st.preview_mode != 0 {
-                        st.selection_gen = st.selection_gen.wrapping_add(1);
-                    }
-                    forget_sync_dep_paths(&mut st);
-                    write_vars_for_mode(&mut st, 0);
-                }
-                if dropped_any_complete {
-                    write_vars_for_mode(&mut st, 1);
-                }
-                if dropped_any_orphan {
-                    write_vars_for_mode(&mut st, 2);
-                }
-                if dropped_any_duplicate {
-                    write_vars_for_mode(&mut st, 3);
-                }
-                crate::settings::save(&st.settings);
-            }
-            if dropped_deps && !dropped {
-                remember_dep_paths(&mut st);
-            }
-            if st.search_active {
-                self.refresh_search(&mut st);
-            }
-            st.cards_dirty = true;
         }
-        let cache_snapshot = self
-            .st
-            .borrow()
-            .all
-            .iter()
-            .map(|p| (p.key, p.clone()))
-            .collect();
-        cache::save_owned(cache_snapshot);
-        self.ui.set_status_code(0);
-        self.sync_selection_counts(&self.st.borrow());
-        self.ensure_selection();
-        self.rebuild_libraries();
-        self.rebuild_tree();
-        if self.st.borrow().page == 1 {
-            self.rebuild_cards();
-        }
-        if self.st.borrow().cover.open {
-            self.rebuild_cover_tree();
-            self.rebuild_cover_options();
-        }
-        self.refresh_var_picker();
-        self.refresh_orphan_dialog();
-        self.refresh_duplicate_dialog();
-        if let Some((key, page)) = scroll_restore {
-            self.schedule_cards_scroll(key, page);
-        }
+        self.packages_changed(None);
     }
 
     // ── 模型重建 ─────────────────────────────────────────────
@@ -8457,7 +8155,6 @@ impl App {
         let mut st = self.st.borrow_mut();
         if !st.pending_tree_reveal
             || st.page != 1
-            || st.models_released
             || st.pending_tree_scroll.is_some()
             || !WINDOW_SHOWN.load(Ordering::Acquire)
         {
@@ -8547,7 +8244,7 @@ impl App {
             let Some(key) = st.pending_lib_reveal.clone() else {
                 return;
             };
-            if st.page != 0 || st.models_released {
+            if st.page != 0 {
                 return;
             }
             let Some(idx) = st.libs.iter().position(|l| path_key(&l.path) == key) else {
@@ -8568,25 +8265,22 @@ impl App {
     }
 
     fn rebuild_libraries(self: &Rc<Self>) {
-        let (lib_scroll, on_lib_page, apply_scroll) = {
+        let (lib_scroll, apply_scroll) = {
             let st = self.st.borrow();
+            if st.models_released {
+                return;
+            }
             let on_lib_page = st.page == 0;
             let has_pending = st.pending_lib_scroll.is_some();
             let y = if on_lib_page {
                 st.pending_lib_scroll
                     .as_ref()
                     .map(|p| p.y)
-                    .unwrap_or_else(|| {
-                        if st.models_released {
-                            st.lib_scroll
-                        } else {
-                            self.ui.get_library_scroll_pos().max(0.0)
-                        }
-                    })
+                    .unwrap_or_else(|| self.ui.get_library_scroll_pos().max(0.0))
             } else {
                 st.lib_scroll
             };
-            (y, on_lib_page, on_lib_page && !st.models_released && !has_pending)
+            (y, on_lib_page && !has_pending)
         };
         let mut jobs = Vec::new();
         {
@@ -8601,7 +8295,7 @@ impl App {
                 .collect();
 
             for (idx, (name, path, custom)) in libs.iter().enumerate() {
-                let missing = !path.is_dir();
+                let missing = st.missing_roots.contains(path);
                 let mut cover_key = None;
                 let mut cover_img = None;
 
@@ -8677,7 +8371,7 @@ impl App {
         }
         if self.st.borrow().libs.is_empty() {
             self.ui.set_library_scroll_pos(0.0);
-        } else if on_lib_page && apply_scroll {
+        } else if apply_scroll {
             self.ui.set_library_scroll_target(lib_scroll);
             let token = self.ui.get_library_scroll_token().wrapping_add(1);
             self.ui.set_library_scroll_token(token);
@@ -8688,6 +8382,9 @@ impl App {
 
     fn rebuild_tree(&self) {
         let mut st = self.st.borrow_mut();
+        if st.models_released {
+            return;
+        }
         if st.tree_drag.is_some() {
             st.tree_dirty = true;
             return;
@@ -8894,18 +8591,11 @@ impl App {
             st.pending_tree_scroll
                 .as_ref()
                 .map(|p| p.y)
-                .unwrap_or_else(|| {
-                    if st.models_released {
-                        st.tree_scroll
-                    } else {
-                        self.ui.get_tree_scroll_pos().max(0.0)
-                    }
-                })
+                .unwrap_or_else(|| self.ui.get_tree_scroll_pos().max(0.0))
         } else {
             st.tree_scroll
         };
-        let apply_scroll =
-            st.page == 1 && st.pending_tree_scroll.is_none() && !st.models_released;
+        let apply_scroll = st.page == 1 && st.pending_tree_scroll.is_none();
         st.tree_scroll = scroll;
         st.tree_stale = false;
         st.tree_reveal_settle = false;
@@ -8921,6 +8611,9 @@ impl App {
     }
 
     fn rebuild_cards(self: &Rc<Self>) {
+        if self.st.borrow().models_released {
+            return;
+        }
         if let Some(pending) = &mut self.st.borrow_mut().pending_scroll {
             pending.settle = false;
         }
@@ -9278,6 +8971,9 @@ impl App {
 
     /// 重算命中：所有库的包 + 当前游戏全部预设；正在预览的文件夹 / 分类优先。
     fn refresh_search(&self, st: &mut State) {
+        if st.models_released {
+            return;
+        }
         let terms = search_terms(&st.search_text);
         st.search_active = !terms.is_empty();
         st.search_hits.clear();
@@ -9867,7 +9563,6 @@ impl App {
             st.preset_rx.clear();
             st.preset_gen = st.preset_gen.wrapping_add(1);
             st.pending_preset_toggle = None;
-            st.preset_watch_pending = false;
             st.preset_watch_due = None;
             st.cards_dirty = true;
             st.tree_stale = true;
@@ -10875,7 +10570,7 @@ impl App {
         let before_y;
         {
             let st = self.st.borrow();
-            if !st.var_picker.open {
+            if st.models_released || !st.var_picker.open {
                 return;
             }
             before_view = var_picker_view_key(&st.var_picker);
@@ -12798,7 +12493,7 @@ fn volume_of(path: &Path) -> Option<String> {
 
 /// 启动扫描：能读 USN 的卷只应用日志增量，其余卷才遍历目录。
 fn scan_roots(
-    roots: Vec<PathBuf>,
+    roots: &[PathBuf],
     cache: &HashMap<u64, VarPackage>,
     checkpoints: HashMap<String, UsnCheckpoint>,
     force_full: bool,
@@ -12878,7 +12573,7 @@ fn scan_roots(
         }
     }
 
-    for root in &roots {
+    for root in roots {
         // 缓存里这个库是空的（首次运行 / 缓存被删）时不能只信增量：
         // 否则只有「自上次以来变过的那几个包」会显示出来。
         let has_cached = cache.values().any(|p| under(&p.path, root));
@@ -13112,8 +12807,9 @@ fn is_image(path: &Path) -> bool {
 
 /// 把一批路径变更翻译成「读哪几个包、删哪几个路径、重扫哪几个目录」。
 /// 全部在后台线程里做：打开 zip 读 meta.json 可能要几十毫秒。
-fn compute_delta(pending: Vec<(PathBuf, bool)>, roots: Vec<PathBuf>) -> DeltaResult {
+fn compute_delta(pending: Vec<(PathBuf, bool)>, mut roots: Vec<PathBuf>) -> DeltaResult {
     // 库可能刚被删掉，后台任务里的旧路径不能再扫回来。
+    roots.retain(|root| root.is_dir());
     let pending: Vec<(PathBuf, bool)> = pending
         .into_iter()
         .filter(|(p, _)| roots.iter().any(|r| under(p, r)))
@@ -13126,11 +12822,11 @@ fn compute_delta(pending: Vec<(PathBuf, bool)>, roots: Vec<PathBuf>) -> DeltaRes
     let mut removed_files = Vec::new();
     let mut removed_prefixes: Vec<PathBuf> = Vec::new();
     let mut dirs: Vec<PathBuf> = Vec::new();
-    let mut seen_vars: HashSet<PathBuf> = HashSet::new();
+    let mut seen_vars = HashSet::new();
     let mut seen_prefixes: HashSet<PathBuf> = HashSet::new();
 
     let mut push_inspect = |path: PathBuf, changed: &mut Vec<VarPackage>| {
-        if !seen_vars.insert(path.clone()) {
+        if !seen_vars.insert(path_key(&path)) {
             return;
         }
         changed.push(var_pkg::inspect_file(&path));
@@ -13138,9 +12834,8 @@ fn compute_delta(pending: Vec<(PathBuf, bool)>, roots: Vec<PathBuf>) -> DeltaRes
 
     for (path, removed) in pending {
         if is_var(&path) {
-            if removed {
-                removed_files.push(path);
-            } else if path.is_file() {
+            // 同名替换、重叠监视都会让删除事件迟到，以处理时的文件状态为准。
+            if path.is_file() {
                 push_inspect(path, &mut changed);
             } else {
                 removed_files.push(path);
@@ -13157,19 +12852,10 @@ fn compute_delta(pending: Vec<(PathBuf, bool)>, roots: Vec<PathBuf>) -> DeltaRes
             continue;
         }
 
-        if removed {
-            if path.exists() {
-                // 改名事件可能先报「旧名删除」，但路径又被别的文件占了。
-                continue;
-            }
-            if seen_prefixes.insert(path.clone()) {
-                removed_prefixes.push(path);
-            }
-            continue;
-        }
-
         if path.is_dir() {
             dirs.push(path);
+        } else if removed && !path.exists() && seen_prefixes.insert(path.clone()) {
+            removed_prefixes.push(path);
         }
     }
 
@@ -13976,9 +13662,31 @@ fn cards_view_key(st: &State) -> Option<String> {
     }
 }
 
+fn prepare_page_scroll(st: &mut State) {
+    let pending = |y| Some(PendingScrollY { y, settle: false });
+    match st.page {
+        0 => st.pending_lib_scroll = pending(st.lib_scroll),
+        1 => {
+            st.pending_tree_scroll = pending(st.tree_scroll);
+            st.pending_scroll = None;
+        }
+        2 => st.pending_settings_scroll = pending(st.settings_scroll),
+        _ => {}
+    }
+}
+
+/// 重建卡片前记录可见视图；托盘中或仍有待恢复位置时不要覆盖原值。
+fn snapshot_cards_scroll(ui: &MainWindow, st: &mut State) -> Option<(String, usize)> {
+    if st.pending_scroll.is_some() || st.models_released || st.page != 1 {
+        return None;
+    }
+    save_cards_scroll(ui, st);
+    cards_view_key(st).map(|key| (key, st.card_page))
+}
+
 /// 离开当前视图前，把 Slint 里的滚动偏移存进内存（只在预览页有效）。
 fn save_cards_scroll(ui: &MainWindow, st: &mut State) {
-    if st.page != 1 {
+    if st.models_released || st.page != 1 {
         return;
     }
     let Some(key) = cards_view_key(st) else {
@@ -14548,18 +14256,29 @@ fn complete_row(item: &MissingDep) -> MissingDepRow {
     }
 }
 
+fn prune_dependency_paths(st: &mut State, known: &HashSet<String>) -> bool {
+    let before = st.dep_paths.len();
+    st.dep_paths.retain(|k| {
+        known.contains(k) || st.unscanned_roots.iter().any(|r| under(Path::new(k), r))
+    });
+    st.dep_paths.len() != before
+}
+
 fn prune_selection_sets(
     st: &mut State,
     known: &HashSet<String>,
 ) -> (bool, bool, bool, bool) {
+    let keep = |p: &PathBuf| {
+        known.contains(&path_key(p)) || st.unscanned_roots.iter().any(|r| under(p, r))
+    };
     let sync_before = st.selection.len();
-    st.selection.retain(|p| known.contains(&path_key(p)));
+    st.selection.retain(keep);
     let complete_before = st.complete_selection.len();
-    st.complete_selection.retain(|p| known.contains(&path_key(p)));
+    st.complete_selection.retain(keep);
     let orphan_before = st.orphan_selection.len();
-    st.orphan_selection.retain(|p| known.contains(&path_key(p)));
+    st.orphan_selection.retain(keep);
     let duplicate_before = st.duplicate_selection.len();
-    st.duplicate_selection.retain(|p| known.contains(&path_key(p)));
+    st.duplicate_selection.retain(keep);
     (
         st.selection.len() != sync_before,
         st.complete_selection.len() != complete_before,
@@ -15466,26 +15185,27 @@ mod tests {
         );
     }
 
+    fn pkg(creator: &str, name: &str, path: &str) -> VarPackage {
+        VarPackage {
+            path: PathBuf::from(path),
+            creator: creator.to_string(),
+            package: name.to_string(),
+            version: "1".into(),
+            kind: var_pkg::VarKind::Other,
+            size: 0,
+            modified: None,
+            dependencies: Vec::new(),
+            pinyin: crate::search::pinyin_fields(name),
+            creator_pinyin: crate::search::pinyin_fields(creator),
+            meta_creator: String::new(),
+            meta_package: String::new(),
+            preview: None,
+            key: 0,
+        }
+    }
+
     #[test]
     fn rule_matches_name_or_path() {
-        fn pkg(creator: &str, name: &str, path: &str) -> VarPackage {
-            VarPackage {
-                path: PathBuf::from(path),
-                creator: creator.to_string(),
-                package: name.to_string(),
-                version: "1".into(),
-                kind: var_pkg::VarKind::Other,
-                size: 0,
-                modified: None,
-                dependencies: Vec::new(),
-                pinyin: crate::search::pinyin_fields(name),
-                creator_pinyin: crate::search::pinyin_fields(creator),
-                meta_creator: String::new(),
-                meta_package: String::new(),
-                preview: None,
-                key: 0,
-            }
-        }
         let rule = settings::PackageRule {
             id: 1,
             name: "test".into(),
@@ -15508,10 +15228,7 @@ mod tests {
         assert!(!rule_matches(&rule, &pkg("Other", "Pack", r"C:\Lib\B\x.var")));
     }
 
-    #[test]
-    fn thumbnail_cache_controls_align_with_row() {
-        use i_slint_backend_testing::ElementHandle;
-
+    fn init_headless() {
         let options = i_slint_backend_testing::TestingBackendOptions {
             mock_time: true,
             threading: false,
@@ -15521,6 +15238,152 @@ mod tests {
             i_slint_backend_testing::TestingBackend::new(options),
         ))
         .unwrap();
+    }
+
+    #[test]
+    fn tray_partial_scan_keeps_offline_selection_until_the_library_returns() {
+        init_headless();
+        let cfg = Settings {
+            last_page: 1,
+            last_dir: "Offline/Folder".into(),
+            low_memory_mode: true,
+            ..Settings::default()
+        };
+        let libs = vec![
+            Library { id: 1, name: "A".into(), path: "Online".into(), cover: None },
+            Library { id: 2, name: "B".into(), path: "Offline".into(), cover: None },
+        ];
+        let app = create_app(libs, cfg, None, HashMap::new(), true);
+        let offline = PathBuf::from("Offline/Folder/selected.var");
+        let dependency = path_key(Path::new("Offline/dep.var"));
+        {
+            let mut st = app.st.borrow_mut();
+            assert!(st.models_released);
+            st.all.push(pkg("Creator", "Pack", "Online/other.var"));
+            st.expanded.insert("Offline".into());
+            st.card_page = 2;
+            st.unscanned_roots.push("Offline".into());
+            st.selection.insert(offline.clone());
+            st.complete_selection.insert(offline.clone());
+            st.orphan_selection.insert(offline.clone());
+            st.duplicate_selection.insert(offline.clone());
+            st.selection.insert("Online/deleted.var".into());
+            st.dep_paths.insert(dependency.clone());
+        }
+        assert!(!app.ensure_selection());
+        let mut st = app.st.borrow_mut();
+        assert_eq!(st.selected_dir, Path::new("Offline/Folder"));
+        assert_eq!(st.card_page, 2);
+        let known = st.all.iter().map(|p| path_key(&p.path)).collect();
+        assert_eq!(prune_selection_sets(&mut st, &known), (true, false, false, false));
+        assert_eq!(st.selection, HashSet::from([offline]));
+        assert!(!prune_dependency_paths(&mut st, &known));
+        assert!(st.dep_paths.contains(&dependency));
+
+        // 下一次完整扫描确认文件已删除，不能一直保留失效路径。
+        st.unscanned_roots.clear();
+        assert_eq!(prune_selection_sets(&mut st, &known), (true, true, true, true));
+        assert!(prune_dependency_paths(&mut st, &known));
+    }
+
+    #[test]
+    fn tray_keeps_background_results_and_restores_preview_scroll() {
+        init_headless();
+        let cfg = Settings {
+            last_page: 1,
+            page_size: 40,
+            no_images: true,
+            preview_libs_expanded: true,
+            ..Settings::default()
+        };
+        let lib = Library { id: 1, name: "Lib".into(), path: "Lib".into(), cover: None };
+        let app = create_app(vec![lib], cfg, None, HashMap::new(), false);
+        let ui = &app.ui;
+        ui.set_page(1);
+        ui.window().set_size(slint::LogicalSize::new(900.0, 600.0));
+        {
+            let mut st = app.st.borrow_mut();
+            st.expanded.insert("Lib".into());
+            for i in 0..80 {
+                let mut p = pkg("Creator", "Pack", &format!("Lib/{i}/sample.var"));
+                p.key = i;
+                st.all.push(p);
+            }
+            st.selection.insert("Lib/0/sample.var".into());
+            st.dep_paths.insert("dependency".into());
+            st.search_text = "Pack".into();
+            app.refresh_search(&mut st);
+            st.card_page = 1;
+        }
+        app.rebuild_libraries();
+        app.rebuild_tree();
+        app.rebuild_cards();
+        ui.show().unwrap();
+        let render = || {
+            slint::platform::update_timers_and_animations();
+            ui.window().take_snapshot().unwrap();
+        };
+        render();
+        ui.set_cards_scroll_target(300.0);
+        ui.set_cards_scroll_token(ui.get_cards_scroll_token() + 1);
+        ui.set_tree_scroll_target(120.0);
+        ui.set_tree_scroll_token(ui.get_tree_scroll_token() + 1);
+        render();
+        assert!((ui.get_cards_scroll_pos() - 300.0).abs() < 1.0);
+        assert!((ui.get_tree_scroll_pos() - 120.0).abs() < 1.0);
+
+        app.release_for_tray();
+        ui.hide().unwrap();
+        let (tx, rx) = channel();
+        app.st.borrow_mut().preset_rx.insert("skin".into(), rx);
+        tx.send((0, "skin".into(), Vec::new())).unwrap();
+        app.poll();
+        app.rebuild_libraries();
+        app.release_for_tray();
+        {
+            let st = app.st.borrow();
+            assert!(st.presets.contains_key("skin"));
+            assert_eq!((st.cards.row_count(), st.tree.row_count(), st.libs_model.row_count()), (0, 0, 0));
+            assert!(st.visible.is_empty() && st.search_hits.is_empty() && st.key_index.is_empty());
+            assert_eq!(st.all.len(), 80);
+            assert_eq!(st.selection.len(), 1);
+            assert!(st.dep_paths.contains("dependency"));
+        }
+        ui.show().unwrap();
+        app.restore_after_tray();
+        // 布局尚未稳定就再次关闭，必须沿用待恢复位置而非空列表的 0。
+        app.release_for_tray();
+        ui.hide().unwrap();
+        ui.show().unwrap();
+        app.restore_after_tray();
+        for _ in 0..2 {
+            render();
+            app.poll();
+        }
+        render();
+        {
+            let st = app.st.borrow();
+            assert_eq!((st.page, st.card_page, st.cards.row_count()), (1, 1, 40));
+            assert_eq!(st.libs_model.row_count(), 1);
+            assert!(st.tree.row_count() >= 80 && st.settings.no_images);
+        }
+        assert!((ui.get_cards_scroll_pos() - 300.0).abs() < 1.0);
+        assert!((ui.get_tree_scroll_pos() - 120.0).abs() < 1.0);
+
+        // 隐藏未成功时首拍应恢复前台，不能清理仍可见的窗口。
+        app.release_for_tray();
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(499));
+        assert!(app.st.borrow().models_released);
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(1));
+        assert!(!app.st.borrow().models_released);
+        assert_eq!(app.st.borrow().cards.row_count(), 40);
+    }
+
+    #[test]
+    fn thumbnail_cache_controls_align_with_row() {
+        use i_slint_backend_testing::ElementHandle;
+
+        init_headless();
         let ui = MainWindow::new().unwrap();
         ui.set_page(2);
         ui.window().set_size(slint::LogicalSize::new(1000.0, 800.0));
